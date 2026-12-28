@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">StreamBridge</string>
+    <string name="onboarding_tagline">Stream media from publishers you add. Everything plays through a secure local server on this device.</string>
+    <string name="signin_privacy_note">Your session stays on this device and is used only to download the media you stream.</string>
+    <string name="discover_empty_hint">No publishers yet. Add one with a publisher code.</string>
+    <string name="library_empty_hint">No titles yet — run Check now in Discover.</string>
+    <string name="qr_permission_hint">Camera permission is needed to scan a QR code. You can also import a publisher code from an image without camera access.</string>
+    <string name="server_channel_name">Local server</string>
+    <string name="server_running_title">StreamBridge server running</string>
+    <string name="player_loopback_note">Playing via the local secure loopback server — nothing leaves this device except Telegram part reads.</string>
+</resources>

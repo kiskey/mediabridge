@@ -1,0 +1,54 @@
+# SRD Appendix A.2 defaults
+[general]
+data_dir = "."
+
+[telegram]
+api_id = 0
+api_hash = ""
+session_file = "session"
+
+[sync]
+interval_seconds = 900
+eager_manifests = false
+max_publishers_parallel = 4
+
+[directory]                                   # SRD v3.2 §8.6/§14.9 — directory channel to scan
+enabled = false
+channel = ""
+
+[discovery]
+order = "directory-first"
+
+refresh_seconds = 900
+accept_publishers = "any"
+allowlist = []
+
+[network]
+bind = "127.0.0.1"
+port = 9750
+bind_ipv6 = false
+lan = false
+lan_token = ""
+advertise_host = "127.0.0.1"
+
+[download]
+part_bytes = 524288   # 1 MiB forbidden (SRD v3.1: reply exceeds MTProto MAX_BODY_SIZE)
+workers = 4
+timeout_seconds = 120
+
+[playback]
+head_prefetch_records = 2
+tail_prefetch_records = 2
+target_buffer_bytes = 33554432
+max_concurrent_range_requests = 4
+session_ttl_hours = 12
+session_idle_timeout_seconds = 60
+
+[cache]
+memory_mib = 64
+disk_enabled = true
+disk_mib = 1024
+allow_plaintext = false
+
+[stremio]
+addon_id = "org.mediavault.streambridge"

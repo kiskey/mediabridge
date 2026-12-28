@@ -1,0 +1,47 @@
+# SRD Appendix A.1 defaults
+[general]
+data_dir = "."
+
+[telegram]
+api_id = 0
+api_hash = ""
+session_file = "session"
+
+[publish]
+record_size_mib = 1
+object_target_bytes = 1800000000
+distribution_policy = "spread"
+replica_count = 2
+upload_part_bytes = 524288
+upload_inflight_parts = 3
+parallel_uploads = 1
+verify_full_hash = false
+snapshot_interval_events = 50
+keep_staged_days = 7
+
+[directory]                                   # SRD v3.2 §8.6 — Telegram directory/registry channel
+enabled = false
+channel = ""                                  # label of a channel added with `channel add --kind directory`
+publish_on_release = true
+
+
+[ai]                                          # SRD v3.2 §11.4 — OpenRouter metadata enrichment
+enabled = false
+provider = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+api_key = ""
+model = ""
+mode = "fill_gaps"
+request_timeout_seconds = 30
+max_retries = 2
+cache_days = 30
+send_folder_name = true
+extra_context = ""
+metadata_fields = []
+
+[security]
+identity_protection = "keyfile"
+
+[logging]
+level = "info"
+redact = true

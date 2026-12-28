@@ -1,0 +1,42 @@
+StreamBridge serving on http://127.0.0.1:9761/stremio/manifest.json (watch=true)
+install this URL in Stremio; exit with Ctrl+C
+2026-12-26T08:11:48.988607Z  WARN mv_nostr::fabric: nostr: shard index unavailable — falling back to root failover scan
+nostr: 5 record(s) seen, 5 publisher(s) accepted, 0 rejected (root failover)
+2026-12-26T08:11:49.973129Z  WARN streambridge::sync: sync for pub_3465276f844005cb913cfed332656326 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:11:49.973141Z  WARN streambridge::sync: sync for pub_4bf4d807ddc133fd7ec40c4a16925a78 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:11:49.973143Z  WARN streambridge::sync: sync for pub_67a7aece62791f8b9d5fc142f40e3651 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:11:49.973175Z  WARN streambridge::sync: sync for pub_9fe3fa280e810b5b328951d3fb9366aa failed (isolated): other: INVITE_HASH_INVALID
+  4 publisher(s) failed (isolated; see warnings)
+sync done (0 metadata updates applied, 5 publisher(s) in 1.8s)
+2026-12-26T08:11:59.661818Z  WARN mv_nostr::fabric: nostr: shard index unavailable — falling back to root failover scan
+nostr: 5 record(s) seen, 5 publisher(s) accepted, 0 rejected (root failover)
+2026-12-26T08:12:00.684003Z  WARN streambridge::sync: sync for pub_3465276f844005cb913cfed332656326 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:12:00.684014Z  WARN streambridge::sync: sync for pub_4bf4d807ddc133fd7ec40c4a16925a78 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:12:00.684016Z  WARN streambridge::sync: sync for pub_67a7aece62791f8b9d5fc142f40e3651 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:12:00.684029Z  WARN streambridge::sync: sync for pub_9fe3fa280e810b5b328951d3fb9366aa failed (isolated): other: INVITE_HASH_INVALID
+  4 publisher(s) failed (isolated; see warnings)
+sync done (0 metadata updates applied, 5 publisher(s) in 0.8s)
+2026-12-26T08:12:21.632232Z  WARN mv_nostr::fabric: nostr: shard index unavailable — falling back to root failover scan
+nostr: 5 record(s) seen, 5 publisher(s) accepted, 0 rejected (root failover)
+2026-12-26T08:12:23.296270Z  WARN streambridge::sync: sync for pub_3465276f844005cb913cfed332656326 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:12:23.296281Z  WARN streambridge::sync: sync for pub_4bf4d807ddc133fd7ec40c4a16925a78 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:12:23.296283Z  WARN streambridge::sync: sync for pub_67a7aece62791f8b9d5fc142f40e3651 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:12:23.296298Z  WARN streambridge::sync: sync for pub_9fe3fa280e810b5b328951d3fb9366aa failed (isolated): other: INVITE_HASH_INVALID
+  4 publisher(s) failed (isolated; see warnings)
+sync done (0 metadata updates applied, 5 publisher(s) in 0.8s)
+2026-12-26T08:15:25.644768Z  WARN mv_nostr::fabric: nostr: shard index unavailable — falling back to root failover scan
+nostr: 5 record(s) seen, 5 publisher(s) accepted, 0 rejected (root failover)
+2026-12-26T08:15:26.600145Z  WARN streambridge::sync: sync for pub_3465276f844005cb913cfed332656326 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:15:26.600157Z  WARN streambridge::sync: sync for pub_4bf4d807ddc133fd7ec40c4a16925a78 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:15:26.600159Z  WARN streambridge::sync: sync for pub_67a7aece62791f8b9d5fc142f40e3651 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:15:26.600173Z  WARN streambridge::sync: sync for pub_9fe3fa280e810b5b328951d3fb9366aa failed (isolated): other: INVITE_HASH_INVALID
+  4 publisher(s) failed (isolated; see warnings)
+sync done (0 metadata updates applied, 5 publisher(s) in 0.8s)
+2026-12-26T08:18:28.928415Z  WARN mv_nostr::fabric: nostr: shard index unavailable — falling back to root failover scan
+nostr: 5 record(s) seen, 5 publisher(s) accepted, 0 rejected (root failover)
+2026-12-26T08:18:29.903968Z  WARN streambridge::sync: sync for pub_3465276f844005cb913cfed332656326 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:18:29.903979Z  WARN streambridge::sync: sync for pub_4bf4d807ddc133fd7ec40c4a16925a78 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:18:29.903985Z  WARN streambridge::sync: sync for pub_67a7aece62791f8b9d5fc142f40e3651 failed (isolated): other: INVITE_HASH_INVALID
+2026-12-26T08:18:29.903998Z  WARN streambridge::sync: sync for pub_9fe3fa280e810b5b328951d3fb9366aa failed (isolated): other: INVITE_HASH_INVALID
+  4 publisher(s) failed (isolated; see warnings)
+sync done (0 metadata updates applied, 5 publisher(s) in 0.8s)

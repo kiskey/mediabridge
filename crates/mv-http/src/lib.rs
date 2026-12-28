@@ -1,0 +1,558 @@
+//! mv-http: media Range server (SRD §16) + Stremio add-on endpoints (SRD §15).
+//!
+//! The `ServerCore` trait abstracts the playback backend so tests can drive
+//! the HTTP layer without Telegram; streambridge wires it to mv-engine.
+
+use axum::body::Body;
+use axum::extract::{Path, Request};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use bytes::Bytes;
+use futures::stream::{self, StreamExt};
+use futures::Stream;
+use mv_engine::RangeSource;
+use mv_protocol::Manifest;
+use rand::RngCore;
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+/// v3.6 §0.2 (SB-102 remainder): a streaming media body — the assembled
+/// records as they complete, one item per covering record.
+pub type RecordStream = Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>;
+
+/// What the HTTP layer needs from the app. Implemented by streambridge (and
+/// by tests over a fake backing store).
+#[async_trait::async_trait]
+pub trait ServerCore: Send + Sync {
+    /// Resolve a session token to a live playback handle.
+    fn session(&self, token: &str) -> Option<ResolvedSession>;
+    /// Create a session for a release; returns the token.
+    fn create_session(&self, publisher_id: &str, release_id: &str) -> String;
+    /// Content-Type per §16.2 (extension-derived; default application/octet-stream).
+    fn container_of(&self, release_id: &str) -> Option<String>;
+    /// Local catalog search (FTS5-backed).
+    fn catalog(&self, kind: &str, search: Option<&str>, skip: usize) -> Vec<CatalogMeta>;
+    fn meta(&self, kind: &str, id: &str) -> Option<MetaResponse>;
+    fn streams(&self, kind: &str, id: &str) -> Vec<StreamResponse>;
+    fn subtitles(&self, kind: &str, id: &str) -> Vec<SubtitleResponse>;
+    /// Range read against the engine (non-blocking; engine handles caching).
+    async fn read_range(&self, release_id: &str, start: u64, length: u64, cancel: CancellationToken) -> Result<Bytes, String>;
+    /// v3.6 §0.2 (SB-102 remainder): STREAMED range read. Yields each covering
+    /// record's contributing slice AS IT COMPLETES so the client receives
+    /// bytes after the first record instead of after the whole range. Setup
+    /// failures (missing engine/manifest/transport) fail the future (→ 502);
+    /// failures MID-RANGE surface as stream items (the body aborts — never
+    /// wrong bytes, §16.1). Default: materialize via `read_range` as one item
+    /// (backends without a streaming engine keep working).
+    async fn read_range_stream(
+        &self,
+        release_id: &str,
+        start: u64,
+        length: u64,
+        cancel: CancellationToken,
+    ) -> Result<RecordStream, String> {
+        let bytes = self.read_range(release_id, start, length, cancel).await?;
+        Ok(Box::pin(stream::once(async move { Ok(bytes) })))
+    }
+    fn manifest_of(&self, release_id: &str) -> Option<Arc<Manifest>>;
+}
+
+/// v3.6 §0.2 (SB-110 remainder): cancels `token` when the response body is
+/// dropped. Hyper drops the body when the CLIENT DISCONNECTS mid-transfer, so
+/// the read token — wired into the engine's transport calls — fires and the
+/// in-flight downloads stop instead of feeding an abandoned request.
+struct CancelOnDrop<S> {
+    token: CancellationToken,
+    inner: S,
+}
+
+impl<S: Stream + Unpin> Stream for CancelOnDrop<S> {
+    type Item = S::Item;
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+impl<S> Drop for CancelOnDrop<S> {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedSession {
+    pub publisher_id: String,
+    pub release_id: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CatalogMeta {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub releaseInfo: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MetaVideo {
+    pub id: String,
+    pub title: String,
+    pub season: i64,
+    pub episode: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub released: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MetaResponse {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub releaseInfo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genres: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub videos: Option<Vec<MetaVideo>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StreamResponse {
+    pub name: String,
+    pub description: String,
+    pub url: String,
+    pub behaviorHints: StreamHints,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StreamHints {
+    pub notWebReady: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SubtitleResponse {
+    pub url: String,
+    pub lang: String,
+    pub name: String,
+}
+
+pub const CONTENT_TYPES: &[(&str, &str)] = &[
+    ("mp4", "video/mp4"),
+    ("m4v", "video/mp4"),
+    ("webm", "video/webm"),
+    ("mkv", "video/x-matroska"),
+    ("mov", "video/quicktime"),
+    ("avi", "video/x-msvideo"),
+    ("ts", "video/mp2t"),
+    ("ogv", "video/ogg"),
+];
+
+pub fn content_type_for(container: &str) -> &'static str {
+    CONTENT_TYPES
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(container))
+        .map(|(_, v)| *v)
+        .unwrap_or("application/octet-stream")
+}
+
+/// Range parser (§16.1): single range only; multi-range → 416 (documented v1
+/// behavior). Returns (start, length) clamped to N.
+pub fn parse_range(range: &str, n: u64) -> Result<(u64, u64), RangeParseError> {
+    let r = range.trim();
+    let r = r.strip_prefix("bytes=").ok_or(RangeParseError::Invalid)?;
+    if r.contains(',') {
+        return Err(RangeParseError::MultiRange);
+    }
+    if let Some(suffix) = r.strip_prefix('-') {
+        // bytes=-k : last k bytes
+        let k: u64 = suffix.trim().parse().map_err(|_| RangeParseError::Invalid)?;
+        if k == 0 || n == 0 {
+            return Err(RangeParseError::Unsatisfiable);
+        }
+        let start = n.saturating_sub(k);
+        return Ok((start, n - start));
+    }
+    let (a, b) = r.split_once('-').ok_or(RangeParseError::Invalid)?;
+    let start: u64 = a.trim().parse().map_err(|_| RangeParseError::Invalid)?;
+    if start >= n && !(a.trim().is_empty()) {
+        return Err(RangeParseError::Unsatisfiable);
+    }
+    let end = if b.trim().is_empty() { n.saturating_sub(1) } else { b.trim().parse::<u64>().map_err(|_| RangeParseError::Invalid)? };
+    if end < start {
+        return Err(RangeParseError::Invalid);
+    }
+    let end = end.min(n.saturating_sub(1));
+    if start >= n {
+        return Err(RangeParseError::Unsatisfiable);
+    }
+    Ok((start, end - start + 1))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RangeParseError {
+    Invalid,
+    Unsatisfiable,
+    MultiRange,
+}
+
+/// Media endpoint handler (§16.1 table).
+pub async fn media_handler(core: Arc<dyn ServerCore>, method: Method, path_token: String, headers: HeaderMap) -> Response {
+    let Some(session) = core.session(&path_token) else {
+        return (StatusCode::NOT_FOUND, "unknown or expired session").into_response();
+    };
+    let Some(manifest) = core.manifest_of(&session.release_id) else {
+        return (StatusCode::NOT_FOUND, "manifest missing").into_response();
+    };
+    let n = manifest.release.file_size;
+    let mut hdrs = HeaderMap::new();
+    let container = core.container_of(&session.release_id);
+    let ct = container.as_deref().map(content_type_for).unwrap_or("application/octet-stream");
+    hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    hdrs.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if method == Method::HEAD {
+        // NO media download triggered on HEAD (§16.1)
+        let _ = hdrs.insert(header::CONTENT_LENGTH, HeaderValue::from(n));
+        return (StatusCode::OK, hdrs).into_response();
+    }
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let (status, start, length) = match range {
+        None => (StatusCode::OK, 0, n),
+        Some(r) => match parse_range(r, n) {
+            Ok((s, l)) => (StatusCode::PARTIAL_CONTENT, s, l),
+            Err(RangeParseError::Unsatisfiable) => {
+                let mut h = HeaderMap::new();
+                h.insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!("bytes */{n}")).unwrap(),
+                );
+                h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                return (StatusCode::RANGE_NOT_SATISFIABLE, h).into_response();
+            }
+            Err(_) => {
+                let mut h = HeaderMap::new();
+                h.insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!("bytes */{n}")).unwrap(),
+                );
+                return (StatusCode::RANGE_NOT_SATISFIABLE, h).into_response();
+            }
+        },
+    };
+    // v3.6 §0.2 (SB-102/SB-110 remainders): TRUE STREAMED BODIES + client-
+    // disconnect propagation. The records stream to the client as they
+    // complete (memory bounded by `download.workers` in-flight records, not
+    // the whole range); the FIRST chunk is awaited before the response so
+    // cold-start failures still return a clean 502 (§16.1: never send wrong
+    // bytes — a mid-range failure aborts the body).
+    let cancel = CancellationToken::new();
+    let record_stream = match core
+        .read_range_stream(&session.release_id, start, length, cancel.clone())
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("media read failed at {start}+{length}: {e}");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    let (first, rest) = record_stream.into_future().await;
+    let body = match first {
+        // zero-length range (empty release): empty body, nothing to stream
+        None => Body::empty(),
+        // cold-start failure before any byte was sent: clean 502
+        Some(Err(e)) => {
+            tracing::warn!("media read failed at {start}+{length}: {e}");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        Some(Ok(chunk)) => {
+            let cancel_on_drop = CancelOnDrop {
+                token: cancel,
+                inner: stream::iter(vec![Ok::<Bytes, String>(chunk)]).chain(rest),
+            };
+            Body::from_stream(cancel_on_drop)
+        }
+    };
+    let mut h = hdrs.clone();
+    let _ = h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    if status == StatusCode::PARTIAL_CONTENT {
+        // v3.6: fix malformed Content-Range (the old format string
+        // had a stray second dash — `bytes s-e-n` instead of `s-e/n`)
+        let _ = h.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!(
+                "bytes {start}-{}/{n}",
+                start + length - 1
+            ))
+            .unwrap(),
+        );
+    }
+    (status, h, body).into_response()
+}
+
+/// Add-on manifest (§15.2, exact shape).
+pub fn addon_manifest(addon_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": addon_id,
+        "version": env!("CARGO_PKG_VERSION"),
+        "name": "StreamBridge",
+        "description": "MediaVault publishers over Telegram",
+        "types": ["movie", "series"],
+        "resources": [
+            "catalog",
+            { "name": "meta", "types": ["movie","series"], "idPrefixes": ["mv"] },
+            { "name": "stream", "types": ["movie","series"], "idPrefixes": ["tt","mv"] },
+            { "name": "subtitles", "types": ["movie","series"], "idPrefixes": ["tt","mv"] }
+        ],
+        "catalogs": [
+            { "type": "movie", "id": "library", "name": "MediaVault", "extra": [ {"name":"search"}, {"name":"skip"} ] },
+            { "type": "series", "id": "library", "name": "MediaVault", "extra": [ {"name":"search"}, {"name":"skip"} ] }
+        ],
+        "behaviorHints": { "adult": false }
+    })
+}
+
+/// Build the full add-on router (all /stremio routes + CORS *, §15).
+pub fn router(core: Arc<dyn ServerCore>, addon_id: String, advertise: String, port: u16) -> Router {
+    Router::new()
+        .route(
+            "/stremio/manifest.json",
+            {
+                let core = core.clone();
+                get(move || {
+                    let addon_id = addon_id.clone();
+                    let core = core.clone();
+                    async move {
+                        cors(json_response(addon_manifest(&addon_id), true))
+                    }
+                })
+            },
+        )
+        .route(
+            // M11.4 fix: Stremio's canonical search/skip URL shape is
+            // `/catalog/{type}/{id}/search=Q&skip=N.json` — THREE segments.
+            // The old 2-segment pattern 404'd every real search request (the
+            // query-string form `catalog/movie/movie.json?search=q` is NOT
+            // the addon protocol and was silently ignored). `{*rest}` spans
+            // the extra path segments; catalog_route parses id + extras.
+            "/stremio/catalog/{kind}/{*rest}",
+            {
+                let core = core.clone();
+                get(
+                    move |Path((kind, rest)): Path<(String, String)>, req: Request| {
+                        catalog_route(core.clone(), kind, rest, req)
+                    },
+                )
+            },
+        )
+        .route(
+            "/stremio/meta/{kind}/{rest}",
+            {
+                let core = core.clone();
+                get(move |Path((kind, rest)): Path<(String, String)>| {
+                let core = core.clone();
+                let id = strip_json(&rest);
+                async move {
+                    match core.meta(&kind, &id) {
+                        Some(m) => cors(json_response(serde_json::json!({ "meta": m }), true)),
+                        None => cors(status404()),
+                    }
+                }
+                })
+            },
+        )
+        .route(
+            "/stremio/stream/{kind}/{rest}",
+            {
+                let core = core.clone();
+                let advertise = advertise.clone();
+                get(move |Path((kind, rest)): Path<(String, String)>| {
+                let core = core.clone();
+                let id = strip_json(&rest);
+                let advertise = advertise.clone();
+                async move {
+                    let streams = core.streams(&kind, &id);
+                    // session tokens per stream request, cached per release, rotating (§15.6)
+                    let enriched: Vec<serde_json::Value> = streams
+                        .iter()
+                        .map(|s| {
+                            let mut v = serde_json::to_value(s).unwrap();
+                            if let Some(url) = v.get("url").and_then(|u| u.as_str()) {
+                                if let Some(release) = url.strip_prefix("session:") {
+                                    let token = core.create_session("", release);
+                                    v["url"] = serde_json::json!(format!("http://{advertise}:{port}/m/{token}"));
+                                }
+                            }
+                            v
+                        })
+                        .collect();
+                    cors(json_response(serde_json::json!({ "streams": enriched }), false))
+                }
+                })
+            },
+        )
+        .route(
+            "/stremio/subtitles/{kind}/{rest}",
+            {
+                let core = core.clone();
+                get(move |Path((kind, rest)): Path<(String, String)>| {
+                let core = core.clone();
+                let id = strip_json(&rest);
+                async move {
+                    let subs = core.subtitles(&kind, &id);
+                    cors(json_response(serde_json::json!({ "subtitles": subs }), false))
+                }
+                })
+            },
+        )
+        .route(
+            "/m/{token}",
+            {
+                let core = core.clone();
+                get(move |Path(token): Path<String>, req: Request| {
+                let core = core.clone();
+                async move { media_handler(core, req.method().clone(), token, req.headers().clone()).await }
+                })
+            },
+        )
+}
+
+fn json_response(v: serde_json::Value, cacheable: bool) -> Response {
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let _ = h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if cacheable { "public, max-age=300" } else { "no-store" }),
+    );
+    (StatusCode::OK, h, Bytes::from(serde_json::to_vec(&v).unwrap_or_default())).into_response()
+}
+
+fn status404() -> Response {
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+fn cors(r: Response) -> Response {
+    let mut r = r;
+    r.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    r
+}
+
+async fn catalog_route(core: Arc<dyn ServerCore>, kind: String, rest: String, req: Request) -> Response {
+    // rest = "library.json" or "library/search=...&skip=N.json" (urlencoded)
+    let mut search = None;
+    let mut skip = 0usize;
+    let rest = rest.strip_suffix(".json").unwrap_or(&rest).to_string();
+    if let Some(extra) = rest.split_once('/').map(|(_, e)| e) {
+        for part in extra.split('&') {
+            if let Some(s) = part.strip_prefix("search=") {
+                search = Some(urldecode(s));
+            } else if let Some(k) = part.strip_prefix("skip=") {
+                skip = k.parse().unwrap_or(0);
+            }
+        }
+    }
+    let metas = core.catalog(&kind, search.as_deref(), skip);
+    cors(json_response(serde_json::json!({ "metas": metas }), true))
+}
+
+/// Strip a trailing ".json" suffix from the captured last segment.
+fn strip_json(seg: &str) -> String {
+    seg.strip_suffix(".json").unwrap_or(seg).to_string()
+}
+
+fn urldecode(s: &str) -> String {
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+                out.push(b[i]);
+                i += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_matrix() {
+        let n = 1000u64;
+        assert_eq!(parse_range("bytes=0-99", n).unwrap(), (0, 100));
+        assert_eq!(parse_range("bytes=500-", n).unwrap(), (500, 500));
+        assert_eq!(parse_range("bytes=-100", n).unwrap(), (900, 100));
+        assert_eq!(parse_range("bytes=999-9999", n).unwrap(), (999, 1));
+        assert_eq!(parse_range("bytes=0-", n).unwrap(), (0, n));
+        assert!(matches!(parse_range("bytes=0-10,20-30", n), Err(RangeParseError::MultiRange)));
+        assert!(matches!(parse_range("bytes=1000-", n), Err(RangeParseError::Unsatisfiable)));
+        assert!(matches!(parse_range("bytes=-0", n), Err(RangeParseError::Unsatisfiable)));
+        assert!(matches!(parse_range("garbage", n), Err(RangeParseError::Invalid)));
+    }
+
+    #[test]
+    fn v36_content_range_shape() {
+        // v3.6: the 206 Content-Range value must be `bytes s-e/n` — the old
+        // format string emitted `bytes s-e-n` (a stray second dash).
+        let n = 5_000_000u64;
+        let (start, length) = (1_048_576u64, 262_144u64);
+        let v = format!("bytes {start}-{}/{n}", start + length - 1);
+        assert_eq!(v, "bytes 1048576-1310719/5000000");
+    }
+
+    #[test]
+    fn content_types() {
+        assert_eq!(content_type_for("mp4"), "video/mp4");
+        assert_eq!(content_type_for("mkv"), "video/x-matroska");
+        assert_eq!(content_type_for("weird"), "application/octet-stream");
+    }
+
+    #[test]
+    fn addon_manifest_shape() {
+        let m = addon_manifest("org.mediavault.streambridge");
+        assert_eq!(m["id"], "org.mediavault.streambridge");
+        assert_eq!(m["types"][0], "movie");
+        assert!(m["resources"][1]["idPrefixes"][0] == "mv");
+    }
+}

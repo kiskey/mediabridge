@@ -1,0 +1,9 @@
+target/
+
+# Android / Gradle / NDK build outputs
+android/.gradle/
+android/**/build/
+android/local.properties
+android/**/src/main/jniLibs/
+*.apk
+*.aab

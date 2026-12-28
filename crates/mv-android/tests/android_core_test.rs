@@ -1,0 +1,305 @@
+
+//! mv-android core-layer tests: the offline paths (init, config, identity,
+//! metadata, staging, jobs, doctor, catalog queries, cache) against real
+//! tempdir data dirs. Network paths (live transports) are covered by the
+//! live test suite, per SRD §5.3.
+
+use mv_android::{MediaVaultCore, StreamBridgeCore};
+use std::io::Write;
+
+fn tmpdir(tag: &str) -> std::path::PathBuf {
+    let d = tempfile::Builder::new().prefix(&format!("mvandroid-{tag}-")).tempdir().unwrap();
+    d.keep()
+}
+
+#[test]
+fn mv_init_creates_config_and_db() {
+    let dir = tmpdir("init");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    assert!(dir.join("config.toml").exists());
+    assert!(dir.join("mediavault.db").exists());
+    assert_eq!(core.data_dir(), dir.to_str().unwrap());
+}
+
+#[test]
+fn mv_config_validate_roundtrip() {
+    let dir = tmpdir("cfg");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let txt = core.config_get().unwrap();
+    // the default config must validate (A2)
+    core.config_validate(&txt).unwrap();
+    // an invalid value must carry the engine's validation string
+    let bad = txt.replace("upload_inflight_parts = 3", "upload_inflight_parts = 99");
+    let err = core.config_validate(&bad).unwrap_err();
+    assert_eq!(err.kind, "config");
+    assert!(err.detail.contains("1..=8") || err.detail.contains("upload_inflight_parts"), "{err}");
+    // save rejects invalid too (V1: editor never writes bad keys)
+    assert!(core.config_save(&bad).is_err());
+    core.config_save(&txt).unwrap();
+}
+
+#[test]
+fn mv_identity_create_backup_restore() {
+    let dir = tmpdir("id");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    assert!(!core.identity_exists());
+    let info = core.identity_create().unwrap();
+    assert!(info.publisher_id.starts_with("pub_"), "{}", info.publisher_id);
+    assert_eq!(info.fingerprint.len(), 32); // 32 hex chars
+    let shown = core.identity_show().unwrap();
+    assert_eq!(shown.publisher_id, info.publisher_id);
+    // backup → restore roundtrip (acceptance A2)
+    let blob = core.identity_backup("correct horse").unwrap();
+    let dir2 = tmpdir("id2");
+    let core2 = MediaVaultCore::init(dir2.to_str().unwrap()).unwrap();
+    let restored = core2.identity_restore(&blob, "correct horse").unwrap();
+    assert_eq!(restored.publisher_id, info.publisher_id);
+    // wrong passphrase → AUTH_FAILED with the engine message (§C.1 MV-S3)
+    let dir3 = tmpdir("id3");
+    let core3 = MediaVaultCore::init(dir3.to_str().unwrap()).unwrap();
+    let err = core3.identity_restore(&blob, "wrong").unwrap_err();
+    assert_eq!(err.code, "AUTH_FAILED");
+}
+
+#[test]
+fn mv_meta_parse_extracts_from_filename() {
+    let dir = tmpdir("meta");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let json = core.meta_parse("The.Wolves.2023.1080p.WEB-DL.x264.mkv").unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["primary_title"]["value"], "The Wolves");
+    assert_eq!(v["year"]["value"], 2023);
+}
+
+#[test]
+fn mv_stage_add_offline_publish_flow() {
+    // staging works with NO Telegram session (§C.1 MV-S7: offline staging)
+    let dir = tmpdir("stage");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    core.identity_create().unwrap();
+
+    // SAF ingest (L3)
+    let mut src = tempfile::Builder::new().suffix(".mkv").tempfile().unwrap();
+    // 2 MiB of patterned data → >1 record at 1 MiB record size
+    let chunk = vec![0xA5u8; 1024 * 1024];
+    src.write_all(&chunk).unwrap();
+    src.write_all(&chunk).unwrap();
+    src.flush().unwrap();
+    let src_path = src.path().to_str().unwrap().to_string();
+
+    // stage_add without a session must succeed (offline steps 1-5)
+    let meta = core.meta_parse("The.Wolves.2023.1080p.WEB-DL.x264.mkv").unwrap();
+    let job = core.stage_add(&src_path, Some(&meta)).unwrap();
+    assert!(job.release_id.starts_with("rl_"));
+    assert_eq!(job.file_size, 2 * 1024 * 1024);
+    assert!(job.encrypted_size > job.file_size); // AEAD expansion
+    assert!(job.record_count >= 2);
+
+    // staged rows visible
+    let st = core.catalog_status().unwrap();
+    assert_eq!(st.staged, 1);
+
+    // publish without channels/transport fails cleanly (engine gate)
+    let err = core.publish_start(Some(&job.release_id)).unwrap_err();
+    assert!(matches!(err.kind.as_str(), "runtime" | "config" | "usage"), "{}", err);
+    // the engine gate runs BEFORE any journal row is written (no verified
+    // storage channels): with channels added the rows would appear and the
+    // resume surface (§K.6) applies. job_retry must be a safe no-op here.
+    core.job_retry(&job.release_id).unwrap();
+    // staging clean dry-run: the fresh staged release is NOT reclaimable
+    // (kept, journal intact), but an orphaned dir (no job.json) is listed
+    // exactly like the CLI (P6)
+    let orphan = dir.join("staging").join("rl_orphaned0000");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("stray.bin"), b"x").unwrap();
+    let rep = core.staging_clean(7, true).unwrap();
+    assert!(rep.paths.iter().any(|p| p.contains("rl_orphaned0000")), "{:?}", rep.paths);
+    assert!(rep.reclaimable_bytes > 0);
+}
+
+#[test]
+fn mv_channel_add_normalizes_references() {
+    let dir = tmpdir("chan");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let c = core.channel_add("storage", "t.me/my_storage", None, None).unwrap();
+    assert_eq!(c.reference, "@my_storage");
+    assert_eq!(c.visibility, "public");
+    assert!(!c.verified);
+    let p = core.channel_add("storage", "+AAAAAAAAAAAAAAA", None, None).unwrap();
+    assert_eq!(p.visibility, "private");
+    // invalid ref → exact engine text (§C.1 MV-S5 error row)
+    let err = core.channel_add("storage", "not a channel", None, None).unwrap_err();
+    assert!(err.detail.contains("PRIVATE invite"), "{err}");
+    // set-policy writes config (§E.1)
+    core.channel_set_policy("fill-first", 3).unwrap();
+    assert!(core.config_get().unwrap().contains("fill-first"));
+    core.channel_verify(&c.label).unwrap();
+    let listed = core.channel_list().unwrap();
+    assert!(listed.iter().any(|x| x.label == c.label && x.verified));
+}
+
+#[test]
+fn mv_doctor_returns_struct() {
+    let dir = tmpdir("doc");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let rep = core.doctor().unwrap();
+    let names: Vec<&str> = rep.checks.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"crypto KAT"));
+    assert!(names.contains(&"FTS5"));
+    assert!(rep.checks.iter().find(|c| c.name == "crypto KAT").unwrap().ok);
+}
+
+#[test]
+fn sb_init_and_import_roundtrip() {
+    let dir = tmpdir("sb");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    assert!(dir.join("streambridge.db").exists());
+    assert!(dir.join("config.toml").exists());
+
+    // build a signed bootstrap via the publisher side
+    let pdir = tmpdir("sb-pub");
+    let pcore = MediaVaultCore::init(pdir.to_str().unwrap()).unwrap();
+    pcore.identity_create().unwrap();
+    let info = pcore.identity_show().unwrap();
+    // construct a bootstrap document the way the publisher does
+    let bootstrap = test_bootstrap(&info.publisher_id);
+    let bytes = serde_json::to_vec(&bootstrap).unwrap();
+    // unsigned envelope must FAIL verification (BadSignature class, §C.2 SB-S3)
+    let err = core.publisher_import(&bytes).unwrap_err();
+    assert_eq!(err.kind, "verification");
+    assert!(core.publisher_list().unwrap().is_empty());
+}
+
+/// Minimal unsigned bootstrap (used to exercise the verification-failure path;
+/// the signed happy path is covered by the e2e suite with the protocol lib).
+fn test_bootstrap(publisher_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "schema": "mediavault-bootstrap",
+        "major": 1,
+        "minor": 0,
+        "publisher_id": publisher_id,
+        "identity": {
+            "signing_algorithm": "ed25519",
+            "signing_public_key": "A" // bogus on purpose — must fail verify
+        },
+        "catalog": { "mode": "open", "catalog_salt": "B" },
+        "metadata_channels": [],
+        "display_name": "Test Publisher",
+        "registry_sequence": 0,
+        "issued_at": "2026-01-01T00:00:00Z"
+    })
+}
+
+#[test]
+fn sb_config_validate_and_doctor() {
+    let dir = tmpdir("sb-cfg");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let txt = core.config_get().unwrap();
+    core.config_validate(&txt).unwrap();
+    // 1 MiB part bytes are FORBIDDEN (MTProto MAX_BODY_SIZE, §E.2 V2)
+    let bad = txt.replace("part_bytes = 524288", "part_bytes = 1048576");
+    let err = core.config_validate(&bad).unwrap_err();
+    assert_eq!(err.kind, "config");
+    // LAN without token is impossible (acceptance C6)
+    let lan = txt
+        .replace("lan = false", "lan = true")
+        .replace("lan_token = \"\"", "lan_token = \"\"");
+    let err = core.config_validate(&lan).unwrap_err();
+    assert!(err.detail.contains("lan_token") || err.kind == "config");
+    let rep = core.doctor().unwrap();
+    assert!(rep.checks.iter().any(|c| c.name == "crypto KAT"));
+}
+
+#[test]
+fn sb_catalog_empty_states_and_serve_status() {
+    let dir = tmpdir("sb-cat");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let movies = core.catalog_list("movie", 0).unwrap();
+    assert!(movies.is_empty());
+    let found = core.catalog_search("anything").unwrap();
+    assert!(found.is_empty());
+    let st = core.serve_status();
+    assert!(!st.running);
+    assert_eq!(st.port, 9750);
+    assert!(st.stremio_url.contains("stremio/manifest.json"));
+    // serve start (loopback, library APIs work without any publisher)
+    let started = core.serve_start(None).unwrap();
+    assert!(started.running);
+    assert_eq!(started.bind, "127.0.0.1");
+    core.serve_stop().unwrap();
+    assert!(!core.serve_status().running);
+}
+
+#[test]
+fn ffi_error_display_matches_cli_contract() {
+    let e = mv_android::FfiError::runtime("E_TEST", "boom");
+    assert_eq!(e.to_string(), "error: code=E_TEST kind=runtime detail=boom");
+    let t = mv_android::FfiError::network("FLOOD_WAIT", "wait 42s", false);
+    assert_eq!(t.code, "FLOOD_WAIT");
+    assert_eq!(t.kind, "network");
+    // B-28: incidental "config" text must not misclassify as E_CONFIG
+    let inc = mv_android::FfiError::from(anyhow::anyhow!("unexpected config string in payload"));
+    assert_eq!(inc.code, "E_RUNTIME");
+}
+
+#[test]
+fn sb_title_detail_reads_catalog_entry_not_title_table() {
+    // B-2 regression: streambridge.db has catalog_entry + manifest_cache, no `title` table.
+    let dir = tmpdir("sb-detail");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let conn = mv_store::open(&dir.join("streambridge.db")).unwrap();
+    mv_store::migrate(&conn, "streambridge").unwrap();
+    conn.execute(
+        "INSERT INTO catalog_entry(title_id, release_id, publisher_id, kind, primary_title, year, \
+         external_ids, search_blob, resolution, codec, hdr, size, manifest_hash, status) \
+         VALUES ('tt_1', 'rl_1', 'pub_1', 'movie', 'Demo Film', 2025, NULL, 'demo film 2025', \
+                 '1080p', 'h264', NULL, 12345, 'hash_1', 'active')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let detail = core.title_detail("tt_1").unwrap();
+    assert_eq!(detail.primary_title, "Demo Film");
+    assert_eq!(detail.year, Some(2025));
+    assert_eq!(detail.kind, "movie");
+}
+
+#[test]
+fn sb_publisher_import_accepts_whitespace_and_base64_and_rejects_unsigned() {
+    // B-18 regression: base64-encoded unsigned envelope with whitespace still decodes and hits verification
+    let dir = tmpdir("sb-b64");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let raw = br#"  {"schema":"mediavault-bootstrap","major":1,"minor":0}  "#;
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, raw);
+    let padded = format!("  {b64}\n");
+    let err = core.publisher_import(padded.as_bytes()).unwrap_err();
+    assert_eq!(err.kind, "verification");
+}
+
+#[test]
+fn sb_doctor_includes_budgets_and_cache_clear_wipes_dir() {
+    // B-23 + B-19 regression checks
+    let dir = tmpdir("sb-budgets");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let doc = core.doctor().unwrap();
+    assert!(!doc.budgets.is_empty(), "expected §R budgets table");
+    let cache_file = dir.join("cache").join("sample.bin");
+    std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+    std::fs::write(&cache_file, b"abc").unwrap();
+    core.cache_clear().unwrap();
+    assert!(!cache_file.exists());
+    assert!(dir.join("cache").exists());
+}
+
+#[test]
+fn mv_governor_diagnostics_and_job_show() {
+    let dir = tmpdir("mv-gov");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let gov = core.governor_diagnostics().unwrap();
+    assert!(gov.global_inflight_limit > 0);
+    assert!(gov.flood_event_budget > 0);
+    let show = core.job_show("rl_missing").unwrap();
+    assert!(show.jobs.is_empty());
+    assert!(!show.running);
+}
+

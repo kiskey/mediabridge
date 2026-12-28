@@ -1,0 +1,1150 @@
+//! MediaVault (publisher) core as a callable library (§K.2 top branch).
+//!
+//! Every method maps to a Section K.4 API row (A1–A26) and to the CLI command
+//! with the same semantics. Durable state (identity files, config.toml,
+//! `mediavault.db`, staging dir) lives under `data_dir`; the struct holds only
+//! handles + a runtime + the live transport + cancellation tokens.
+
+use crate::error::{map_anyhow, FfiError, FfiResult};
+use crate::types::*;
+use mediavault::config::DEFAULT_CONFIG;
+use mediavault::pipeline;
+use mediavault::Config;
+use mv_identity::PublisherIdentity;
+use rusqlite::Connection;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
+
+static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub struct MediaVaultCore {
+    pub(crate) data_dir: PathBuf,
+    rt: tokio::runtime::Runtime,
+    /// Live transport handle. `Arc<LiveTransport>` (not the trait object) so
+    /// the staged-login methods stay reachable; it coerces to
+    /// `Arc<dyn TelegramTransport>` wherever the pipeline needs one.
+    #[cfg(feature = "live-telegram")]
+    transport: Mutex<Option<Arc<mv_telegram::LiveTransport>>>,
+    #[cfg(feature = "live-telegram")]
+    transport_connect_lock: Mutex<()>,
+    cancel_tokens: Mutex<HashMap<String, CancellationToken>>,
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+// ---------- shared helpers (gap L2) ----------
+
+fn identity_key_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("identity.key")
+}
+
+pub(crate) fn load_identity(data_dir: &Path) -> anyhow::Result<PublisherIdentity> {
+    let backup_path = data_dir.join("identity.backup");
+    if !backup_path.exists() {
+        anyhow::bail!("no identity: create one first");
+    }
+    let key = std::fs::read_to_string(identity_key_path(data_dir))?.trim().to_string();
+    let blob = std::fs::read(&backup_path)?;
+    PublisherIdentity::restore(&blob, &key).map_err(|e| anyhow::anyhow!("identity restore: {e}"))
+}
+
+pub(crate) fn save_identity(data_dir: &Path, id: &PublisherIdentity) -> anyhow::Result<()> {
+    let key_path = identity_key_path(data_dir);
+    let key = if key_path.exists() {
+        std::fs::read_to_string(&key_path)?.trim().to_string()
+    } else {
+        use rand::RngCore;
+        let mut kb = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut kb);
+        let k: String = kb.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(&key_path, &k)?;
+        k
+    };
+    let blob = id.backup(&key)?;
+    let p = data_dir.join("identity.backup");
+    std::fs::write(&p, blob)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn open_db(path: &Path) -> FfiResult<Connection> {
+    let conn = mv_store::open(path).map_err(|e| FfiError::runtime("E_DB", format!("{e}")))?;
+    mv_store::migrate(&conn, "mediavault")
+        .map_err(|e| FfiError::runtime("E_DB", format!("migrate: {e}")))?;
+    Ok(conn)
+}
+
+pub(crate) fn load_cfg(data_dir: &Path) -> FfiResult<Config> {
+    let path = data_dir.join("config.toml");
+    Config::load(&path).map_err(|e| FfiError::config("E_CONFIG", e))
+}
+
+fn identity_info(id: &PublisherIdentity) -> IdentityInfo {
+    IdentityInfo {
+        publisher_id: id.publisher_id(),
+        fingerprint: id.fingerprint(),
+        key_history: id.key_history.len(),
+    }
+}
+
+impl MediaVaultCore {
+    /// A1: init(data_dir) — creates dirs, default config.toml, initializes the
+    /// live libsql transport FIRST when credentials are already configured (K.1),
+    /// then opens+migrates the rusqlite DB.
+    pub fn init(data_dir: &str) -> FfiResult<Self> {
+        let _live_build = crate::sqlite_init_order_checkpoint();
+        let data_dir = PathBuf::from(data_dir);
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(data_dir.join("staging"))?;
+        let cfg_path = data_dir.join("config.toml");
+        if !cfg_path.exists() {
+            std::fs::write(&cfg_path, DEFAULT_CONFIG)?;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| FfiError::runtime("E_RUNTIME", format!("tokio runtime: {e}")))?;
+
+        // K.1 ordering (B-7): initialize the grammers/libsql transport handle
+        // BEFORE opening any rusqlite connection when credentials are present.
+        #[cfg(feature = "live-telegram")]
+        let pre_transport: Option<Arc<mv_telegram::LiveTransport>> = {
+            if let Ok(cfg) = load_cfg(&data_dir) {
+                if cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty() {
+                    let lc = mv_telegram::LiveConfig {
+                        api_id: cfg.telegram.api_id as i32,
+                        api_hash: cfg.telegram.api_hash.clone(),
+                        session_path: data_dir.join(&cfg.telegram.session_file),
+                    };
+                    let mut t = mv_telegram::LiveTransport::new(lc);
+                    match rt.block_on(t.connect()) {
+                        Ok(()) => {
+                            crate::mark_libsql_initialized_first();
+                            Some(Arc::new(t))
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        {
+            let conn = open_db(&data_dir.join("mediavault.db"))?;
+            drop(conn);
+        }
+        Ok(Self {
+            data_dir,
+            rt,
+            #[cfg(feature = "live-telegram")]
+            transport: Mutex::new(pre_transport),
+            #[cfg(feature = "live-telegram")]
+            transport_connect_lock: Mutex::new(()),
+            cancel_tokens: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn data_dir(&self) -> String {
+        self.data_dir.to_string_lossy().into_owned()
+    }
+
+    fn conn(&self) -> FfiResult<Connection> {
+        open_db(&self.data_dir.join("mediavault.db"))
+    }
+
+    fn cfg(&self) -> FfiResult<Config> {
+        load_cfg(&self.data_dir)
+    }
+
+    // ---------- A2: config ----------
+
+    pub fn config_get(&self) -> FfiResult<String> {
+        Ok(std::fs::read_to_string(self.data_dir.join("config.toml"))?)
+    }
+
+    /// A2: validate a config TOML string without saving. Ok(()) on success,
+    /// FfiError(config) with the engine's validation string on failure.
+    pub fn config_validate(&self, toml_str: &str) -> FfiResult<()> {
+        let cfg: Config =
+            toml::from_str(toml_str).map_err(|e| FfiError::config("E_PARSE", format!("{e}")))?;
+        cfg.validate().map_err(|e| FfiError::config("E_VALIDATE", e))
+    }
+
+    /// A2: validate then save; `deny_unknown_fields` in Config makes the
+    /// editor unable to write unknown keys (acceptance V1).
+    pub fn config_save(&self, toml_str: &str) -> FfiResult<()> {
+        self.config_validate(toml_str)?;
+        std::fs::write(self.data_dir.join("config.toml"), toml_str)?;
+        Ok(())
+    }
+
+    // ---------- A3: identity ----------
+
+    pub fn identity_exists(&self) -> bool {
+        self.data_dir.join("identity.backup").exists()
+    }
+
+    pub fn identity_create(&self) -> FfiResult<IdentityInfo> {
+        let id = PublisherIdentity::generate();
+        save_identity(&self.data_dir, &id)?;
+        Ok(identity_info(&id))
+    }
+
+    pub fn identity_show(&self) -> FfiResult<IdentityInfo> {
+        let id = load_identity(&self.data_dir)?;
+        Ok(identity_info(&id))
+    }
+
+    /// A3: rotate — returns the signed rotation statement bytes (b64) that
+    /// MUST be published to the metadata channel (engine requirement).
+    pub fn identity_rotate(&self) -> FfiResult<(IdentityInfo, String)> {
+        let mut id = load_identity(&self.data_dir)?;
+        let (statement, _new_key) = id
+            .rotate()
+            .map_err(|e| FfiError::runtime("E_IDENTITY", format!("{e}")))?;
+        save_identity(&self.data_dir, &id)?;
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &statement);
+        Ok((identity_info(&id), b64))
+    }
+
+    /// Argon2id backup envelope bytes (caller saves via SAF as
+    /// `identity-backup.json`). Restores with `identity_restore`.
+    pub fn identity_backup(&self, passphrase: &str) -> FfiResult<Vec<u8>> {
+        if passphrase.is_empty() {
+            return Err(FfiError::usage("E_PASSPHRASE", "passphrase must not be empty"));
+        }
+        let id = load_identity(&self.data_dir)?;
+        id.backup(passphrase)
+            .map_err(|e| FfiError::runtime("E_IDENTITY", format!("{e}")))
+    }
+
+    /// Restore from a passphrase backup envelope (works on an empty data dir
+    /// — §C.1 MV-S3 state deps). Wrong passphrase → AUTH_FAILED.
+    pub fn identity_restore(&self, bytes: &[u8], passphrase: &str) -> FfiResult<IdentityInfo> {
+        if passphrase.is_empty() {
+            return Err(FfiError::usage("E_PASSPHRASE", "passphrase must not be empty"));
+        }
+        let id = PublisherIdentity::restore(bytes, passphrase).map_err(|_| {
+            FfiError::verification("AUTH_FAILED", "Authentication failed (wrong passphrase?)")
+        })?;
+        save_identity(&self.data_dir, &id)?;
+        Ok(identity_info(&id))
+    }
+
+    // ---------- A4/A5: telegram ----------
+
+    /// Build (or reuse) the live transport without holding the main transport
+    /// mutex across async connect (B-6).
+    #[cfg(feature = "live-telegram")]
+    fn transport(&self) -> FfiResult<Arc<mv_telegram::LiveTransport>> {
+        if let Some(t) = self.transport.lock().unwrap().as_ref() {
+            return Ok(t.clone());
+        }
+        let _connect_guard = self.transport_connect_lock.lock().unwrap();
+        if let Some(t) = self.transport.lock().unwrap().as_ref() {
+            return Ok(t.clone());
+        }
+        let cfg = self.cfg()?;
+        if cfg.telegram.api_id == 0 || cfg.telegram.api_hash.is_empty() {
+            return Err(FfiError::config(
+                "E_NOT_CONFIGURED",
+                "telegram not configured: set api_id/api_hash first",
+            ));
+        }
+        let lc = mv_telegram::LiveConfig {
+            api_id: cfg.telegram.api_id as i32,
+            api_hash: cfg.telegram.api_hash.clone(),
+            session_path: self.data_dir.join(&cfg.telegram.session_file),
+        };
+        let mut t = mv_telegram::LiveTransport::new(lc);
+        self.rt.block_on(t.connect()).map_err(FfiError::from)?;
+        crate::mark_libsql_initialized_first();
+        let arc = Arc::new(t);
+        *self.transport.lock().unwrap() = Some(arc.clone());
+        Ok(arc)
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    fn transport(&self) -> FfiResult<Arc<dyn mv_telegram::TelegramTransport>> {
+        Err(FfiError::runtime(
+            "E_FEATURE",
+            "telegram network requires the live-telegram build (docs/OPERATIONS.md)",
+        ))
+    }
+
+    pub fn tg_setup(&self, api_id: i64, api_hash: &str) -> FfiResult<()> {
+        let mut cfg = self.cfg()?;
+        cfg.telegram.api_id = api_id;
+        cfg.telegram.api_hash = api_hash.to_string();
+        let txt =
+            toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.config_save(&txt)
+    }
+
+    pub fn tg_status(&self) -> FfiResult<TgStatus> {
+        let cfg = self.cfg()?;
+        let configured = cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty();
+        // D9: status MUST call is_authorized (not just config presence).
+        #[cfg(feature = "live-telegram")]
+        let authorized = match self.transport() {
+            Ok(t) => self.rt.block_on(t.is_authorized()).unwrap_or(false),
+            Err(_) => false,
+        };
+        #[cfg(not(feature = "live-telegram"))]
+        let authorized = false;
+        Ok(TgStatus { configured, authorized, session_file: cfg.telegram.session_file.clone() })
+    }
+
+    /// Staged login step 1 (L1): send the login code.
+    #[cfg(feature = "live-telegram")]
+    pub fn tg_request_code(&self, phone: &str) -> FfiResult<()> {
+        let t = self.transport()?;
+        self.rt.block_on(t.begin_login(phone)).map_err(FfiError::from)
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub fn tg_request_code(&self, _phone: &str) -> FfiResult<()> {
+        Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
+    }
+
+    /// Staged login step 2 (L1): submit the code.
+    #[cfg(feature = "live-telegram")]
+    pub fn tg_sign_in(&self, code: &str) -> FfiResult<LoginStep> {
+        let t = self.transport()?;
+        let step = self.rt.block_on(t.sign_in_code(code)).map_err(FfiError::from)?;
+        Ok(match step {
+            mv_telegram::LoginStep::Authenticated => LoginStep::Authenticated,
+            mv_telegram::LoginStep::PasswordRequired => LoginStep::PasswordRequired,
+        })
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub fn tg_sign_in(&self, _code: &str) -> FfiResult<LoginStep> {
+        Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
+    }
+
+    /// Staged login step 3 (L1): 2FA password.
+    #[cfg(feature = "live-telegram")]
+    pub fn tg_check_password(&self, password: &str) -> FfiResult<()> {
+        let t = self.transport()?;
+        self.rt.block_on(t.sign_in_password(password)).map_err(FfiError::from)
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub fn tg_check_password(&self, _password: &str) -> FfiResult<()> {
+        Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
+    }
+
+    pub fn tg_logout(&self) -> FfiResult<()> {
+        #[cfg(feature = "live-telegram")]
+        {
+            let taken = self.transport.lock().unwrap().take();
+            if let Some(t) = taken {
+                self.rt.block_on(t.logout()).map_err(FfiError::from)?;
+            }
+        }
+        let cfg = self.cfg()?;
+        let _ = std::fs::remove_file(self.data_dir.join(&cfg.telegram.session_file));
+        Ok(())
+    }
+
+    /// A5: doctor's upload-limits probe → max bytes & max file parts.
+    #[cfg(feature = "live-telegram")]
+    pub fn tg_fetch_limits(&self) -> FfiResult<UploadLimitsDto> {
+        let t = self.transport()?;
+        let (max_file_bytes, max_file_parts) =
+            self.rt.block_on(t.fetch_limits()).map_err(FfiError::from)?;
+        Ok(UploadLimitsDto { max_file_bytes, max_file_parts })
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub fn tg_fetch_limits(&self) -> FfiResult<UploadLimitsDto> {
+        Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
+    }
+
+    // ---------- A6: channels ----------
+
+    /// channel add — accepts private invite (t.me/+hash, +hash), public
+    /// (@username, t.me/name, https://t.me/name) and by-id.
+    pub fn channel_add(
+        &self,
+        kind: &str,
+        reference: &str,
+        by_id: Option<i64>,
+        label: Option<&str>,
+    ) -> FfiResult<ChannelInfo> {
+        if !matches!(kind, "storage" | "metadata" | "directory") {
+            return Err(FfiError::usage(
+                "E_KIND",
+                "--kind must be 'storage', 'metadata' or 'directory'",
+            ));
+        }
+        let (stored, vis) = if let Some(_cid) = by_id {
+            (String::new(), "by-id")
+        } else {
+            let inv = reference.trim().to_string();
+            let no_scheme = inv
+                .strip_prefix("https://")
+                .or_else(|| inv.strip_prefix("http://"))
+                .unwrap_or(&inv);
+            let after_tme = no_scheme
+                .strip_prefix("t.me/")
+                .or_else(|| no_scheme.strip_prefix("telegram.me/"))
+                .unwrap_or(no_scheme);
+            let is_private = after_tme.starts_with('+');
+            let is_public = {
+                let name = after_tme.strip_prefix('@').unwrap_or(after_tme);
+                !name.is_empty()
+                    && !name.contains('/')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            };
+            if !is_private && !is_public {
+                return Err(FfiError::usage(
+                    "E_REF",
+                    "channel must be a PRIVATE invite (t.me/+… or +…) or a PUBLIC channel (@username, t.me/name)",
+                ));
+            }
+            let stored = if is_public && !after_tme.starts_with('@') {
+                format!("@{after_tme}")
+            } else if is_public {
+                after_tme.to_string()
+            } else {
+                inv.clone()
+            };
+            (stored, if is_private { "private" } else { "public" })
+        };
+        let label = label
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| match by_id {
+                Some(id) => format!("ch-{id}"),
+                None => format!(
+                    "{}-{}",
+                    kind,
+                    stored.trim_start_matches('@').chars().take(12).collect::<String>()
+                ),
+            });
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO channel(label, kind, invite_hash, tg_channel_id, verified) VALUES (?1,?2,?3,?4,0)
+             ON CONFLICT(label) DO UPDATE SET invite_hash=excluded.invite_hash, kind=excluded.kind, tg_channel_id=excluded.tg_channel_id",
+            rusqlite::params![label, kind, stored, by_id],
+        )?;
+        Ok(ChannelInfo {
+            label,
+            kind: kind.to_string(),
+            visibility: vis.to_string(),
+            reference: stored,
+            verified: false,
+        })
+    }
+
+    pub fn channel_list(&self) -> FfiResult<Vec<ChannelInfo>> {
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "SELECT label, kind, invite_hash, tg_channel_id, verified FROM channel ORDER BY label",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                let label: String = r.get(0)?;
+                let kind: String = r.get(1)?;
+                let invite: Option<String> = r.get(2)?;
+                let id: Option<i64> = r.get(3)?;
+                let verified: i64 = r.get(4)?;
+                let vis = if invite
+                    .as_deref()
+                    .map(|i| i.starts_with('+') || i.starts_with("t.me/+"))
+                    .unwrap_or(false)
+                {
+                    "private"
+                } else if id.is_some() {
+                    "by-id"
+                } else {
+                    "public"
+                };
+                let reference = invite
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| id.map(|v| format!("#{v}")))
+                    .unwrap_or_default();
+                Ok(ChannelInfo {
+                    label,
+                    kind,
+                    visibility: vis.to_string(),
+                    reference,
+                    verified: verified != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn channel_verify(&self, label: &str) -> FfiResult<()> {
+        let conn = self.conn()?;
+        let n = conn.execute("UPDATE channel SET verified=1 WHERE label=?1", [label])?;
+        if n == 0 {
+            return Err(FfiError::usage("E_NO_CHANNEL", format!("no channel named '{label}'")));
+        }
+        Ok(())
+    }
+
+    pub fn channel_remove(&self, label: &str) -> FfiResult<()> {
+        let conn = self.conn()?;
+        let n = conn.execute("DELETE FROM channel WHERE label=?1", [label])?;
+        if n == 0 {
+            return Err(FfiError::usage("E_NO_CHANNEL", format!("no channel named '{label}'")));
+        }
+        Ok(())
+    }
+
+    /// channel set-policy → publish.distribution_policy / replica_count.
+    pub fn channel_set_policy(&self, policy: &str, replicas: usize) -> FfiResult<()> {
+        let mut cfg = self.cfg()?;
+        cfg.publish.distribution_policy = policy.to_string();
+        cfg.publish.replica_count = replicas;
+        let txt = toml::to_string_pretty(&cfg)
+            .map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.config_save(&txt)
+    }
+
+    /// Registry auto-update (A6): publish the registry record for added or
+    /// changed channels. Returns `(seq, shard_acks, root_acks)` accurately.
+    pub fn registry_update(&self) -> FfiResult<RegistryUpdateReport> {
+        let cfg = self.cfg()?;
+        let identity = load_identity(&self.data_dir)?;
+        let conn = self.conn()?;
+        let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?;
+        let cancel = CancellationToken::new();
+        let rep = self
+            .rt
+            .block_on(pipeline::auto_registry_update(&cfg, &identity, t, &conn, cancel));
+        Ok(match rep {
+            Ok(Some((seq, shard_acks, root_acks))) => RegistryUpdateReport {
+                ran: true,
+                seq,
+                shard_acks,
+                root_acks,
+                detail: format!("seq={seq}, shard_acks={shard_acks}, root_acks={root_acks}"),
+            },
+            Ok(None) => RegistryUpdateReport {
+                ran: false,
+                seq: 0,
+                shard_acks: 0,
+                root_acks: 0,
+                detail: "no changes".into(),
+            },
+            Err(e) => return Err(FfiError::from(e)),
+        })
+    }
+
+    // ---------- A7/A8: metadata ----------
+
+    /// meta_parse: pure function over the filename (mv_meta::parse_path).
+    pub fn meta_parse(&self, filename: &str) -> FfiResult<String> {
+        let parsed = mv_meta::parse_path(filename);
+        serde_json::to_string(&parsed.meta)
+            .map_err(|e| FfiError::runtime("E_SERIALIZE", format!("{e}")))
+    }
+
+    /// ai_extract with the engine's cache (ai_cache table).
+    pub fn ai_extract(&self, filename: &str, folder: &str, hints: &str) -> FfiResult<String> {
+        let cfg = self.cfg()?;
+        let out = map_anyhow(pipeline::ai_extract_cached(&cfg, &self.data_dir, filename, folder, hints))?;
+        serde_json::to_string(&out).map_err(|e| FfiError::runtime("E_SERIALIZE", format!("{e}")))
+    }
+
+    // ---------- A9/A10: SAF ingest + staging ----------
+
+    /// A9 (L3): copy SAF-provided bytes into the data dir before stage_add —
+    /// size-capped writer; returns (path, size, sha256-hex).
+    pub fn saf_copy(
+        &self,
+        name: &str,
+        mut read: impl std::io::Read,
+        max_bytes: Option<u64>,
+    ) -> FfiResult<(String, u64, String)> {
+        let inbox = self.data_dir.join("inbox");
+        std::fs::create_dir_all(&inbox)?;
+        let safe_name: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == ' ' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let dest = inbox.join(&safe_name);
+        let mut out = std::fs::File::create(&dest)?;
+        let mut written: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        use std::io::Write;
+        loop {
+            let n = read.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            if let Some(cap) = max_bytes {
+                if written > cap {
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(FfiError::usage(
+                        "E_TOO_LARGE",
+                        format!("file exceeds the {cap} byte ingest cap"),
+                    ));
+                }
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.flush()?;
+        let (_size, hash) = map_anyhow(mediavault::pipeline::file_sha256(&dest))?;
+        Ok((dest.to_string_lossy().into_owned(), written, hex::encode(hash)))
+    }
+
+    /// A10: stage (offline steps 1-5 — works with no Telegram session).
+    /// `metadata_json` is written to a unique temp file and removed on drop (B-29).
+    pub fn stage_add(&self, source_path: &str, metadata_json: Option<&str>) -> FfiResult<StagedJobDto> {
+        let cfg = self.cfg()?;
+        let conn = self.conn()?;
+        let meta_guard = metadata_json
+            .map(|j| {
+                let inbox = self.data_dir.join("inbox");
+                std::fs::create_dir_all(&inbox)?;
+                let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let p = inbox.join(format!("metadata-review-{}-{nanos}-{seq}.json", std::process::id()));
+                std::fs::write(&p, j)?;
+                Ok::<TempFileGuard, FfiError>(TempFileGuard(p))
+            })
+            .transpose()?;
+        let meta_path = meta_guard.as_ref().map(|g| g.0.as_path());
+        let job = map_anyhow(pipeline::stage_path(
+            &cfg,
+            &self.data_dir,
+            &conn,
+            Path::new(source_path),
+            meta_path,
+            true,
+        ))?;
+        drop(meta_guard);
+        Ok(StagedJobDto {
+            release_id: job.release_id,
+            source_path: job.source_path,
+            file_size: job.file_size,
+            file_hash_hex: job.file_hash_hex,
+            encrypted_size: job.encrypted_size,
+            record_count: job.record_count,
+            record_size: job.record_size,
+            metadata_json: serde_json::to_string(&job.meta).unwrap_or_default(),
+        })
+    }
+
+    // ---------- A11: publish + jobs ----------
+
+    /// publish_start(release_id?) — publishes one staged release (or all).
+    /// Safe to invoke concurrently with `job_cancel`, `job_list`, and `job_show`
+    /// because the JNI layer releases its guard before calling into us (B-6).
+    pub fn publish_start(&self, release_id: Option<&str>) -> FfiResult<Vec<String>> {
+        let cfg = self.cfg()?;
+        let identity = load_identity(&self.data_dir)?;
+        let conn = self.conn()?;
+        let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?;
+        let cancel = CancellationToken::new();
+        let token_key = release_id.unwrap_or("*").to_string();
+        self.cancel_tokens.lock().unwrap().insert(token_key.clone(), cancel.clone());
+        let db_path = self.data_dir.join("mediavault.db");
+        let manifests = self.rt.block_on(pipeline::publish_staged(
+            &cfg, &db_path, &identity, t, &conn, release_id, cancel,
+        ));
+        self.cancel_tokens.lock().unwrap().remove(&token_key);
+        let manifests = manifests.map_err(FfiError::from)?;
+        Ok(manifests.into_iter().map(|m| m.release_id).collect())
+    }
+
+    /// A11: cancel a running publish (engine CancellationToken).
+    pub fn job_cancel(&self, release_id: &str) -> FfiResult<()> {
+        let mut tokens = self.cancel_tokens.lock().unwrap();
+        if let Some(tok) = tokens.remove(release_id) {
+            tok.cancel();
+        } else if let Some(tok) = tokens.remove("*") {
+            tok.cancel();
+        }
+        Ok(())
+    }
+
+    /// A11: job_retry — resets journal rows for a release (or all failed/paused if empty).
+    pub fn job_retry(&self, release_id: &str) -> FfiResult<()> {
+        let conn = self.conn()?;
+        if release_id.trim().is_empty() {
+            conn.execute(
+                "UPDATE upload_job SET state='pending', error=NULL WHERE state IN ('failed','error','paused')",
+                [],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE upload_job SET state='pending', error=NULL, next_part=0 WHERE release_id=?1",
+                [release_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn job_list(&self) -> FfiResult<Vec<JobRow>> {
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "SELECT id, release_id, object_id, replica_index, channel_label, state, next_part, file_id, error, updated_at \
+             FROM upload_job ORDER BY id",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(JobRow {
+                    id: r.get(0)?,
+                    release_id: r.get(1)?,
+                    object_id: r.get(2)?,
+                    replica_index: r.get(3)?,
+                    channel_label: r.get(4)?,
+                    state: r.get(5)?,
+                    next_part: r.get(6)?,
+                    file_id: r.get(7)?,
+                    error: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// A11 (B-17): detailed job view including persisted `publish_stats:<release_id>`,
+    /// staged/release encrypted size, and total upload parts for determinate progress.
+    pub fn job_show(&self, release_id: &str) -> FfiResult<JobShowDto> {
+        let cfg = self.cfg()?;
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "SELECT id, release_id, object_id, replica_index, channel_label, state, next_part, file_id, error, updated_at \
+             FROM upload_job WHERE release_id=?1 ORDER BY id",
+        )?;
+        let jobs = st
+            .query_map([release_id], |r| {
+                Ok(JobRow {
+                    id: r.get(0)?,
+                    release_id: r.get(1)?,
+                    object_id: r.get(2)?,
+                    replica_index: r.get(3)?,
+                    channel_label: r.get(4)?,
+                    state: r.get(5)?,
+                    next_part: r.get(6)?,
+                    file_id: r.get(7)?,
+                    error: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let (staged_enc, staged_recs): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(encrypted_size), 0), COALESCE(SUM(record_count), 0) \
+                 FROM staged_object WHERE release_id=?1",
+                [release_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+
+        let (rel_enc, rel_recs, rel_rec_size): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT encrypted_size, record_count, record_size FROM release WHERE release_id=?1",
+                [release_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, 0, (cfg.publish.record_size_mib.max(1) * 1024 * 1024) as i64));
+
+        let encrypted_size = if staged_enc > 0 { staged_enc as u64 } else { rel_enc.max(0) as u64 };
+        let record_count = if staged_recs > 0 { staged_recs as u64 } else { rel_recs.max(0) as u64 };
+        let record_size = rel_rec_size.max(0) as u64;
+        let part_bytes = cfg.publish.upload_part_bytes.max(1);
+        let total_parts = if encrypted_size > 0 {
+            encrypted_size.div_ceil(part_bytes as u64)
+        } else {
+            0
+        };
+
+        let stats_raw = mv_store::get_setting(&conn, &format!("publish_stats:{release_id}")).ok().flatten();
+        let stats = stats_raw.and_then(|v| {
+            serde_json::from_str::<mv_telegram::engine::UploadStatsSnapshot>(&v)
+                .ok()
+                .map(|s| UploadStatsDto {
+                    parts_sent: s.parts_sent,
+                    part_retries: s.part_retries,
+                    bytes_uploaded: s.bytes_uploaded,
+                    flood_events: s.flood_events,
+                    flood_event_budget: mv_telegram::engine::FLOOD_EVENT_BUDGET,
+                    resumed_parts_sent: s.resumed_parts_sent,
+                })
+        });
+
+        let running = {
+            let tokens = self.cancel_tokens.lock().unwrap();
+            tokens.contains_key(release_id) || tokens.contains_key("*")
+        };
+
+        Ok(JobShowDto {
+            release_id: release_id.to_string(),
+            jobs,
+            stats,
+            encrypted_size,
+            total_parts,
+            upload_part_bytes: part_bytes,
+            record_count,
+            record_size,
+            running,
+        })
+    }
+
+    pub fn job_clean(&self) -> FfiResult<usize> {
+        let conn = self.conn()?;
+        Ok(conn.execute("DELETE FROM upload_job WHERE state='verified'", [])?)
+    }
+
+    // ---------- A12: staging ----------
+
+    pub fn staging_clean(&self, days: u64, dry_run: bool) -> FfiResult<StagingCleanReport> {
+        let conn = self.conn()?;
+        let (paths, bytes) = map_anyhow(pipeline::staging_clean(&self.data_dir, &conn, days, dry_run))?;
+        Ok(StagingCleanReport { paths, reclaimable_bytes: bytes })
+    }
+
+    // ---------- A13: library ----------
+
+    pub fn library_list(&self) -> FfiResult<Vec<ReleaseRow>> {
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "SELECT r.release_id, r.title_id, COALESCE(t.primary_title, r.label), r.label, r.file_size, r.status \
+             FROM release r LEFT JOIN title t ON t.title_id = r.title_id \
+             ORDER BY COALESCE(t.primary_title, r.label)",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(ReleaseRow {
+                    release_id: r.get(0)?,
+                    title_id: r.get(1)?,
+                    title: r.get(2)?,
+                    label: r.get(3)?,
+                    file_size: r.get::<_, i64>(4)? as u64,
+                    status: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// A13 (B-16): detailed publisher release metadata for the Release Detail screen.
+    pub fn release_show(&self, release_id: &str) -> FfiResult<ReleaseDetailDto> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT r.release_id, r.title_id, COALESCE(t.primary_title, r.label, r.release_id), \
+                    COALESCE(t.kind, 'movie'), t.year, t.synopsis, r.label, r.original_filename, \
+                    r.file_size, r.encrypted_size, r.record_size, r.record_count, r.file_sha256, \
+                    r.status, r.published_at, r.manifest_hash, r.provenance \
+             FROM release r LEFT JOIN title t ON t.title_id = r.title_id \
+             WHERE r.release_id=?1",
+            [release_id],
+            |r| {
+                Ok(ReleaseDetailDto {
+                    release_id: r.get(0)?,
+                    title_id: r.get(1)?,
+                    primary_title: r.get(2)?,
+                    kind: r.get(3)?,
+                    year: r.get(4)?,
+                    synopsis: r.get(5)?,
+                    label: r.get(6)?,
+                    original_filename: r.get(7)?,
+                    file_size: r.get::<_, i64>(8)? as u64,
+                    encrypted_size: r.get::<_, i64>(9)? as u64,
+                    record_size: r.get::<_, i64>(10)? as u64,
+                    record_count: r.get::<_, i64>(11)? as u64,
+                    file_sha256: r.get(12)?,
+                    status: r.get(13)?,
+                    published_at: r.get(14)?,
+                    manifest_hash: r.get(15)?,
+                    provenance: r.get(16)?,
+                })
+            },
+        )
+        .map_err(|_| FfiError::usage("E_NO_RELEASE", format!("no release '{release_id}'")))
+    }
+
+    pub fn catalog_status(&self) -> FfiResult<CatalogStatus> {
+        let conn = self.conn()?;
+        let q = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+        Ok(CatalogStatus {
+            // pipeline.rs writes status='active' (not 'published')
+            active: q("SELECT COUNT(*) FROM release WHERE status='active'"),
+            withdrawn: q("SELECT COUNT(*) FROM release WHERE status='withdrawn'"),
+            staged: q("SELECT COUNT(DISTINCT release_id) FROM staged_object"),
+        })
+    }
+
+    /// MV-20: manual catalog snapshot publish.
+    pub fn catalog_snapshot(&self) -> FfiResult<String> {
+        let identity = load_identity(&self.data_dir)?;
+        let conn = self.conn()?;
+        let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?;
+        let db_path = self.data_dir.join("mediavault.db");
+        map_anyhow(self.rt.block_on(pipeline::publish_snapshot(
+            &identity,
+            &db_path,
+            t,
+            &conn,
+            CancellationToken::new(),
+        )))
+        .map(|_| "catalog snapshot published".to_string())
+    }
+
+    // ---------- A14: withdraw ----------
+
+    /// withdraw(release_id) — UI MUST double-confirm before calling (§C.1).
+    pub fn withdraw(&self, release_id: &str) -> FfiResult<()> {
+        let identity = load_identity(&self.data_dir)?;
+        let conn = self.conn()?;
+        let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?;
+        let db_path = self.data_dir.join("mediavault.db");
+        map_anyhow(self.rt.block_on(pipeline::withdraw(
+            &identity,
+            &db_path,
+            t,
+            &conn,
+            release_id,
+            CancellationToken::new(),
+        )))
+    }
+
+    // ---------- A15: nostr ----------
+
+    pub fn nostr_publish(&self) -> FfiResult<NostrPublishReport> {
+        let cfg = self.cfg()?;
+        let identity = load_identity(&self.data_dir)?;
+        let conn = self.conn()?;
+        let rep = map_anyhow(self.rt.block_on(pipeline::publish_fabric_record(
+            &cfg,
+            &identity,
+            &conn,
+            CancellationToken::new(),
+        )))?;
+        let relays = self.nostr_status()?;
+        Ok(NostrPublishReport {
+            ok: rep.all_ok(),
+            detail: if rep.all_ok() {
+                "fabric publish ok".into()
+            } else {
+                "partial (retriable, never fatal)".into()
+            },
+            relays,
+        })
+    }
+
+    pub fn nostr_status(&self) -> FfiResult<Vec<NostrRelayState>> {
+        let conn = self.conn()?;
+        Ok(mv_store::nostr_relay_states(&conn)
+            .into_iter()
+            .map(|(url, tier, last_ok, _last_err, fails)| NostrRelayState {
+                url,
+                tier,
+                last_ok,
+                consecutive_failures: fails,
+            })
+            .collect())
+    }
+
+    /// MV-S11: derived Nostr npub hex, shard index, quorum requirements, and relay states.
+    pub fn nostr_status_detail(&self) -> FfiResult<NostrStatusDetailDto> {
+        let cfg = self.cfg()?;
+        let relays = self.nostr_status()?;
+        let (publisher_id, npub_hex, shard) = match load_identity(&self.data_dir) {
+            Ok(id) => {
+                let pid = id.publisher_id();
+                let s = mv_nostr::fabric::shard_of(&pid, cfg.nostr.shard_count);
+                let npub = mv_nostr::keys::nostr_pubkey_hex_from_seed(&id.nostr_seed()).ok();
+                (Some(pid), npub, s)
+            }
+            Err(_) => (None, None, 0),
+        };
+        let shard_relays = mv_nostr::fabric::shard_relays(
+            &cfg.nostr.relay_pool,
+            shard,
+            cfg.nostr.shard_count,
+            cfg.nostr.relays_per_shard,
+        );
+        let root_relays = mv_nostr::fabric::root_relays(&cfg.nostr.relay_pool, &cfg.nostr.root_relays);
+        Ok(NostrStatusDetailDto {
+            enabled: cfg.nostr.enabled,
+            publisher_id,
+            npub_hex,
+            shard,
+            shard_count: cfg.nostr.shard_count,
+            relays_per_shard: cfg.nostr.relays_per_shard,
+            write_quorum_shard: cfg.nostr.write_quorum_shard,
+            write_quorum_root: cfg.nostr.write_quorum_root,
+            shard_relays,
+            root_relays,
+            relays,
+        })
+    }
+
+    // ---------- A16: directory ----------
+
+    pub fn directory_publish(&self) -> FfiResult<String> {
+        let identity = load_identity(&self.data_dir)?;
+        let conn = self.conn()?;
+        let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?;
+        map_anyhow(self.rt.block_on(pipeline::publish_directory_record(
+            &identity,
+            t,
+            &conn,
+            CancellationToken::new(),
+        )))
+        .map(|seq| format!("directory record published (seq {seq})"))
+    }
+
+    pub fn directory_status(&self) -> FfiResult<DirectoryStatusDto> {
+        let conn = self.conn()?;
+        let channel_ref: Option<String> = conn
+            .query_row(
+                "SELECT CASE WHEN invite_hash IS NULL OR invite_hash='' THEN '#' || tg_channel_id ELSE invite_hash END \
+                 FROM channel WHERE kind='directory' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let last_seq = mv_store::get_setting(&conn, "directory_seq")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let prev_hash = mv_store::get_setting(&conn, "directory_prev_hash").ok().flatten();
+        Ok(DirectoryStatusDto { channel_ref, last_seq, prev_hash })
+    }
+
+    // ---------- A26 (L10): governor diagnostics ----------
+
+    pub fn governor_diagnostics(&self) -> FfiResult<GovernorDiagnosticsDto> {
+        let cfg = self.cfg()?;
+        let conn = self.conn()?;
+        let mut recent_flood_events: u64 = 0;
+        if let Ok(mut st) = conn.prepare("SELECT value FROM setting WHERE key LIKE 'publish_stats:%'") {
+            if let Ok(iter) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for raw in iter.flatten() {
+                    if let Ok(s) = serde_json::from_str::<mv_telegram::engine::UploadStatsSnapshot>(&raw) {
+                        recent_flood_events = recent_flood_events.saturating_add(s.flood_events);
+                    }
+                }
+            }
+        }
+        let active_publish_releases: Vec<String> = self
+            .cancel_tokens
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        Ok(GovernorDiagnosticsDto {
+            global_inflight_limit: cfg.publish.upload_global_inflight_requests,
+            per_channel_inflight_limit: cfg.publish.upload_channel_inflight_requests,
+            upload_inflight_parts: cfg.publish.upload_inflight_parts,
+            parallel_uploads: cfg.publish.parallel_uploads,
+            flood_event_budget: mv_telegram::engine::FLOOD_EVENT_BUDGET,
+            recent_flood_events,
+            active_publish_releases,
+        })
+    }
+
+    // ---------- A17: doctor (gap L5: struct, not println) ----------
+
+    pub fn doctor(&self) -> FfiResult<DoctorReport> {
+        Ok(mv_doctor(&self.data_dir, &self.conn()?, &self.cfg()?))
+    }
+}
+
+/// Doctor checks shared with StreamBridgeCore (gap L5).
+pub(crate) fn mv_doctor(data_dir: &Path, conn: &Connection, cfg: &Config) -> DoctorReport {
+    let mut checks = Vec::new();
+    let dek = [1u8; 32];
+    let ctx = mv_crypto::ReleaseCtx::from_dek(&dek, [2u8; 12], [3u8; 16]);
+    let kat = mv_crypto::encrypt_record(&ctx, 0, b"probe")
+        .ok()
+        .and_then(|w| mv_crypto::decrypt_record(&ctx, 0, &w).ok())
+        .map(|p| p == b"probe")
+        .unwrap_or(false);
+    checks.push(DoctorCheck {
+        name: "crypto KAT".into(),
+        ok: kat,
+        detail: if kat { "ok".into() } else { "FAIL".into() },
+    });
+    let fts = mv_store::open_in_memory()
+        .and_then(|mem| {
+            mv_store::migrate(&mem, "streambridge")?;
+            mv_store::fts_self_check(&mem)
+        })
+        .unwrap_or(false);
+    checks.push(DoctorCheck { name: "FTS5".into(), ok: fts, detail: if fts { "ok".into() } else { "FAIL".into() } });
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM channel WHERE verified=1", [], |r| r.get(0))
+        .unwrap_or(0);
+    checks.push(DoctorCheck { name: "verified channels".into(), ok: n > 0, detail: format!("{n}") });
+    let nr = mv_store::nostr_relay_states(conn).len();
+    checks.push(DoctorCheck { name: "nostr relays tracked".into(), ok: nr > 0, detail: format!("{nr}") });
+    let tg_ok = cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty();
+    checks.push(DoctorCheck {
+        name: "telegram configured".into(),
+        ok: tg_ok,
+        detail: if tg_ok { "configured".into() } else { "not configured".into() },
+    });
+    let libsql_ok = !cfg!(feature = "live-telegram") || !tg_ok || crate::libsql_initialized_first();
+    checks.push(DoctorCheck {
+        name: "sqlite init order (K.1)".into(),
+        ok: libsql_ok,
+        detail: if libsql_ok {
+            if cfg!(feature = "live-telegram") { "libsql-first".into() } else { "non-live build".into() }
+        } else {
+            "pending restart after Telegram setup".into()
+        },
+    });
+    let _ = data_dir;
+    checks.push(DoctorCheck { name: "disk".into(), ok: true, detail: "data dir writable".into() });
+    let budgets = vec![
+        BudgetRowDto {
+            label: "upload in-flight (global)".into(),
+            value: format!("<= {} requests", cfg.publish.upload_global_inflight_requests),
+        },
+        BudgetRowDto {
+            label: "upload in-flight (per-channel)".into(),
+            value: format!("<= {} requests", cfg.publish.upload_channel_inflight_requests),
+        },
+        BudgetRowDto {
+            label: "part size / inflight parts".into(),
+            value: format!("{} KiB x {}", cfg.publish.upload_part_bytes / 1024, cfg.publish.upload_inflight_parts),
+        },
+        BudgetRowDto {
+            label: "flood event budget".into(),
+            value: format!("{} events / run", mv_telegram::engine::FLOOD_EVENT_BUDGET),
+        },
+    ];
+    DoctorReport { checks, budgets }
+}

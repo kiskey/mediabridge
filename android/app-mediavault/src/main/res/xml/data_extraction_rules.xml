@@ -1,0 +1,8 @@
+
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Section G: identity key, session file and config (secrets) never leave
+     the device via backup/transfer. -->
+<data-extraction-rules>
+    <cloud-backup><exclude domain="root" path="." /></cloud-backup>
+    <device-transfer><exclude domain="root" path="." /></device-transfer>
+</data-extraction-rules>

@@ -1,0 +1,37 @@
+{
+ "_comment": "KAT fixture generated per SRD \u00a76 (frozen). Cross-check: python cryptography XChaCha20Poly1305 + HKDF-SHA256; see scripts/gen_crypto_vectors.py. openssl has no XChaCha20-Poly1305 AEAD, so the independent implementation is python-cryptography.",
+ "hkdf": {
+  "ikm_catalog_secret": "0101010101010101010101010101010101010101010101010101010101010101",
+  "salt": "02020202020202020202020202020202",
+  "catalog_key": "c0e24abc976604e6c79dc6a94d1ec8ff122f5a2c718e45a1deab302d21a967a8",
+  "key_wrap_key": "ad6b1deb06bd335f32d1b590c68c2ce35d174d3124629a4b0c873fbb5f878b5e",
+  "record_key_ikm": "1111111111111111111111111111111111111111111111111111111111111111",
+  "record_key_salt": "22222222222222222222222222222222",
+  "record_key": "ea65835ffae16470bf3117769c4fc75405019b257da15e23ac3a013699e738d3"
+ },
+ "record": {
+  "release_id_hex": "333333333333333333333333",
+  "nonce_prefix_hex": "22222222222222222222222222222222",
+  "record_size": 1048576,
+  "r0": {
+   "index": 0,
+   "plaintext_len": 1048576,
+   "wire_sha256": "9eb6a362f78d194c5b454e7b3e503becd57598cc724c765f81a4549356e5bfc5",
+   "wire_first32": "f12152bfb4eb31921ec8c3cc77fffced059c7d8b2784c8ed01ff75bc16ed4989",
+   "wire_last32": "3ddd8344c1359616e0b00a8b5433ced3139a904cecddff0c6c5a3fbfa9927973"
+  },
+  "r1": {
+   "index": 1,
+   "plaintext_len": 3,
+   "wire_hex": "ccfd0bb2611b8f90a63e76df58975c194c326e",
+   "plaintext_hex": "616263"
+  }
+ },
+ "dek_wrap": {
+  "key_wrap_key": "ad6b1deb06bd335f32d1b590c68c2ce35d174d3124629a4b0c873fbb5f878b5e",
+  "release_id_hex": "333333333333333333333333",
+  "wrap_nonce_hex": "444444444444444444444444444444444444444444444444",
+  "wrapped_dek_hex": "33249b8e1058a8f9883759298b52737ccd8afb4e83b2dbf15817e800f413c1df43a87aaed6652b3c6f4ac0397685c1e2",
+  "dek_hex": "1111111111111111111111111111111111111111111111111111111111111111"
+ }
+}

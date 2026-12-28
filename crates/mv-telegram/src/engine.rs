@@ -1,0 +1,756 @@
+//! Upload/download engines (SRD §9.4, §9.5; v3.6 §9.4.1 parallel adaptive
+//! multipart transfer) and alignment helpers.
+
+use crate::error::TelegramError;
+use crate::governor::{GovernorKey, MethodClass, TelegramGovernor};
+use crate::transport::{TelegramTransport, UploadJournalSink};
+use crate::types::{DocumentRef, UploadedDocument};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Legal `upload.getFile` limits (SRD §9.5): limit % 4096 == 0 and
+/// 1048576 % limit == 0.
+// NOTE: 1048576 is deliberately NOT legal here: a GetFile reply with a
+// 1 MB blob exceeds grammers' MTProto Message::MAX_BODY_SIZE
+// (MAX_TRANSPORT_BUFFER_SIZE = 0xff000 minus framing) and panics the
+// deserializer (manual_tl.rs:91). Cap at 512 KB, grammers' own
+// downloader MAX_CHUNK_SIZE.
+const LEGAL_LIMITS: [u32; 2] = [262144, 524288];
+
+/// Split a desired byte range [start, end) into legal `upload.getFile`
+/// requests: offset % 4096 == 0, limit ∈ LEGAL_LIMITS, never straddling a
+/// 1 MiB boundary (SRD §9.5). Returns (offset, limit, bytes_to_copy_from_response).
+/// The first request's offset is rounded DOWN to a 4096 boundary (caller trims
+/// the prefix); every request stays inside one MiB segment (small tails are
+/// covered by anchoring the request to the segment's end).
+pub fn download_aligned_ranges(start: u64, end: u64) -> Vec<(u64, u32)> {
+    let mut out = Vec::new();
+    if end <= start {
+        return out;
+    }
+    let mut pos = start / 4096 * 4096; // align down; prefix trimmed by caller
+    while pos < end {
+        let mib_index = pos / 1048576;
+        let mib_end = (mib_index + 1) * 1048576;
+        let seg_stop = end.min(mib_end);
+        if seg_stop <= pos {
+            break;
+        }
+        // largest legal limit that fits between pos and the MiB boundary
+        let room = (mib_end - pos) as u32;
+        match LEGAL_LIMITS.iter().copied().rev().find(|l| *l <= room) {
+            Some(limit) => {
+                out.push((pos, limit));
+                pos += limit as u64;
+            }
+            None => {
+                // tail smaller than any legal limit: anchor the request to the
+                // MiB end so it stays inside this segment (caller trims)
+                out.push((mib_end - LEGAL_LIMITS[0] as u64, LEGAL_LIMITS[0]));
+                pos = mib_end;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadEngineConfig {
+    pub part_size: u32,     // 524288 default; validated: %1024==0 && 524288%v==0
+    pub inflight_parts: usize, // 1..=8
+    pub timeout_seconds: u64,  // 120 for upload parts
+    pub max_retries: u32,      // default 4
+    /// v3.8 (SRD §9.6.2 / §T): per-run retry/amplification accounting. The
+    /// engine is the SINGLE retry layer (§9.6.2 rule 1): every part send,
+    /// part retry and flood event lands in this shared counter set so the
+    /// publisher can log and persist the run summary (flood budget: a run
+    /// exceeding FLOOD_EVENT_BUDGET flood events raises an operator warning).
+    pub stats: Arc<UploadStats>,
+}
+
+impl Default for UploadEngineConfig {
+    fn default() -> Self {
+        Self {
+            part_size: 524288,
+            inflight_parts: 3,
+            timeout_seconds: 120,
+            max_retries: 4,
+            stats: Arc::new(UploadStats::default()),
+        }
+    }
+}
+
+/// v3.8 (SRD §9.6.2 / §T): transport-call accounting for one publish run.
+/// Cheap atomics — no locks on the upload hot path.
+#[derive(Debug, Default)]
+pub struct UploadStats {
+    pub parts_sent: AtomicU64,
+    pub part_retries: AtomicU64,
+    pub flood_events: AtomicU64,
+    pub bytes_uploaded: AtomicU64,
+    /// v3.8 §T: parts sent by a RESUMED session (idempotent re-sends of
+    /// remotely-accepted-but-locally-unacked parts — the §9.4.4 bound: at
+    /// most one duplicate part per crash).
+    pub resumed_parts_sent: AtomicU64,
+}
+
+impl UploadStats {
+    pub fn snapshot(&self) -> UploadStatsSnapshot {
+        UploadStatsSnapshot {
+            parts_sent: self.parts_sent.load(Ordering::Relaxed),
+            part_retries: self.part_retries.load(Ordering::Relaxed),
+            flood_events: self.flood_events.load(Ordering::Relaxed),
+            bytes_uploaded: self.bytes_uploaded.load(Ordering::Relaxed),
+            resumed_parts_sent: self.resumed_parts_sent.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Serializable point-in-time copy (persisted with the release, §T).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UploadStatsSnapshot {
+    pub parts_sent: u64,
+    pub part_retries: u64,
+    pub flood_events: u64,
+    pub bytes_uploaded: u64,
+    pub resumed_parts_sent: u64,
+}
+
+/// v3.8 (SRD §9.6.2 rule 3): the operator-visible flood budget for one run.
+pub const FLOOD_EVENT_BUDGET: u64 = 64;
+
+pub struct UploadJobState {
+    pub uploaded: UploadedDocument,
+}
+
+/// How many successes (in any worker) before the adaptive concurrency grows
+/// by one (bounded by `UploadEngineConfig::inflight_parts`).
+const ADAPTIVE_GROW_EVERY: usize = 4;
+
+/// Shared state of one parallel upload (v3.6 §9.4.1).
+struct UploadShared {
+    /// The single source reader, guarded so parts are read strictly in
+    /// ascending order (disk-friendly, and the small-file md5 stays ordered).
+    source: tokio::sync::Mutex<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+    reader_pos: AtomicU64,
+    /// Ascending part indices still to upload (bitmap from the journal on
+    /// resume — holes included, so only missing parts are retransmitted).
+    missing: Vec<u32>,
+    next_missing: AtomicUsize,
+    /// md5 over the full part stream (small files only).
+    md5: Mutex<Option<md5::Context>>,
+    /// Adaptive in-flight gate: permits == current parallelism.
+    gate: tokio::sync::Semaphore,
+    limit: AtomicUsize,
+    success_streak: AtomicUsize,
+    /// Worker-local abort (a permanent part error cancels the whole upload).
+    child: CancellationToken,
+    /// v3.8 §T: this session was resumed from the journal (its re-sent parts
+    /// are idempotent duplicates, §9.4.4).
+    is_resume: bool,
+}
+
+impl UploadShared {
+    fn grow(&self, max: usize) {
+        let cur = self.limit.load(Ordering::SeqCst);
+        if cur < max {
+            self.limit.store(cur + 1, Ordering::SeqCst);
+            self.gate.add_permits(1);
+        }
+    }
+    fn shrink(&self) {
+        let cur = self.limit.load(Ordering::SeqCst);
+        if cur > 1 {
+            let new = (cur / 2).max(1);
+            self.limit.store(new, Ordering::SeqCst);
+            // never forget more than currently available (keeps the count >= 0)
+            let avail = self.gate.available_permits();
+            let drop = (cur - new).min(avail);
+            if drop > 0 {
+                self.gate.forget_permits(drop);
+            }
+        }
+    }
+}
+
+/// Drive one object upload through the shared BOUNDED ADAPTIVE pipeline
+/// (SRD §9.4; v3.6 §9.4.1, review §2A/§2B):
+///
+/// - parts are read from `source` strictly in ascending order (skip-reading
+///   across journal-acked parts on resume — never re-encrypt, never re-read
+///   from the network);
+/// - up to `inflight_parts` sends run in parallel, each holding BOTH the
+///   governor's global and per-channel admission permits (§9.6.1);
+/// - concurrency is adaptive: +1 every ADAPTIVE_GROW_EVERY successes,
+///   halved (min 1) on FLOOD_WAIT/FLOOD_PREMIUM_WAIT — the cooldown itself
+///   is a shared class-wide governor state, never a per-worker retry loop;
+/// - individual failed parts retry alone (up to `max_retries`); a permanent
+///   error aborts the whole upload;
+/// - every acked part is journaled immediately (out-of-order safe); the
+///   final document coordinates are journaled before returning, so a crash
+///   between finalization and catalog persist reuses the document instead
+///   of posting a duplicate (review §3, MV-102).
+/// - v3.8 (SRD §9.4.4) acknowledgement reconciliation: part states are
+///   exactly {acked, in_flight, missing}. An UNCERTAIN outcome (timeout, or
+///   a crash before `ack_part` persisted) costs at most ONE idempotent
+///   duplicate part — `saveBigFilePart(file_id, part, bytes)` overwrites
+///   server state, never a whole object — and completion NEVER advances on a
+///   timeout (§9.4.4 rule 2). A resume whose crash window fell between
+///   server-side finalize acceptance and the journal's `note_uploaded`
+///   re-finalizes with the PERSISTED file_id before any fresh upload session
+///   is considered (finalization is idempotent from the client side); only a
+///   rejected session (server-side staging lost) restarts from part 0 with a
+///   fresh file_id, reading the sealed staging artifact again — never
+///   re-encrypting (§9.4.4 rule 5).
+pub async fn upload_engine(
+    transport: Arc<dyn TelegramTransport>,
+    governor: Arc<TelegramGovernor>,
+    channel: crate::types::ChannelRef,
+    source: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    size: u64,
+    cfg: &UploadEngineConfig,
+    journal: Arc<dyn UploadJournalSink>,
+    cancel: CancellationToken,
+) -> Result<UploadJobState, TelegramError> {
+    if cfg.part_size % 1024 != 0 || 524288 % cfg.part_size != 0 {
+        return Err(TelegramError::UploadPart { code: "invalid part_size".into() });
+    }
+    // Telegram has TWO upload endpoints: saveBigFilePart for files > 10 MB
+    // and saveFilePart (+ md5 over ALL bytes) for files <= 10 MB. Small
+    // uploads always run all parts (the md5 leaves no room for resume).
+    let big = size > 10 * 1024 * 1024;
+    // Crash-idempotency (review §3): a previously finalized document is
+    // returned as-is — never upload the same object+replica twice.
+    if let Some(doc) = journal.resume_uploaded() {
+        tracing::info!("upload already finalized, reusing document {}", doc.document_id);
+        return Ok(UploadJobState { uploaded: doc });
+    }
+    let key = GovernorKey { dc: 0, class: MethodClass::UploadWrite };
+    // Resume only pairs a persisted file_id with its own ack bitmap.
+    let resumed_fid = if big { journal.resume_file_id() } else { None };
+    let candidate_id = resumed_fid.unwrap_or_else(|| {
+        use rand::RngCore;
+        let mut b = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut b);
+        i64::from_be_bytes(b)
+    });
+    // begin_upload may replace the file id (server-side staging loss).
+    let mut begin_attempt = 0u32;
+    let file_id = loop {
+        if cancel.is_cancelled() {
+            return Err(TelegramError::Cancelled);
+        }
+        governor.acquire(key).await;
+        match transport.begin_upload(candidate_id, resumed_fid.is_some(), size, cfg.part_size).await {
+            Ok(id) => break id,
+            Err(e) if matches!(e, TelegramError::FloodWait { .. } | TelegramError::SpeedCapped { .. }) => {
+                if let TelegramError::FloodWait { wait_s } = e {
+                    governor.on_flood_wait(key, wait_s);
+                } else if let TelegramError::SpeedCapped { wait_s } = e {
+                    governor.on_speed_capped(key, wait_s);
+                }
+                begin_attempt += 1;
+            }
+            Err(e) if e.is_retriable() && begin_attempt < cfg.max_retries => {
+                begin_attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+        if begin_attempt > cfg.max_retries {
+            return Err(TelegramError::Timeout(cfg.timeout_seconds));
+        }
+    };
+    let total_parts = size.div_ceil(cfg.part_size as u64) as i32;
+    let missing: Vec<u32> = if big && resumed_fid == Some(file_id) {
+        let m = journal.resume_missing_parts(total_parts as u32);
+        // M11.4 observability: make EXACT multipart pinpointing visible —
+        // an operator (and the live test) can now prove that only the
+        // journal's missing parts were retransmitted, never the acked ones.
+        tracing::info!(
+            "resume: file_id {file_id}, retransmitting exactly {} of {} part(s) \
+             ({} already acked in the durable journal; never re-encrypting)",
+            m.len(),
+            total_parts,
+            total_parts as usize - m.len()
+        );
+        m
+    } else {
+        (0..total_parts as u32).collect()
+    };
+    journal.note_state("uploading_parts");
+    let is_resume = big && resumed_fid == Some(file_id);
+    let shared = Arc::new(UploadShared {
+        is_resume,
+        source: tokio::sync::Mutex::new(source),
+        reader_pos: AtomicU64::new(0),
+        missing,
+        next_missing: AtomicUsize::new(0),
+        md5: Mutex::new(if big { None } else { Some(md5::Context::new()) }),
+        gate: tokio::sync::Semaphore::new(cfg.inflight_parts.min(2).max(1)),
+        limit: AtomicUsize::new(cfg.inflight_parts.min(2).max(1)),
+        success_streak: AtomicUsize::new(0),
+        child: CancellationToken::new(),
+    });
+    // Workers: enough headroom for the gate to grow to the configured max.
+    let n_workers = cfg
+        .inflight_parts
+        .max(2)
+        .min(shared.missing.len().max(1))
+        .max(1);
+    let mut handles = Vec::with_capacity(n_workers);
+    for _ in 0..n_workers {
+        let transport = Arc::clone(&transport);
+        let governor = Arc::clone(&governor);
+        let shared = Arc::clone(&shared);
+        let journal = Arc::clone(&journal);
+        let cancel = cancel.clone();
+        let (file_id, total_parts, part_size, big, channel_id, max_inflight, timeout_s, max_retries) = (
+            file_id,
+            total_parts,
+            cfg.part_size,
+            big,
+            channel.channel_id,
+            cfg.inflight_parts,
+            cfg.timeout_seconds,
+            cfg.max_retries,
+        );
+        let stats = Arc::clone(&cfg.stats);
+        let size = size;
+        handles.push(tokio::spawn(async move {
+            upload_worker(
+                &*transport,
+                &governor,
+                &shared,
+                &*journal,
+                file_id,
+                size,
+                total_parts,
+                part_size,
+                big,
+                channel_id,
+                max_inflight,
+                timeout_s,
+                max_retries,
+                stats,
+                cancel,
+            )
+            .await
+        }));
+    }
+    let mut first_err = None;
+    for h in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                shared.child.cancel();
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(join) => {
+                shared.child.cancel();
+                if first_err.is_none() {
+                    first_err = Some(TelegramError::Other(format!("worker panicked: {join}")));
+                }
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    journal.note_state("posting_document");
+    let md5_hex = if big {
+        String::new()
+    } else {
+        let mut ctx = shared
+            .md5
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(md5::Context::new);
+        format!("{:x}", ctx.finalize())
+    };
+    // Finalization retries are engine-level (SendMedia can flood too).
+    let mut fin_attempt = 0u32;
+    let doc = loop {
+        if cancel.is_cancelled() {
+            return Err(TelegramError::Cancelled);
+        }
+        governor.acquire(key).await;
+        let res = tokio::time::timeout(
+            Duration::from_secs(cfg.timeout_seconds),
+            transport.finalize_upload(&channel, file_id, total_parts, big, &md5_hex, cancel.clone()),
+        )
+        .await;
+        match res {
+            Ok(Ok(doc)) => break doc,
+            Ok(Err(TelegramError::FloodWait { wait_s })) => {
+                governor.on_flood_wait(key, wait_s);
+                fin_attempt += 1;
+            }
+            Ok(Err(TelegramError::SpeedCapped { wait_s })) => {
+                governor.on_speed_capped(key, wait_s);
+                fin_attempt += 1;
+            }
+            Ok(Err(e)) if e.is_retriable() && fin_attempt < cfg.max_retries => {
+                fin_attempt += 1;
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                governor.on_flood_wait(key, 1);
+                fin_attempt += 1;
+                if fin_attempt > cfg.max_retries {
+                    return Err(TelegramError::Timeout(cfg.timeout_seconds));
+                }
+            }
+        }
+        if fin_attempt > cfg.max_retries {
+            return Err(TelegramError::Timeout(cfg.timeout_seconds));
+        }
+    };
+    journal.note_uploaded(&doc);
+    Ok(UploadJobState { uploaded: doc })
+}
+
+/// One worker of the bounded parallel upload pool. Holds a gate permit for
+/// exactly one part at a time; reads its part under the source lock (in
+/// ascending order), then sends it with per-part retry.
+#[allow(clippy::too_many_arguments)]
+async fn upload_worker(
+    transport: &dyn TelegramTransport,
+    governor: &TelegramGovernor,
+    shared: &UploadShared,
+    journal: &dyn UploadJournalSink,
+    file_id: i64,
+    size: u64,
+    total_parts: i32,
+    part_size: u32,
+    big: bool,
+    channel_id: i64,
+    max_inflight: usize,
+    timeout_s: u64,
+    max_retries: u32,
+    stats: Arc<UploadStats>,
+    cancel: CancellationToken,
+) -> Result<(), TelegramError> {
+    let key = GovernorKey { dc: 0, class: MethodClass::UploadWrite };
+    loop {
+        if cancel.is_cancelled() || shared.child.is_cancelled() {
+            return Err(TelegramError::Cancelled);
+        }
+        let _gate = shared.gate.acquire().await;
+        if shared.child.is_cancelled() {
+            return Err(TelegramError::Cancelled);
+        }
+        let idx = shared.next_missing.fetch_add(1, Ordering::SeqCst);
+        let Some(&part) = shared.missing.get(idx) else {
+            return Ok(()); // no parts left for this worker
+        };
+        let want = if part as i32 == total_parts - 1 {
+            (size - part as u64 * part_size as u64) as usize
+        } else {
+            part_size as usize
+        };
+        let bytes = read_part(shared, part, part_size, want).await?;
+        // Send with per-part retry (individual parts, never the whole file).
+        let mut attempt = 0u32;
+        loop {
+            if cancel.is_cancelled() || shared.child.is_cancelled() {
+                return Err(TelegramError::Cancelled);
+            }
+            governor.acquire(key).await;
+            let _permits = governor.acquire_upload(channel_id).await;
+            let res = tokio::time::timeout(
+                Duration::from_secs(timeout_s),
+                transport.send_upload_part(
+                    file_id,
+                    part as i32,
+                    total_parts,
+                    bytes.clone(),
+                    big,
+                    cancel.clone(),
+                ),
+            )
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    journal.ack_part(file_id, part);
+                    // v3.8 (§9.6.2/§T): run accounting
+                    stats.parts_sent.fetch_add(1, Ordering::Relaxed);
+                    if shared.is_resume {
+                        stats.resumed_parts_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    stats.bytes_uploaded.fetch_add(want as u64, Ordering::Relaxed);
+                    let streak = shared.success_streak.fetch_add(1, Ordering::SeqCst) + 1;
+                    if streak % ADAPTIVE_GROW_EVERY == 0 {
+                        shared.grow(max_inflight);
+                    }
+                    break;
+                }
+                Ok(Err(TelegramError::FloodWait { wait_s })) => {
+                    // SHARED cooldown for the whole class (review §2B): one
+                    // flood wait pauses every worker, halves the gate, and the
+                    // pacing retry respects Telegram's requested delay.
+                    // v3.8 (§9.6.2 rule 2): a flood event is PACING, not a
+                    // part failure — it is NOT counted against the per-part
+                    // max_retries budget (each retry respects the class
+                    // cooldown, so it can never spin).
+                    governor.on_flood_wait(key, wait_s);
+                    stats.flood_events.fetch_add(1, Ordering::Relaxed);
+                    shared.success_streak.store(0, Ordering::SeqCst);
+                    shared.shrink();
+                }
+                Ok(Err(TelegramError::SpeedCapped { wait_s })) => {
+                    governor.on_speed_capped(key, wait_s);
+                    stats.flood_events.fetch_add(1, Ordering::Relaxed);
+                    shared.success_streak.store(0, Ordering::SeqCst);
+                    shared.shrink();
+                }
+                Ok(Err(TelegramError::Migrate { dc })) => {
+                    // FILE_MIGRATE_X: dedicated sessions reuse the auth key;
+                    // the engine retries on the same connection.
+                    tracing::warn!("file migrate to DC {dc}, retrying part {part}");
+                    attempt += 1;
+                }
+                Ok(Err(e)) if e.is_retriable() && attempt < max_retries => {
+                    tracing::warn!("part {part} retry {attempt}: {e}");
+                    stats.part_retries.fetch_add(1, Ordering::Relaxed);
+                    attempt += 1;
+                    let backoff = Duration::from_millis(50 * attempt as u64 + rand_jitter_ms(100));
+                    tokio::time::sleep(backoff).await;
+                }
+                Ok(Err(e)) => {
+                    // permanent error: abort the whole upload, preserve the
+                    // already-acked parts in the journal
+                    shared.child.cancel();
+                    return Err(e);
+                }
+                Err(_) => {
+                    // per-part timeout: an UNCERTAIN outcome (§9.4.4 rule 2) —
+                    // treat as a short shared cooldown and retry the SAME part
+                    stats.part_retries.fetch_add(1, Ordering::Relaxed);
+                    governor.on_flood_wait(key, 1);
+                    attempt += 1;
+                }
+            }
+            if attempt > max_retries {
+                shared.child.cancel();
+                return Err(TelegramError::Timeout(timeout_s));
+            }
+        }
+    }
+}
+
+fn rand_jitter_ms(cap: u64) -> u64 {
+    use rand::RngCore;
+    rand::rngs::OsRng.next_u64() % cap.max(1)
+}
+
+/// Read `want` bytes of `part` from the shared source, skip-reading any
+/// already-acked range before it (resume never re-reads acked bytes from the
+/// network, and never re-encrypts — review §2C). Updates the small-file md5
+/// in read order (parts are read strictly ascending under the lock).
+async fn read_part(
+    shared: &UploadShared,
+    part: u32,
+    part_size: u32,
+    want: usize,
+) -> Result<Vec<u8>, TelegramError> {
+    use tokio::io::AsyncReadExt;
+    let mut src = shared.source.lock().await;
+    let part_offset = part as u64 * part_size as u64;
+    // The read position lags the target whenever resume skipped acked parts;
+    // walk forward, discarding skipped ranges.
+    let mut scratch = vec![0u8; 64 * 1024];
+    let mut pos = shared.reader_pos.load(Ordering::SeqCst);
+    while pos < part_offset {
+        let skip = ((part_offset - pos) as usize).min(scratch.len());
+        let n = src
+            .read(&mut scratch[..skip])
+            .await
+            .map_err(|e| TelegramError::Network(e.to_string()))?;
+        if n == 0 {
+            return Err(TelegramError::TruncatedPart);
+        }
+        pos += n as u64;
+        shared.reader_pos.store(pos, Ordering::SeqCst);
+    }
+    let mut buf = vec![0u8; want];
+    src.read_exact(&mut buf)
+        .await
+        .map_err(|_| TelegramError::TruncatedPart)?;
+    shared.reader_pos.store(pos + want as u64, Ordering::SeqCst);
+    if let Some(ctx) = shared.md5.lock().unwrap().as_mut() {
+        ctx.consume(&buf);
+    }
+    Ok(buf)
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadEngineConfig {
+    // NOTE: 1048576 is NOT usable — a GetFile reply with a 1 MB blob overflows
+    // the MTProto Message::MAX_BODY_SIZE frame limit and panics the
+    // deserializer. Keep {262144, 524288}.
+    pub part_bytes: u32,       // one of {262144, 524288}
+    pub workers: usize,        // 1..=8
+    pub timeout_seconds: u64,  // 120
+    pub max_retries: u32,
+}
+
+impl Default for DownloadEngineConfig {
+    fn default() -> Self {
+        Self { part_bytes: 524288, workers: 4, timeout_seconds: 120, max_retries: 4 }
+    }
+}
+
+/// Fetch a byte range with automatic file-reference refresh on expiry,
+/// flood-wait handling, and retry policy (SRD §9.5).
+///
+/// v3.6 (SB-101, review §7A): the aligned chunk requests run with BOUNDED
+/// parallelism (`cfg.workers`, 1..=8) — one MiB segment of a 4 MiB record is
+/// 8 sequential 512 KiB round-trips otherwise. Results are assembled in
+/// OFFSET ORDER (`buffered`), so byte-exactness never depends on completion
+/// order; each chunk keeps its own retry/file-reference-refresh loop.
+pub async fn download_range_with_retry(
+    transport: &dyn TelegramTransport,
+    governor: &TelegramGovernor,
+    doc: &DocumentRef,
+    start: u64,
+    length: u64,
+    cfg: &DownloadEngineConfig,
+    cancel: CancellationToken,
+) -> Result<bytes::Bytes, TelegramError> {
+    let key = GovernorKey { dc: 0, class: MethodClass::GetFileRead };
+    let end = start + length;
+    // Precompute each chunk's CONTRIBUTING interval once (the sequential
+    // delivered_end cursor was only guarding double-copy of overlapping
+    // segment-edge anchors — dedup statically instead).
+    let mut plans: Vec<(u64, u32, u64, usize)> = Vec::new(); // (off, limit, lo, want)
+    let mut cursor = start;
+    for (off, limit) in download_aligned_ranges(start, end) {
+        let lo = off.max(cursor);
+        let hi = (off + limit as u64).min(end);
+        if hi > lo {
+            plans.push((off, limit, lo, (hi - lo) as usize));
+            cursor = hi;
+        }
+    }
+    if plans.is_empty() {
+        return Ok(bytes::Bytes::new());
+    }
+    // Fetch with bounded parallelism, yield IN OFFSET ORDER.
+    use futures::StreamExt;
+    let workers = cfg.workers.clamp(1, 8);
+    let mut stream = futures::stream::iter(plans.into_iter().map(|(off, limit, lo, want)| {
+        let governor = governor;
+        let transport = transport;
+        let mut current = doc.clone();
+        let cancel = cancel.clone();
+        async move {
+            let mut attempt = 0u32;
+            let mut ref_attempts = 0u32;
+            let chunk = loop {
+                if cancel.is_cancelled() {
+                    return Err(TelegramError::Cancelled);
+                }
+                governor.acquire(key).await;
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(cfg.timeout_seconds),
+                    transport.download_range(&current, off, limit, cancel.clone()),
+                )
+                .await;
+                match res {
+                    Ok(Ok(b)) => break b,
+                    Ok(Err(TelegramError::FloodWait { wait_s })) => governor.on_flood_wait(key, wait_s),
+                    Ok(Err(TelegramError::SpeedCapped { wait_s })) => governor.on_speed_capped(key, wait_s),
+                    Ok(Err(TelegramError::CdnRedirect)) => {
+                        // CDN redirect handling (SRD §9.5): redirects are
+                        // connection-dependent — retry on a fresh connection; if
+                        // it persists, surface the error (never wrong bytes).
+                        tracing::warn!("cdn redirect at offset {off}, retrying fresh");
+                    }
+                    Ok(Err(TelegramError::FileReferenceExpired)) => {
+                        if ref_attempts >= 2 {
+                            return Err(TelegramError::FileReferenceExpired);
+                        }
+                        ref_attempts += 1;
+                        current = transport.refresh_file_reference(&current).await?;
+                        continue;
+                    }
+                    Ok(Err(e)) if e.is_retriable() && attempt < cfg.max_retries => {
+                        tracing::warn!("download retry {attempt} at {off}: {e}");
+                        attempt += 1;
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        governor.on_flood_wait(key, 1);
+                        attempt += 1;
+                        if attempt > cfg.max_retries {
+                            return Err(TelegramError::Timeout(cfg.timeout_seconds));
+                        }
+                    }
+                }
+                if attempt > cfg.max_retries {
+                    return Err(TelegramError::Timeout(cfg.timeout_seconds));
+                }
+            };
+            // trim to this chunk's contributing interval (segment-edge anchors)
+            let s = (lo - off) as usize;
+            Ok(chunk.slice(s..s + want))
+        }
+    }))
+    .buffered(workers);
+    let mut out = bytes::BytesMut::with_capacity(length as usize);
+    while let Some(res) = stream.next().await {
+        out.extend_from_slice(&res?);
+    }
+    Ok(out.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alignment_never_straddles_mib() {
+        for start in [0u64, 1, 4095, 4096, 1048575, 1048576, 1048577, 2097151] {
+            for len in [1u64, 4095, 4096, 100000, 1048576, 1048577, 2097152] {
+                let ranges = download_aligned_ranges(start, start + len);
+                assert!(!ranges.is_empty());
+                for (off, limit) in &ranges {
+                    assert_eq!(off % 4096, 0, "offset aligned at {off}");
+                    assert_eq!(limit % 4096, 0, "limit aligned");
+                    assert_eq!(1048576 % limit, 0, "1MiB % limit == 0");
+                    assert_eq!(
+                        off / 1048576,
+                        (off + *limit as u64 - 1) / 1048576,
+                        "no MiB straddle at {off}+{limit}"
+                    );
+                }
+                // coverage: requested range must be fully covered by responses
+                let mut covered: u64 = 0;
+                for (off, limit) in &ranges {
+                    let a = (*off as u64).max(start);
+                    let b = (*off + *limit as u64).min(start + len);
+                    if b > a && a <= covered.max(a) {
+                        covered = covered.max(b);
+                    }
+                }
+                assert!(covered - start.min(start + len) >= len, "covered {covered} >= {len} for [{start},+{len}]");
+            }
+        }
+    }
+
+    #[test]
+    fn single_mib_range_is_two_requests() {
+        // 1 MiB GetFile requests are forbidden: a 1 MB reply blob overflows
+        // MTProto Message::MAX_BODY_SIZE (see LEGAL_LIMITS note) — the range
+        // must split into two 512 KB requests.
+        let r = download_aligned_ranges(0, 1048576);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0], (0, 524288));
+        assert_eq!(r[1], (524288, 524288));
+    }
+}

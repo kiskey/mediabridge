@@ -1,0 +1,994 @@
+//! StreamBridge (consumer) core as a callable library (§K.2 bottom branch).
+//!
+//! The player streams through the engine's loopback HTTP server
+//! (`mv_http::router` on `network.bind:network.port`, default 127.0.0.1:9750)
+//! — the exact path Stremio uses (§K.1). The UI never reimplements streaming.
+
+use crate::error::{map_anyhow, FfiError, FfiResult};
+use crate::types::*;
+use mv_http::ServerCore;
+use mv_protocol::{Bootstrap, Manifest};
+use mv_store::SearchQuery;
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use streambridge::config::DEFAULT_CONFIG;
+use streambridge::serve::BridgeCore;
+use streambridge::Config;
+use tokio_util::sync::CancellationToken;
+
+struct ServeHandle {
+    shutdown: CancellationToken,
+    bind: String,
+    port: u16,
+}
+
+pub struct StreamBridgeCore {
+    pub(crate) data_dir: PathBuf,
+    rt: tokio::runtime::Runtime,
+    #[cfg(feature = "live-telegram")]
+    transport: Mutex<Option<Arc<mv_telegram::LiveTransport>>>,
+    #[cfg(feature = "live-telegram")]
+    transport_connect_lock: Mutex<()>,
+    serve: Mutex<Option<ServeHandle>>,
+    bridge: Mutex<Option<Arc<BridgeCore>>>,
+}
+
+pub(crate) fn open_db(path: &Path) -> FfiResult<Connection> {
+    let conn = mv_store::open(path).map_err(|e| FfiError::runtime("E_DB", format!("{e}")))?;
+    mv_store::migrate(&conn, "streambridge")
+        .map_err(|e| FfiError::runtime("E_DB", format!("migrate: {e}")))?;
+    Ok(conn)
+}
+
+pub(crate) fn load_cfg(data_dir: &Path) -> FfiResult<Config> {
+    let path = data_dir.join("config.toml");
+    Config::load(&path).map_err(|e| FfiError::config("E_CONFIG", e))
+}
+
+impl StreamBridgeCore {
+    /// A1: init(data_dir) — initializes libsql transport FIRST when Telegram
+    /// credentials already exist (K.1), then opens/migrates `streambridge.db`.
+    pub fn init(data_dir: &str) -> FfiResult<Self> {
+        let _live_build = crate::sqlite_init_order_checkpoint();
+        let data_dir = PathBuf::from(data_dir);
+        std::fs::create_dir_all(&data_dir)?;
+        let cfg_path = data_dir.join("config.toml");
+        if !cfg_path.exists() {
+            std::fs::write(&cfg_path, DEFAULT_CONFIG)?;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| FfiError::runtime("E_RUNTIME", format!("tokio runtime: {e}")))?;
+
+        // K.1 ordering (B-7): initialize the grammers/libsql transport BEFORE
+        // opening any rusqlite connection when credentials are already present.
+        #[cfg(feature = "live-telegram")]
+        let pre_transport: Option<Arc<mv_telegram::LiveTransport>> = {
+            if let Ok(cfg) = load_cfg(&data_dir) {
+                if cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty() {
+                    let lc = mv_telegram::LiveConfig {
+                        api_id: cfg.telegram.api_id as i32,
+                        api_hash: cfg.telegram.api_hash.clone(),
+                        session_path: data_dir.join(&cfg.telegram.session_file),
+                    };
+                    let mut t = mv_telegram::LiveTransport::new(lc);
+                    match rt.block_on(t.connect()) {
+                        Ok(()) => {
+                            crate::mark_libsql_initialized_first();
+                            Some(Arc::new(t))
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        {
+            let conn = open_db(&data_dir.join("streambridge.db"))?;
+            drop(conn);
+        }
+        Ok(Self {
+            data_dir,
+            rt,
+            #[cfg(feature = "live-telegram")]
+            transport: Mutex::new(pre_transport),
+            #[cfg(feature = "live-telegram")]
+            transport_connect_lock: Mutex::new(()),
+            serve: Mutex::new(None),
+            bridge: Mutex::new(None),
+        })
+    }
+
+    pub fn data_dir(&self) -> String {
+        self.data_dir.to_string_lossy().into_owned()
+    }
+
+    fn conn(&self) -> FfiResult<Connection> {
+        open_db(&self.data_dir.join("streambridge.db"))
+    }
+
+    fn cfg(&self) -> FfiResult<Config> {
+        load_cfg(&self.data_dir)
+    }
+
+    // ---------- A2: config ----------
+
+    pub fn config_get(&self) -> FfiResult<String> {
+        Ok(std::fs::read_to_string(self.data_dir.join("config.toml"))?)
+    }
+
+    pub fn config_validate(&self, toml_str: &str) -> FfiResult<()> {
+        let cfg: Config =
+            toml::from_str(toml_str).map_err(|e| FfiError::config("E_PARSE", format!("{e}")))?;
+        cfg.validate().map_err(|e| FfiError::config("E_VALIDATE", e))
+    }
+
+    pub fn config_save(&self, toml_str: &str) -> FfiResult<()> {
+        self.config_validate(toml_str)?;
+        std::fs::write(self.data_dir.join("config.toml"), toml_str)?;
+        Ok(())
+    }
+
+    // ---------- A4: telegram (same staged flow as MV-S4; separate session) ----------
+
+    #[cfg(feature = "live-telegram")]
+    fn transport(&self) -> FfiResult<Arc<mv_telegram::LiveTransport>> {
+        if let Some(t) = self.transport.lock().unwrap().as_ref() {
+            return Ok(t.clone());
+        }
+        let _connect_guard = self.transport_connect_lock.lock().unwrap();
+        if let Some(t) = self.transport.lock().unwrap().as_ref() {
+            return Ok(t.clone());
+        }
+        let cfg = self.cfg()?;
+        if cfg.telegram.api_id == 0 || cfg.telegram.api_hash.is_empty() {
+            return Err(FfiError::config(
+                "E_NOT_CONFIGURED",
+                "telegram not configured: set api_id/api_hash first",
+            ));
+        }
+        let lc = mv_telegram::LiveConfig {
+            api_id: cfg.telegram.api_id as i32,
+            api_hash: cfg.telegram.api_hash.clone(),
+            session_path: self.data_dir.join(&cfg.telegram.session_file),
+        };
+        let mut t = mv_telegram::LiveTransport::new(lc);
+        self.rt.block_on(t.connect()).map_err(FfiError::from)?;
+        crate::mark_libsql_initialized_first();
+        let arc = Arc::new(t);
+        *self.transport.lock().unwrap() = Some(arc.clone());
+        Ok(arc)
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    fn transport(&self) -> FfiResult<Arc<dyn mv_telegram::TelegramTransport>> {
+        Err(FfiError::runtime(
+            "E_FEATURE",
+            "telegram network requires the live-telegram build (docs/OPERATIONS.md)",
+        ))
+    }
+
+    pub fn tg_setup(&self, api_id: i64, api_hash: &str) -> FfiResult<()> {
+        let mut cfg = self.cfg()?;
+        cfg.telegram.api_id = api_id;
+        cfg.telegram.api_hash = api_hash.to_string();
+        let txt =
+            toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.config_save(&txt)
+    }
+
+    pub fn tg_status(&self) -> FfiResult<TgStatus> {
+        let cfg = self.cfg()?;
+        let configured = cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty();
+        // D9: live auth status, never just config presence.
+        #[cfg(feature = "live-telegram")]
+        let authorized = match self.transport() {
+            Ok(t) => self.rt.block_on(t.is_authorized()).unwrap_or(false),
+            Err(_) => false,
+        };
+        #[cfg(not(feature = "live-telegram"))]
+        let authorized = false;
+        Ok(TgStatus { configured, authorized, session_file: cfg.telegram.session_file.clone() })
+    }
+
+    #[cfg(feature = "live-telegram")]
+    pub fn tg_request_code(&self, phone: &str) -> FfiResult<()> {
+        let t = self.transport()?;
+        self.rt.block_on(t.begin_login(phone)).map_err(FfiError::from)
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub fn tg_request_code(&self, _phone: &str) -> FfiResult<()> {
+        Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
+    }
+
+    #[cfg(feature = "live-telegram")]
+    pub fn tg_sign_in(&self, code: &str) -> FfiResult<LoginStep> {
+        let t = self.transport()?;
+        let step = self.rt.block_on(t.sign_in_code(code)).map_err(FfiError::from)?;
+        Ok(match step {
+            mv_telegram::LoginStep::Authenticated => LoginStep::Authenticated,
+            mv_telegram::LoginStep::PasswordRequired => LoginStep::PasswordRequired,
+        })
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub fn tg_sign_in(&self, _code: &str) -> FfiResult<LoginStep> {
+        Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
+    }
+
+    #[cfg(feature = "live-telegram")]
+    pub fn tg_check_password(&self, password: &str) -> FfiResult<()> {
+        let t = self.transport()?;
+        self.rt.block_on(t.sign_in_password(password)).map_err(FfiError::from)
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub fn tg_check_password(&self, _password: &str) -> FfiResult<()> {
+        Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
+    }
+
+    pub fn tg_logout(&self) -> FfiResult<()> {
+        #[cfg(feature = "live-telegram")]
+        {
+            let taken = self.transport.lock().unwrap().take();
+            if let Some(t) = taken {
+                self.rt.block_on(t.logout()).map_err(FfiError::from)?;
+            }
+        }
+        let cfg = self.cfg()?;
+        let _ = std::fs::remove_file(self.data_dir.join(&cfg.telegram.session_file));
+        Ok(())
+    }
+
+    // ---------- A18: publisher import / list / verify / remove ----------
+
+    /// Import a signed bootstrap envelope (paste/QR/file/URL bytes all land
+    /// here). Trims both ends and supports base64-encoded envelopes matching
+    /// the CLI `unb64` path (B-18).
+    pub fn publisher_import(&self, envelope: &[u8]) -> FfiResult<PublisherInfo> {
+        let decoded: Vec<u8> = match std::str::from_utf8(envelope) {
+            Ok(text) => {
+                let t = text.trim();
+                mv_protocol::unb64(t).unwrap_or_else(|| t.as_bytes().to_vec())
+            }
+            Err(_) => {
+                let start = envelope.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(envelope.len());
+                let end = envelope.iter().rposition(|b| !b.is_ascii_whitespace()).map(|i| i + 1).unwrap_or(start);
+                envelope[start..end].to_vec()
+            }
+        };
+        let doc = Bootstrap::verify_from_bytes(&decoded)
+            .map_err(|e| FfiError::verification("BAD_SIGNATURE", format!("{e}")))?;
+        let conn = self.conn()?;
+        map_anyhow(streambridge::sync::accept_bootstrap(&conn, &doc, &decoded))?;
+        map_anyhow(streambridge::sync::import_bootstrap(&conn, &doc))?;
+        Ok(PublisherInfo {
+            publisher_id: doc.publisher_id.clone(),
+            display_name: Some(doc.display_name.clone()),
+            mode: doc.catalog.mode.clone(),
+            status: "imported".into(),
+            trust: true,
+            last_seq: None,
+        })
+    }
+
+    pub fn publisher_list(&self) -> FfiResult<Vec<PublisherInfo>> {
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "SELECT publisher_id, display_name, mode, status, trust, last_seq FROM publisher ORDER BY publisher_id",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(PublisherInfo {
+                    publisher_id: r.get(0)?,
+                    display_name: r.get(1)?,
+                    mode: r.get(2)?,
+                    status: r.get(3)?,
+                    trust: r.get::<_, i64>(4)? != 0,
+                    last_seq: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// publisher verify — re-verify the cached envelope (CLI `publisher verify`).
+    pub fn publisher_verify(&self, publisher_id: &str) -> FfiResult<PublisherInfo> {
+        let conn = self.conn()?;
+        let envelope: Vec<u8> = conn
+            .query_row(
+                "SELECT envelope FROM bootstrap_cache WHERE publisher_id=?1",
+                [publisher_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| FfiError::usage("E_NO_PUBLISHER", format!("no publisher '{publisher_id}'")))?;
+        let doc = Bootstrap::verify_from_bytes(&envelope)
+            .map_err(|e| FfiError::verification("BAD_SIGNATURE", format!("{e}")))?;
+        Ok(PublisherInfo {
+            publisher_id: doc.publisher_id.clone(),
+            display_name: Some(doc.display_name.clone()),
+            mode: doc.catalog.mode.clone(),
+            status: "verified".into(),
+            trust: true,
+            last_seq: None,
+        })
+    }
+
+    pub fn publisher_remove(&self, publisher_id: &str) -> FfiResult<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM publisher WHERE publisher_id=?1", [publisher_id])?;
+        conn.execute("DELETE FROM bootstrap_cache WHERE publisher_id=?1", [publisher_id])?;
+        conn.execute("DELETE FROM catalog_entry WHERE publisher_id=?1", [publisher_id])?;
+        conn.execute("DELETE FROM channel_membership WHERE publisher_id=?1", [publisher_id])?;
+        Ok(())
+    }
+
+    // ---------- A19: discovery + sync (L6 report struct) ----------
+
+    /// One merged discovery cycle (directory + fabric) + parallel sync.
+    pub fn discover_now(&self) -> FfiResult<SyncReport> {
+        let start = std::time::Instant::now();
+        let cfg = self.cfg()?;
+        let conn = self.conn()?;
+        let mut lines = Vec::new();
+        let mut records_seen = 0usize;
+        let mut accepted = 0usize;
+        let mut rejected: Vec<(String, String)> = Vec::new();
+        let mut stale = Vec::new();
+        let mut publishers_failed = 0usize;
+
+        if cfg.directory.enabled && cfg.discovery.order != "nostr-only" {
+            let scan = async {
+                let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?;
+                Ok::<_, anyhow::Error>(
+                    streambridge::directory::scan(&cfg, t, &conn, CancellationToken::new()).await,
+                )
+            };
+            match self.rt.block_on(scan) {
+                Ok(rep) => match rep.error {
+                    Some(e) => lines.push(format!("directory scan failed (retriable): {e}")),
+                    None => lines.push(format!("directory scan: {} record(s)", rep.records_scanned)),
+                },
+                Err(e) => lines.push(format!("directory scan failed (retriable): {e}")),
+            }
+        }
+
+        if cfg.nostr.enabled {
+            let fab = streambridge::nostr::fabric_transport()
+                .map_err(|e| FfiError::runtime("E_NOSTR", format!("{e}")))?;
+            match self.rt.block_on(streambridge::nostr::discover_fabric(
+                &cfg, &fab, &conn, CancellationToken::new(),
+            )) {
+                Ok(rep) => {
+                    records_seen = rep.records_seen;
+                    accepted = rep.accepted.len();
+                    rejected = rep.rejected.clone();
+                    stale = rep.stale.clone();
+                    lines.push(format!(
+                        "nostr: {} record(s) seen, {} publisher(s) accepted, {} rejected{}",
+                        rep.records_seen,
+                        rep.accepted.len(),
+                        rep.rejected.len(),
+                        if rep.shard_topology_ok { "" } else { " (topology degraded)" }
+                    ));
+                }
+                Err(e) => lines.push(format!(
+                    "fabric cycle unavailable ({e}) — continuing with stored publishers"
+                )),
+            }
+        }
+
+        let mut applied = 0usize;
+        match self.transport() {
+            Ok(t) => {
+                let t_dyn: Arc<dyn mv_telegram::TelegramTransport> = t;
+                let pubs = self.stored_publishers(&conn)?;
+                let (a, f) = self
+                    .rt
+                    .block_on(streambridge::sync::sync_publishers_parallel(
+                        &pubs,
+                        t_dyn,
+                        &conn,
+                        cfg.sync.max_publishers_parallel.max(1),
+                        CancellationToken::new(),
+                    ))
+                    .unwrap_or((0, pubs.len()));
+                applied = a;
+                publishers_failed = f;
+                lines.push(format!(
+                    "sync done — {a} metadata updates applied, {} publisher(s) in {:.1}s",
+                    pubs.len(),
+                    start.elapsed().as_secs_f64()
+                ));
+            }
+            Err(e) => lines.push(format!("sync skipped: {e}")),
+        }
+        Ok(SyncReport {
+            phase: "done".into(),
+            lines,
+            records_seen,
+            accepted,
+            rejected,
+            publishers_failed,
+            applied_updates: applied,
+            stale,
+            duration_secs: start.elapsed().as_secs_f64(),
+        })
+    }
+
+    fn stored_publishers(&self, conn: &Connection) -> FfiResult<Vec<Bootstrap>> {
+        let mut st = conn
+            .prepare("SELECT envelope FROM bootstrap_cache ORDER BY publisher_id")
+            .map_err(FfiError::from)?;
+        let rows = st
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(FfiError::from)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(FfiError::from)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|b| Bootstrap::verify_from_bytes(&b).ok())
+            .collect())
+    }
+
+    // ---------- BridgeCore access (lazy; transport-first ordering) ----------
+
+    fn bridge(&self) -> FfiResult<Arc<BridgeCore>> {
+        if let Some(c) = self.bridge.lock().unwrap().as_ref() {
+            return Ok(c.clone());
+        }
+        let cfg = self.cfg()?;
+        #[cfg(feature = "live-telegram")]
+        let c = {
+            let t = self.transport()?;
+            let mut core = BridgeCore::new(cfg.clone(), self.data_dir.join("streambridge.db"))
+                .map_err(FfiError::from)?;
+            core.transport = Some(t);
+            Arc::new(core)
+        };
+        #[cfg(not(feature = "live-telegram"))]
+        let c = Arc::new(
+            BridgeCore::new(cfg.clone(), self.data_dir.join("streambridge.db"))
+                .map_err(FfiError::from)?,
+        );
+        let mut guard = self.bridge.lock().unwrap();
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.clone());
+        }
+        *guard = Some(c.clone());
+        Ok(c)
+    }
+
+    // ---------- A20: serve start/stop/status (L7) ----------
+
+    /// serve_start — acquires BridgeCore BEFORE locking `self.serve` so
+    /// `serve_status()` never blocks during transport init (B-6).
+    pub fn serve_start(&self, port_override: Option<u16>) -> FfiResult<ServeStatus> {
+        if let Some(h) = self.serve.lock().unwrap().as_ref() {
+            return Ok(self.serve_status_inner(h));
+        }
+        let cfg = self.cfg()?;
+        let port = port_override.unwrap_or(cfg.network.port);
+        let bind = cfg.network.bind.clone();
+        let core = self.bridge()?;
+        let addon_id = cfg.stremio.addon_id.clone();
+        let advertise = cfg.network.advertise_host.clone();
+        let bind_addr = if cfg.network.bind_ipv6 && bind.contains(':') {
+            format!("[{bind}]:{port}")
+        } else {
+            format!("{bind}:{port}")
+        };
+        let listener = self
+            .rt
+            .block_on(tokio::net::TcpListener::bind(&bind_addr))
+            .map_err(|e| FfiError::runtime("E_BIND", format!("bind {bind_addr}: {e}")))?;
+
+        let mut guard = self.serve.lock().unwrap();
+        if let Some(h) = guard.as_ref() {
+            return Ok(self.serve_status_inner(h));
+        }
+        let shutdown = CancellationToken::new();
+        let router = mv_http::router(core, addon_id, advertise, port);
+        let tok = shutdown.clone();
+        self.rt.spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { tok.cancelled().await })
+                .await;
+        });
+        let h = ServeHandle { shutdown, bind, port };
+        let st = self.serve_status_inner(&h);
+        *guard = Some(h);
+        Ok(st)
+    }
+
+    pub fn serve_stop(&self) -> FfiResult<()> {
+        if let Some(h) = self.serve.lock().unwrap().take() {
+            h.shutdown.cancel();
+            *self.bridge.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+
+    fn serve_status_inner(&self, h: &ServeHandle) -> ServeStatus {
+        let cfg = self.cfg().ok();
+        let lan = cfg.as_ref().map(|c| c.network.lan).unwrap_or(false);
+        let advertise = cfg
+            .as_ref()
+            .map(|c| c.network.advertise_host.clone())
+            .unwrap_or_else(|| "127.0.0.1".into());
+        ServeStatus {
+            running: true,
+            bind: h.bind.clone(),
+            port: h.port,
+            stremio_url: format!("http://{advertise}:{}/stremio/manifest.json", h.port),
+            lan,
+        }
+    }
+
+    pub fn serve_status(&self) -> ServeStatus {
+        match self.serve.lock().unwrap().as_ref() {
+            Some(h) => self.serve_status_inner(h),
+            None => {
+                let cfg = self.cfg().ok();
+                let port = cfg.as_ref().map(|c| c.network.port).unwrap_or(9750);
+                let advertise = cfg
+                    .as_ref()
+                    .map(|c| c.network.advertise_host.clone())
+                    .unwrap_or_else(|| "127.0.0.1".into());
+                ServeStatus {
+                    running: false,
+                    bind: cfg.as_ref().map(|c| c.network.bind.clone()).unwrap_or_else(|| "127.0.0.1".into()),
+                    port,
+                    stremio_url: format!("http://{advertise}:{port}/stremio/manifest.json"),
+                    lan: cfg.as_ref().map(|c| c.network.lan).unwrap_or(false),
+                }
+            }
+        }
+    }
+
+    /// stremio test — endpoint + CORS self-check (exact CLI behavior).
+    pub fn stremio_test(&self) -> FfiResult<Vec<String>> {
+        let cfg = self.cfg()?;
+        let core = self.bridge()?;
+        self.rt
+            .block_on(streambridge::serve::self_test(core, &cfg))
+            .map(|_| vec!["stremio test: all endpoints OK".to_string()])
+            .map_err(FfiError::from)
+    }
+
+    // ---------- A21: catalog ----------
+
+    pub fn catalog_list(&self, kind: &str, skip: usize) -> FfiResult<Vec<CatalogRowDto>> {
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "SELECT title_id, release_id, publisher_id, kind, primary_title, year, resolution, codec, hdr, size, season, episode \
+             FROM catalog_entry WHERE status='active' AND kind=?1 \
+             ORDER BY primary_title, year LIMIT 100 OFFSET ?2",
+        )?;
+        let rows = st
+            .query_map(rusqlite::params![kind, skip as i64], |r| {
+                Ok(CatalogRowDto {
+                    title_id: r.get(0)?,
+                    release_id: r.get(1)?,
+                    publisher_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    primary_title: r.get(4)?,
+                    year: r.get(5)?,
+                    resolution: r.get(6)?,
+                    codec: r.get(7)?,
+                    hdr: r.get(8)?,
+                    size: r.get::<_, i64>(9)? as u64,
+                    season: r.get(10)?,
+                    episode: r.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn catalog_search(&self, q: &str) -> FfiResult<Vec<CatalogRowDto>> {
+        let conn = self.conn()?;
+        let rows = mv_store::search(&conn, &SearchQuery::Text(q.to_string()), 100, 0)
+            .map_err(|e| FfiError::runtime("E_SEARCH", format!("{e}")))?;
+        Ok(rows.into_iter().map(catalog_row_to_dto).collect())
+    }
+
+    /// A21 (B-2): title detail — reads `catalog_entry` (streambridge schema,
+    /// NOT publisher-only `title` table) and hydrates synopsis/poster/backdrop/
+    /// genres/duration from the cached `Manifest` JSON in `manifest_cache` when
+    /// present (L8/D7: render when present, never fabricate).
+    pub fn title_detail(&self, title_id: &str) -> FfiResult<TitleDetail> {
+        let conn = self.conn()?;
+        let (kind, primary_title, year, external_ids, release_id): (
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT kind, primary_title, year, external_ids, release_id \
+                 FROM catalog_entry WHERE title_id=?1 AND status='active' \
+                 ORDER BY season IS NOT NULL, season, episode LIMIT 1",
+                [title_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    FfiError::usage("E_NO_TITLE", format!("no title '{title_id}'"))
+                }
+                other => FfiError::from(other),
+            })?;
+
+        // Hydrate optional publisher-supplied metadata from manifest_cache.
+        let cached_manifest: Option<Manifest> = conn
+            .query_row(
+                "SELECT mc.envelope FROM manifest_cache mc \
+                 JOIN catalog_entry ce ON ce.manifest_hash = mc.manifest_hash \
+                 WHERE ce.title_id=?1 AND ce.status='active' \
+                 ORDER BY mc.fetched_at DESC LIMIT 1",
+                [title_id],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .ok()
+            .or_else(|| {
+                conn.query_row(
+                    "SELECT envelope FROM manifest_cache WHERE release_id=?1 ORDER BY fetched_at DESC LIMIT 1",
+                    [&release_id],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .ok()
+            })
+            .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok());
+
+        let (synopsis, poster_url, background_url, genres, duration_seconds, manifest_ext_ids) =
+            match cached_manifest {
+                Some(m) => {
+                    let g = if m.title.genres.is_empty() {
+                        None
+                    } else {
+                        Some(m.title.genres.join(", "))
+                    };
+                    let dur = m.release.duration_seconds.map(|d| d.max(0.0) as u64);
+                    let ext = if m.title.external_ids.is_empty() {
+                        None
+                    } else {
+                        serde_json::to_string(&m.title.external_ids).ok()
+                    };
+                    (
+                        m.title.synopsis,
+                        m.title.poster_url,
+                        m.title.background_url,
+                        g,
+                        dur,
+                        ext,
+                    )
+                }
+                None => (None, None, None, None, None, None),
+            };
+
+        let mut episodes = Vec::new();
+        if kind == "series" {
+            let mut st = conn.prepare(
+                "SELECT release_id, season, episode FROM catalog_entry \
+                 WHERE title_id=?1 AND status='active' AND season IS NOT NULL \
+                 ORDER BY season, episode",
+            )?;
+            let rows = st
+                .query_map([title_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (rid, s, e) in rows {
+                let ep_title = conn
+                    .query_row(
+                        "SELECT envelope FROM manifest_cache WHERE release_id=?1 ORDER BY fetched_at DESC LIMIT 1",
+                        [&rid],
+                        |r| r.get::<_, Vec<u8>>(0),
+                    )
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
+                    .and_then(|m| m.series.and_then(|sc| sc.episode_title));
+                episodes.push(EpisodeDto {
+                    release_id: rid,
+                    season: s.unwrap_or(0),
+                    episode: e.unwrap_or(0),
+                    title: ep_title,
+                });
+            }
+        }
+        let streams = self.streams_for_title(title_id, &kind)?;
+        Ok(TitleDetail {
+            title_id: title_id.to_string(),
+            kind,
+            primary_title,
+            year,
+            synopsis,
+            poster_url,
+            background_url,
+            external_ids: external_ids.or(manifest_ext_ids),
+            genres,
+            duration_seconds,
+            episodes,
+            streams,
+        })
+    }
+
+    fn streams_for_title(&self, title_id: &str, kind: &str) -> FfiResult<Vec<StreamDto>> {
+        let core = self.bridge()?;
+        let rows = core.streams(kind, title_id);
+        let conn = self.conn()?;
+        Ok(rows
+            .into_iter()
+            .map(|s| {
+                let release_id = s
+                    .url
+                    .strip_prefix("session:")
+                    .unwrap_or(&s.url)
+                    .to_string();
+                let publisher_id: Option<String> = conn
+                    .query_row(
+                        "SELECT publisher_id FROM catalog_entry WHERE release_id=?1 LIMIT 1",
+                        [&release_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                StreamDto {
+                    name: s.name,
+                    description: s.description,
+                    release_id,
+                    publisher_id,
+                }
+            })
+            .collect())
+    }
+
+    /// Mint a loopback playback URL using the active ServeHandle's actual port
+    /// when running (B-20).
+    pub fn stream_url(&self, kind: &str, id: &str) -> FfiResult<String> {
+        let cfg = self.cfg()?;
+        let active_port = self
+            .serve
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|h| h.port)
+            .unwrap_or(cfg.network.port);
+        let core = self.bridge()?;
+        let rows = core.streams(kind, id);
+        let first = rows
+            .first()
+            .ok_or_else(|| FfiError::usage("E_NO_STREAM", "no playable copies"))?;
+        let release_id = first
+            .url
+            .strip_prefix("session:")
+            .ok_or_else(|| FfiError::runtime("E_URL", "unexpected stream url shape"))?
+            .to_string();
+        let conn = self.conn()?;
+        let publisher_id: String = conn
+            .query_row(
+                "SELECT publisher_id FROM catalog_entry WHERE release_id=?1 LIMIT 1",
+                [&release_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| FfiError::usage("E_NO_STREAM", "release not in catalog"))?;
+        let token = core.create_session(&publisher_id, &release_id);
+        Ok(format!("http://{}:{}/m/{}", cfg.network.advertise_host, active_port, token))
+    }
+
+    // ---------- A22: integrity ----------
+
+    pub fn verify_release(&self, release_id: &str) -> FfiResult<IntegrityDto> {
+        let core = self.bridge()?;
+        let engine = self
+            .rt
+            .block_on(core.engine_for(release_id))
+            .map_err(|e| FfiError::runtime("E_ENGINE", e))?;
+        let rep = self
+            .rt
+            .block_on(engine.verify_release_integrity(CancellationToken::new()))
+            .map_err(|e| FfiError::runtime("E_VERIFY", format!("{e}")))?;
+        Ok(IntegrityDto {
+            release_id: release_id.to_string(),
+            record_count: rep.record_count,
+            expected_root: rep.expected_root,
+            computed_root: rep.computed_root,
+            root_matches: rep.root_matches,
+            corrupt_records: rep.corrupt_records,
+        })
+    }
+
+    // ---------- A23: cache (L9 + B-19) ----------
+
+    pub fn cache_status(&self) -> FfiResult<CacheStatus> {
+        let cfg = self.cfg()?;
+        let conn = self.conn()?;
+        let cache_dir = self.data_dir.join("cache");
+        let used = dir_size(&cache_dir);
+        let entries: i64 = conn
+            .query_row("SELECT COUNT(*) FROM catalog_entry WHERE status='active'", [], |r| r.get(0))
+            .unwrap_or(0);
+        Ok(CacheStatus {
+            disk_used_bytes: used,
+            disk_quota_bytes: cfg.cache.disk_mib as u64 * 1024 * 1024,
+            disk_enabled: cfg.cache.disk_enabled && cfg.cache.disk_mib > 0,
+            catalog_entries: entries,
+        })
+    }
+
+    /// cache clear — wipes catalog tables, encrypted disk cache dir, AND drops
+    /// in-memory engine LRU + active playback sessions (B-19 / C7).
+    pub fn cache_clear(&self) -> FfiResult<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM catalog_entry", [])?;
+        conn.execute("DELETE FROM catalog_fts", [])?;
+        conn.execute("DELETE FROM catalog_fts_map", []).ok();
+        conn.execute("DELETE FROM manifest_cache", []).ok();
+        let dir = self.data_dir.join("cache");
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+            std::fs::create_dir_all(&dir)?;
+        }
+        // Evict in-memory engine LRU (zeroizing DEKs and record caches) and
+        // sessions even if the HTTP server holds an Arc<BridgeCore>.
+        let server_running = self.serve.lock().unwrap().is_some();
+        if let Some(core) = self.bridge.lock().unwrap().as_ref() {
+            core.engines.lock().unwrap().clear();
+            core.sessions.lock().unwrap().clear();
+        }
+        if !server_running {
+            *self.bridge.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+
+    pub fn cache_reindex(&self) -> FfiResult<()> {
+        let conn = self.conn()?;
+        mv_store::fts_rebuild(&conn).map_err(|e| FfiError::runtime("E_FTS", format!("{e}")))
+    }
+
+    // ---------- A24: telemetry ----------
+
+    pub fn telemetry(&self) -> FfiResult<TelemetryDto> {
+        let core = self.bridge()?;
+        let (snap, alive, seek) = core.playback_telemetry();
+        let mut dto = TelemetryDto::from(snap);
+        dto.engines_alive = alive;
+        (dto.seek_p50_ms, dto.seek_p95_ms, dto.seek_p99_ms) = match seek {
+            Some((a, b, c)) => (Some(a), Some(b), Some(c)),
+            None => (None, None, None),
+        };
+        dto.ttfb_p50_ms = core.ttfb_p50();
+        Ok(dto)
+    }
+
+    // ---------- A25: doctor (gap L5 + B-23 §R budgets table) ----------
+
+    pub fn doctor(&self) -> FfiResult<DoctorReport> {
+        let mut checks = Vec::new();
+        let dek = [1u8; 32];
+        let ctx = mv_crypto::ReleaseCtx::from_dek(&dek, [2u8; 12], [3u8; 16]);
+        let kat = mv_crypto::encrypt_record(&ctx, 0, b"probe")
+            .ok()
+            .and_then(|w| mv_crypto::decrypt_record(&ctx, 0, &w).ok())
+            .map(|p| p == b"probe")
+            .unwrap_or(false);
+        checks.push(DoctorCheck {
+            name: "crypto KAT".into(),
+            ok: kat,
+            detail: if kat { "ok".into() } else { "FAIL".into() },
+        });
+        let conn = self.conn()?;
+        let fts = mv_store::fts_self_check(&conn).unwrap_or(false);
+        checks.push(DoctorCheck { name: "FTS5".into(), ok: fts, detail: if fts { "ok".into() } else { "FAIL".into() } });
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM publisher", [], |r| r.get(0)).unwrap_or(0);
+        checks.push(DoctorCheck { name: "publishers".into(), ok: n > 0, detail: format!("{n}") });
+        let cfg = self.cfg()?;
+        let tg_ok = cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty();
+        checks.push(DoctorCheck {
+            name: "telegram configured".into(),
+            ok: tg_ok,
+            detail: if tg_ok { "configured".into() } else { "not configured".into() },
+        });
+        let libsql_ok = !cfg!(feature = "live-telegram") || !tg_ok || crate::libsql_initialized_first();
+        checks.push(DoctorCheck {
+            name: "sqlite init order (K.1)".into(),
+            ok: libsql_ok,
+            detail: if libsql_ok {
+                if cfg!(feature = "live-telegram") { "libsql-first".into() } else { "non-live build".into() }
+            } else {
+                "pending restart after Telegram setup".into()
+            },
+        });
+        let lan_note = if cfg.network.lan {
+            format!(" (lan, token set={})", !cfg.network.lan_token.is_empty())
+        } else {
+            String::new()
+        };
+        checks.push(DoctorCheck {
+            name: "bind address".into(),
+            ok: cfg.network.bind == "127.0.0.1" || cfg.network.lan,
+            detail: format!("{}:{}{}", cfg.network.bind, cfg.network.port, lan_note),
+        });
+
+        // v3.8 §R rule 3 budgets table (B-23, matches CLI streambridge doctor)
+        let per_engine = (cfg.cache.memory_total_mib / cfg.playback.max_active_engines.max(1))
+            .max(1)
+            .min(cfg.cache.memory_mib.max(1));
+        let budgets = vec![
+            BudgetRowDto {
+                label: "record caches (sum)".into(),
+                value: format!(
+                    "<= {} MiB ({} MiB x <= {} engines)",
+                    per_engine * cfg.playback.max_active_engines,
+                    per_engine,
+                    cfg.playback.max_active_engines
+                ),
+            },
+            BudgetRowDto {
+                label: "download in-flight".into(),
+                value: format!(
+                    "<= {} x {} KiB / session",
+                    cfg.download.workers.clamp(1, 8),
+                    cfg.download.part_bytes / 1024
+                ),
+            },
+            BudgetRowDto {
+                label: "prefetch".into(),
+                value: format!("<= {} record(s), 1 task / release", cfg.playback.head_prefetch_records),
+            },
+            BudgetRowDto {
+                label: "disk cache".into(),
+                value: if cfg.cache.disk_enabled && cfg.cache.disk_mib > 0 {
+                    format!("{} MiB quota", cfg.cache.disk_mib)
+                } else {
+                    "disabled".into()
+                },
+            },
+        ];
+
+        Ok(DoctorReport { checks, budgets })
+    }
+}
+
+fn catalog_row_to_dto(r: mv_store::CatalogRow) -> CatalogRowDto {
+    CatalogRowDto {
+        title_id: r.title_id,
+        release_id: r.release_id,
+        publisher_id: r.publisher_id,
+        kind: r.kind,
+        primary_title: r.primary_title,
+        year: r.year,
+        resolution: r.resolution,
+        codec: r.codec,
+        hdr: r.hdr,
+        size: r.size.max(0) as u64,
+        season: r.season,
+        episode: r.episode,
+    }
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut total = 0;
+    for e in rd.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.is_dir() {
+            total += dir_size(&e.path());
+        } else {
+            total += meta.len();
+        }
+    }
+    total
+}

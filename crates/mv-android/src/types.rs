@@ -1,0 +1,355 @@
+//! Serializable DTOs crossing the FFI boundary (§K.5 payloads). Secret-bearing
+//! fields are stripped here (Section G): api_hash, api_key, lan_token and the
+//! DEK never appear in any DTO.
+
+use serde::{Deserialize, Serialize};
+
+// ---------- shared ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TgStatus {
+    pub configured: bool,
+    pub authorized: bool,
+    pub session_file: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LoginStep {
+    Authenticated,
+    PasswordRequired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitReport {
+    pub data_dir: String,
+    pub config_path: String,
+    pub db_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DoctorReport {
+    pub checks: Vec<DoctorCheck>,
+    #[serde(default)]
+    pub budgets: Vec<BudgetRowDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetRowDto {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadLimitsDto {
+    pub max_file_bytes: u64,
+    pub max_file_parts: u32,
+}
+
+// ---------- MediaVault (publisher) ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityInfo {
+    pub publisher_id: String,
+    pub fingerprint: String,
+    pub key_history: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    pub label: String,
+    pub kind: String,
+    pub visibility: String,
+    pub reference: String,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryUpdateReport {
+    pub ran: bool,
+    pub seq: u64,
+    pub shard_acks: usize,
+    pub root_acks: usize,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagedJobDto {
+    pub release_id: String,
+    pub source_path: String,
+    pub file_size: u64,
+    pub file_hash_hex: String,
+    pub encrypted_size: u64,
+    pub record_count: u64,
+    pub record_size: u64,
+    pub metadata_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRow {
+    pub id: i64,
+    pub release_id: String,
+    pub object_id: String,
+    pub replica_index: i64,
+    pub channel_label: String,
+    pub state: String,
+    pub next_part: i64,
+    pub file_id: Option<i64>,
+    pub error: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadStatsDto {
+    pub parts_sent: u64,
+    pub part_retries: u64,
+    pub bytes_uploaded: u64,
+    pub flood_events: u64,
+    pub flood_event_budget: u64,
+    pub resumed_parts_sent: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobShowDto {
+    pub release_id: String,
+    pub jobs: Vec<JobRow>,
+    pub stats: Option<UploadStatsDto>,
+    pub encrypted_size: u64,
+    pub total_parts: u64,
+    pub upload_part_bytes: u32,
+    pub record_count: u64,
+    pub record_size: u64,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseRow {
+    pub release_id: String,
+    pub title_id: String,
+    pub title: String,
+    pub label: Option<String>,
+    pub file_size: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseDetailDto {
+    pub release_id: String,
+    pub title_id: String,
+    pub primary_title: String,
+    pub kind: String,
+    pub year: Option<i64>,
+    pub synopsis: Option<String>,
+    pub label: Option<String>,
+    pub original_filename: Option<String>,
+    pub file_size: u64,
+    pub encrypted_size: u64,
+    pub record_size: u64,
+    pub record_count: u64,
+    pub file_sha256: String,
+    pub status: String,
+    pub published_at: Option<String>,
+    pub manifest_hash: Option<String>,
+    pub provenance: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogStatus {
+    pub active: i64,
+    pub withdrawn: i64,
+    pub staged: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagingCleanReport {
+    pub paths: Vec<String>,
+    pub reclaimable_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NostrRelayState {
+    pub url: String,
+    pub tier: String,
+    pub last_ok: Option<String>,
+    pub consecutive_failures: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NostrPublishReport {
+    pub ok: bool,
+    pub detail: String,
+    pub relays: Vec<NostrRelayState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NostrStatusDetailDto {
+    pub enabled: bool,
+    pub publisher_id: Option<String>,
+    pub npub_hex: Option<String>,
+    pub shard: u32,
+    pub shard_count: u32,
+    pub relays_per_shard: usize,
+    pub write_quorum_shard: usize,
+    pub write_quorum_root: usize,
+    pub shard_relays: Vec<String>,
+    pub root_relays: Vec<String>,
+    pub relays: Vec<NostrRelayState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryStatusDto {
+    pub channel_ref: Option<String>,
+    pub last_seq: u64,
+    pub prev_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GovernorDiagnosticsDto {
+    pub global_inflight_limit: usize,
+    pub per_channel_inflight_limit: usize,
+    pub upload_inflight_parts: usize,
+    pub parallel_uploads: usize,
+    pub flood_event_budget: u64,
+    pub recent_flood_events: u64,
+    pub active_publish_releases: Vec<String>,
+}
+
+// ---------- StreamBridge (consumer) ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublisherInfo {
+    pub publisher_id: String,
+    pub display_name: Option<String>,
+    pub mode: String,
+    pub status: String,
+    pub trust: bool,
+    pub last_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub phase: String,
+    pub lines: Vec<String>,
+    pub records_seen: usize,
+    pub accepted: usize,
+    pub rejected: Vec<(String, String)>,
+    pub publishers_failed: usize,
+    pub applied_updates: usize,
+    pub stale: Vec<(String, u64, u64)>,
+    pub duration_secs: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogRowDto {
+    pub title_id: String,
+    pub release_id: String,
+    pub publisher_id: String,
+    pub kind: String,
+    pub primary_title: String,
+    pub year: Option<i64>,
+    pub resolution: Option<String>,
+    pub codec: Option<String>,
+    pub hdr: Option<String>,
+    pub size: u64,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamDto {
+    pub name: String,
+    pub description: String,
+    pub release_id: String,
+    pub publisher_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodeDto {
+    pub season: i64,
+    pub episode: i64,
+    pub title: Option<String>,
+    pub release_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TitleDetail {
+    pub title_id: String,
+    pub kind: String,
+    pub primary_title: String,
+    pub year: Option<i64>,
+    pub synopsis: Option<String>,
+    pub poster_url: Option<String>,
+    pub background_url: Option<String>,
+    pub external_ids: Option<String>,
+    pub genres: Option<String>,
+    pub duration_seconds: Option<u64>,
+    pub episodes: Vec<EpisodeDto>,
+    pub streams: Vec<StreamDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrityDto {
+    pub release_id: String,
+    pub record_count: u64,
+    pub expected_root: Option<String>,
+    pub computed_root: String,
+    pub root_matches: bool,
+    pub corrupt_records: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServeStatus {
+    pub running: bool,
+    pub bind: String,
+    pub port: u16,
+    pub stremio_url: String,
+    pub lan: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheStatus {
+    pub disk_used_bytes: u64,
+    pub disk_quota_bytes: u64,
+    pub disk_enabled: bool,
+    pub catalog_entries: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TelemetryDto {
+    pub engines_alive: usize,
+    pub mem_hits: u64,
+    pub disk_hits: u64,
+    pub network_fetches: u64,
+    pub coalesced_fetches: u64,
+    pub bytes_downloaded: u64,
+    pub bytes_served: u64,
+    pub prefetch_started: u64,
+    pub prefetch_aborted: u64,
+    pub seek_p50_ms: Option<u128>,
+    pub seek_p95_ms: Option<u128>,
+    pub seek_p99_ms: Option<u128>,
+    pub ttfb_p50_ms: Option<u128>,
+}
+
+impl From<mv_engine::RangeStatsSnapshot> for TelemetryDto {
+    fn from(s: mv_engine::RangeStatsSnapshot) -> Self {
+        Self {
+            engines_alive: 0,
+            mem_hits: s.mem_hits,
+            disk_hits: s.disk_hits,
+            network_fetches: s.network_fetches,
+            coalesced_fetches: s.coalesced_followers,
+            bytes_downloaded: s.bytes_downloaded,
+            bytes_served: s.bytes_served,
+            prefetch_started: s.prefetch_records_started,
+            prefetch_aborted: s.prefetch_records_aborted,
+            ..Default::default()
+        }
+    }
+}

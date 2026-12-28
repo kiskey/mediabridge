@@ -1,0 +1,36 @@
+[package]
+name = "mv-nostr"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+live-nostr = ["dep:tokio-tungstenite", "dep:futures-util"]
+
+[dependencies]
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+mv-protocol = { path = "../mv-protocol" }
+futures = { workspace = true }
+
+[dependencies.secp256k1]
+workspace = true
+
+[dependencies.tokio-tungstenite]
+workspace = true
+optional = true
+
+[dependencies.futures-util]
+workspace = true
+optional = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
