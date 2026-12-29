@@ -62,6 +62,10 @@ async fn full_publish_sync_serve_loop() {
 
     let rs = 1_048_576u64;
     let data_len = 2 * rs + 500_000;
+    // Follow-up2 investigation: force MULTIPLE objects (1 record each) so the
+    // multi-object leaf-set path is exercised — real releases split at
+    // object_target_bytes (default 2 GiB), this test forces 1-record objects.
+    cfg.publish.object_target_bytes = rs + 16;
     let data: Vec<u8> = (0..data_len).map(|i| (i % 251) as u8).collect();
     let src = pdir.path().join("Movie.2024.1080p.WEB-DL.x264-GROUP.mkv");
     std::fs::write(&src, &data).unwrap();
@@ -159,12 +163,39 @@ async fn full_publish_sync_serve_loop() {
     let disk = Arc::new(DiskCache::open(&cache_dir, &cache_key, 64 * 1024 * 1024).unwrap());
     let engine = RangeSource::new(
         manifest.clone(),
-        dek,
+        dek.clone(),
         transport.clone(),
         EngineConfig { disk_cache: Some(disk.clone()), ..Default::default() },
         Default::default(),
     )
     .unwrap();
+    // Follow-up2 investigation: the ANDROID "Advanced integrity verification"
+    // path — verify the record-ciphertext Merkle root of the PUBLISHED release
+    // using the manifest the CONSUMER synced from the metadata channel.
+    // This reproduces the reported "root mismatch but playback fine" case.
+    let verify_engine = RangeSource::new(
+        manifest.clone(),
+        dek.clone(),
+        transport.clone(),
+        EngineConfig::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let report = verify_engine
+        .verify_release_integrity(CancellationToken::new())
+        .await
+        .expect("integrity verification runs");
+    println!(
+        "VERIFY: expected={:?} computed={} matches={} corrupt={:?} records={}",
+        report.expected_root, report.computed_root, report.root_matches, report.corrupt_records, report.record_count
+    );
+    assert!(
+        report.root_matches,
+        "publisher-side Merkle root must match the consumer-side recomputation:          expected={:?} computed={} corrupt={:?} records={} — playback is fine, so the          ciphertext on Telegram is intact; a mismatch here means the publisher and          consumer compute the root over DIFFERENT leaf sets",
+        report.expected_root, report.computed_root, report.corrupt_records, report.record_count
+    );
+    assert!(report.corrupt_records.is_empty());
+
     streambridge::serve::attach_engine(&core, &release_id, engine);
     cconn
         .execute(

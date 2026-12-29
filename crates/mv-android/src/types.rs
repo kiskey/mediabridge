@@ -490,6 +490,14 @@ pub struct IntegrityDto {
     pub computed_root: String,
     pub root_matches: bool,
     pub corrupt_records: Vec<u64>,
+    /// Follow-up2 analysis: records that could not be FETCHED during the
+    /// scan (transient network/GetFile) — not corruption evidence.
+    #[serde(default)]
+    pub unfetchable_records: Vec<u64>,
+    /// Follow-up2 analysis: false when the manifest predates the Merkle-root
+    /// field — integrity is UNVERIFIABLE, not failed.
+    #[serde(default)]
+    pub root_present: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1747,10 +1747,12 @@ impl StreamBridgeCore {
         Ok(IntegrityDto {
             release_id: release_id.to_string(),
             record_count: rep.record_count,
-            expected_root: rep.expected_root,
+            expected_root: rep.expected_root.clone(),
             computed_root: rep.computed_root,
             root_matches: rep.root_matches,
             corrupt_records: rep.corrupt_records,
+            unfetchable_records: rep.unfetchable_records,
+            root_present: rep.expected_root.is_some(),
         })
     }
 

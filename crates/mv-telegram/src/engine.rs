@@ -662,7 +662,23 @@ pub async fn download_range_with_retry(
                 )
                 .await;
                 match res {
-                    Ok(Ok(b)) => break b,
+                    Ok(Ok(b)) => {
+                        // Follow-up2 analysis: upload.GetFile is issued with
+                        // `precise: false` — Telegram may return FEWER bytes
+                        // than the requested `limit` (rare, but documented
+                        // behavior). A short reply must RETRY, never reach the
+                        // caller's `Bytes::slice` (which would panic) or be
+                        // misreported as object corruption downstream.
+                        if (b.len() as u64) < limit as u64 {
+                            attempt += 1;
+                            if attempt > cfg.max_retries {
+                                break b; // let the caller's length check fail over
+                            }
+                            governor.on_flood_wait(key, 1);
+                            continue;
+                        }
+                        break b;
+                    }
                     Ok(Err(TelegramError::FloodWait { wait_s })) => governor.on_flood_wait(key, wait_s),
                     Ok(Err(TelegramError::SpeedCapped { wait_s })) => governor.on_speed_capped(key, wait_s),
                     Ok(Err(TelegramError::CdnRedirect)) => {
@@ -696,9 +712,19 @@ pub async fn download_range_with_retry(
                     return Err(TelegramError::Timeout(cfg.timeout_seconds));
                 }
             };
-            // trim to this chunk's contributing interval (segment-edge anchors)
+            // trim to this chunk's contributing interval (segment-edge
+            // anchors); panic-safe: a persistent short reply surfaces as a
+            // retriable error instead of an index-out-of-bounds panic.
             let s = (lo - off) as usize;
-            Ok(chunk.slice(s..s + want))
+            if chunk.len() >= s + want {
+                let sl = chunk.slice(s..s + want);
+                Ok(sl)
+            } else {
+                Err(TelegramError::Other(format!(
+                    "short GetFile reply at offset {off}: got {} bytes, need {}",
+                    chunk.len(), s + want
+                )))
+            }
         }
     }))
     .buffered(workers);

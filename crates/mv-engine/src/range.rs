@@ -611,11 +611,12 @@ impl RangeSource {
                 let cancel = cancel.clone();
                 async move {
                     match self.download_record_raw(i, cancel).await {
-                        Err(_) => (None, Some(i)), // unfetchable = triage-worthy
+                        // fetch failure ≠ corruption (see struct docs)
+                        Err(_) => (None, None, Some(i)),
                         Ok(wire) => {
                             let digest = mv_protocol::sha256_bytes(&wire);
                             let decrypts = mv_crypto::decrypt_record(&self.ctx, i, &wire).is_ok();
-                            (Some(digest), if decrypts { None } else { Some(i) })
+                            (Some(digest), if decrypts { None } else { Some(i) }, None)
                         }
                     }
                 }
@@ -623,7 +624,8 @@ impl RangeSource {
             .buffered(workers);
         let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(count as usize);
         let mut corrupt = Vec::new();
-        while let Some((digest, bad)) = stream.next().await {
+        let mut unfetchable = Vec::new();
+        while let Some((digest, bad, missing)) = stream.next().await {
             match digest {
                 Some(d) => leaves.push(d),
                 None => leaves.push([0u8; 32]), // placeholder keeps leaf order
@@ -631,9 +633,17 @@ impl RangeSource {
             if let Some(i) = bad {
                 corrupt.push(i);
             }
+            if let Some(i) = missing {
+                unfetchable.push(i);
+            }
         }
         let computed = mv_protocol::merkle::root(&leaves);
         let expected = self.manifest.records_merkle_root.clone();
+        // Follow-up2 analysis: expected_root == None (pre-v3.6 manifest)
+        // means the root is ABSENT — integrity is unverifiable, NOT failed.
+        // root_matches stays false for API compatibility, but callers MUST
+        // check expected_root (or the new DTO flag) before declaring a
+        // mismatch: the CLI already does; the Android DTO/UI now does too.
         let root_matches = match &expected {
             Some(hex_root) => hex::decode(hex_root)
                 .map(|b| b.as_slice() == computed)
@@ -646,6 +656,7 @@ impl RangeSource {
             computed_root: hex::encode(computed),
             root_matches,
             corrupt_records: corrupt,
+            unfetchable_records: unfetchable,
         })
     }
 
@@ -681,11 +692,22 @@ impl RangeSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IntegrityReport {
     pub record_count: u64,
+    /// None on pre-v3.6 manifests that predate the Merkle root field —
+    /// INTEGRITY IS UNVERIFIABLE, NOT FAILED (the CLI distinguishes this;
+    /// the Android UI must too).
     pub expected_root: Option<String>,
     pub computed_root: String,
     pub root_matches: bool,
-    /// record indices whose AEAD open failed or that were unfetchable.
+    /// record indices whose AEAD open failed — REAL corruption evidence
+    /// (the ciphertext fetched from Telegram does not authenticate).
     pub corrupt_records: Vec<u64>,
+    /// Follow-up2 analysis: record indices that could NOT be fetched during
+    /// the scan (transient network error, short GetFile reply, failover
+    /// exhaustion). A fetch failure is NOT evidence of corruption — the
+    /// record may be perfectly intact (playback fetches it with retry+cache
+    /// and it decrypts). Reported separately so the UI never presents a
+    /// network blip as "corrupt records".
+    pub unfetchable_records: Vec<u64>,
 }
 
 const MAX_RECORD_WIRE: usize = 4 * 1024 * 1024 + 16;
@@ -1218,6 +1240,38 @@ mod tests {
         let report_bad = src_bad.verify_release_integrity(CancellationToken::new()).await.unwrap();
         assert!(!report_bad.root_matches, "corruption must break the root");
         assert_eq!(report_bad.corrupt_records, vec![0], "record 0 pinpointed");
+    }
+
+    /// Follow-up2 analysis: a FETCH failure during the integrity scan must be
+    /// reported as `unfetchable_records`, NOT as corruption — and a manifest
+    /// without `records_merkle_root` (pre-v3.6) must be detectable via
+    /// `expected_root: None` so callers can show "not verifiable" instead of
+    /// "mismatch".
+    #[tokio::test]
+    async fn integrity_scan_separates_fetch_failures_from_corruption() {
+        let rs = 1_048_576u64;
+        let file_size = 3 * rs + 123;
+        let (wire, dek) = e2e_bytes(file_size, rs);
+        let mut manifest = test_manifest(file_size, rs);
+        manifest.records_merkle_root = None; // pre-v3.6 manifest
+        let starts = object_starts(&manifest);
+        let src = RangeSource::new(
+            manifest,
+            dek,
+            std::sync::Arc::new(MockT::new(wire.clone(), starts)),
+            EngineConfig::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let rep = src.verify_release_integrity(CancellationToken::new()).await.unwrap();
+        // Absent root ⇒ expected_root None; root_matches=false but NOTHING
+        // is corrupt and nothing failed to fetch.
+        assert!(rep.expected_root.is_none());
+        assert!(!rep.root_matches);
+        assert!(rep.corrupt_records.is_empty());
+        assert!(rep.unfetchable_records.is_empty());
+        // 3*rs+123 spans 4 records? no — ceil((3*1MiB+123)/1MiB)=4 only if... it is 4: layout is authoritative.
+        assert_eq!(rep.record_count, layout::record_count(file_size, rs));
     }
 
     #[tokio::test]

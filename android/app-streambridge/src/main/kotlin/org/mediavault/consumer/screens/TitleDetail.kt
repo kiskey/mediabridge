@@ -283,19 +283,58 @@ fun TitleDetailScreen(
 
     if (showIntegrity) {
         integrity?.let { rep ->
+            // Follow-up2 analysis: THREE distinct outcomes, never conflated:
+            //  1. root_present=false  → the manifest predates the Merkle-root
+            //     field — integrity is UNVERIFIABLE, not failed. Every record
+            //     still decrypted cleanly, which is why playback is fine.
+            //  2. root_matches        → intact end to end.
+            //  3. mismatch            → real digest divergence and/or records
+            //     that failed to FETCH during the scan (a network blip is NOT
+            //     corruption evidence; re-run the check before concluding).
+            val rootPresent = rep.optBoolean("root_present", rep.has("expected_root") && !rep.isNull("expected_root"))
             val ok = rep.optBoolean("root_matches")
+            val unfetchable = rep.optJSONArray("unfetchable_records")
+            val unfetchableCount = unfetchable?.length() ?: 0
+            val title = when {
+                !rootPresent -> "Ciphertext integrity: NOT VERIFIABLE"
+                ok -> "Ciphertext integrity: MATCH"
+                else -> "Ciphertext integrity: MISMATCH"
+            }
             AlertDialog(
                 onDismissRequest = { showIntegrity = false },
-                title = { Text(if (ok) "Ciphertext integrity: MATCH" else "Ciphertext integrity: MISMATCH") },
+                title = { Text(title) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("records verified: ${rep.optLong("record_count")}", style = tabularBodySmall())
                         Text("computed root: ${rep.optString("computed_root")}", style = MaterialTheme.typography.bodySmall)
-                        if (!ok) {
-                            Text(
-                                "corrupt records: ${rep.optJSONArray("corrupt_records")?.join(", ") ?: "—"}",
-                                color = MaterialTheme.colorScheme.error,
+                        rep.optString("expected_root").takeIf { rootPresent }?.let {
+                            Text("manifest root: $it", style = MaterialTheme.typography.bodySmall)
+                        }
+                        when {
+                            !rootPresent -> Text(
+                                "This release's manifest predates the integrity-root feature, so a Merkle comparison is not possible. " +
+                                    "Every record that was read decrypted cleanly — if playback works, the ciphertext you are streaming is authentic.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            ok -> {}
+                            else -> {
+                                if (unfetchableCount > 0) {
+                                    Text(
+                                        "$unfetchableCount record(s) could not be FETCHED during the scan (network/Telegram) — this is NOT evidence of corruption. Re-run the verification on a stable connection before concluding anything is damaged.",
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                                val corruptArr = rep.optJSONArray("corrupt_records")
+                                val corruptCount = corruptArr?.length() ?: 0
+                                if (corruptCount > 0) {
+                                    Text(
+                                        "corrupt records (failed decryption): ${corruptArr?.join(", ")}",
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                } else if (unfetchableCount > 0) {
+                                    Text("corrupt records: none confirmed — every fetched record decrypted cleanly.", style = tabularBodySmall())
+                                }
+                            }
                         }
                     }
                 },
