@@ -8,6 +8,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.mediavault.core.MvAndroidCore
 import org.mediavault.shared.*
 
 /**
@@ -16,11 +20,16 @@ import org.mediavault.shared.*
  */
 @Composable
 fun MvTypedSettingsSection(
+    core: MvAndroidCore,
     config: String,
     busy: Boolean,
     onSave: (String) -> Unit,
     onValidationError: (String) -> Unit,
 ) {
+    // Review 3.0 §7.3: AI provider connection test (Settings → Metadata).
+    val scope = rememberCoroutineScope()
+    var aiTestLine by remember { mutableStateOf<String?>(null) }
+    var aiTestOk by remember { mutableStateOf<Boolean?>(null) }
     var recordMib by remember(config) {
         mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "record_size_mib", "publish") ?: "1")
     }
@@ -380,6 +389,32 @@ fun MvTypedSettingsSection(
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("mv_save_ai_settings"),
                 ) { Text("Save AI & logging") }
+                OutlinedButton(
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("mv_ai_test_connection"),
+                    onClick = {
+                        aiTestLine = null
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                val res = ffi { core.aiConfigTest() }
+                                withContext(Dispatchers.Main) {
+                                    aiTestOk = res.ok
+                                    aiTestLine = if (res.ok) "Connection OK — ${res.detail}" else "Test failed — ${res.detail}"
+                                }
+                            } catch (e: MvException) {
+                                withContext(Dispatchers.Main) {
+                                    aiTestOk = false
+                                    aiTestLine = "Test failed — ${e.detail}"
+                                }
+                            }
+                        }
+                    },
+                ) { Text("Test AI provider connection") }
+                when (aiTestOk) {
+                    true -> InfoBanner(aiTestLine ?: "", BannerTone.Ok)
+                    false -> InfoBanner(aiTestLine ?: "", BannerTone.Error)
+                    else -> {}
+                }
             }
         }
     }

@@ -88,13 +88,17 @@ fun MvRoot(
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route ?: "library"
-    val showTopNav = route in listOf("library", "jobs", "settings")
+    // Review 3.0 §4.1: Settings stays the selected tab while a child page
+    // (settings/...) is open.
+    val showTopNav = route in listOf("library", "jobs", "settings") || route.startsWith("settings/")
 
     val prefs = remember { context.getSharedPreferences("mv_ui", Activity.MODE_PRIVATE) }
+    // Review 3.0 §10.1 (P0): navigation state comes ONLY from the persisted
+    // onboarding preference — no FFI (even the cheap identityExists()) during
+    // composition. Identity/account status refreshes asynchronously on screens.
     val startDestination = remember {
         val dismissed = prefs.getBoolean("onboarding_completed", false)
-        val hasIdentity = runCatching { core.identityExists() }.getOrDefault(false)
-        if (dismissed || hasIdentity) "library" else "onboarding"
+        if (dismissed) "library" else "onboarding"
     }
 
     LaunchedEffect(deepLinkJobId) {
@@ -132,10 +136,10 @@ fun MvRoot(
                 composable("onboarding") {
                     OnboardingScreen(
                         core = core,
-                        onOpenIdentity = { nav.navigate("identity") },
-                        onRestoreBackup = { nav.navigate("identity/restore") },
-                        onOpenTelegram = { nav.navigate("telegram") },
-                        onOpenChannels = { nav.navigate("channels") },
+                        onOpenIdentity = { nav.navigate("settings/identity") },
+                        onRestoreBackup = { nav.navigate("settings/identity/restore") },
+                        onOpenTelegram = { nav.navigate("settings/telegram") },
+                        onOpenChannels = { nav.navigate("settings/channels") },
                         onOpenAddMedia = { nav.navigate("add") },
                         onDoneLibrary = {
                             prefs.edit().putBoolean("onboarding_completed", true).apply()
@@ -143,7 +147,10 @@ fun MvRoot(
                         },
                     )
                 }
-                composable("identity") {
+                // Review 3.0 §4: ALL configuration/account routes live under
+                // the Settings navigation graph (settings/...), never as
+                // second top-level destinations.
+                composable("settings/identity") {
                     IdentityScreen(
                         core = core,
                         onDone = {
@@ -152,7 +159,7 @@ fun MvRoot(
                         },
                     )
                 }
-                composable("identity/restore") {
+                composable("settings/identity/restore") {
                     IdentityScreen(
                         core = core,
                         onDone = {
@@ -162,10 +169,10 @@ fun MvRoot(
                         startOnRestore = true,
                     )
                 }
-                composable("telegram") {
+                composable("settings/telegram") {
                     TelegramSignInScreen(core = core, onDone = { nav.popBackStack() })
                 }
-                composable("channels") {
+                composable("settings/channels") {
                     ChannelsScreen(core = core)
                 }
                 composable("library") {
@@ -173,9 +180,10 @@ fun MvRoot(
                         core = core,
                         onAddMedia = { nav.navigate("add") },
                         onOpenRelease = { rid -> nav.navigate("release/${Uri.encode(rid)}") },
-                        onOpenIdentity = { nav.navigate("identity") },
-                        onOpenTelegram = { nav.navigate("telegram") },
-                        onOpenChannels = { nav.navigate("channels") },
+                        // §4.1: contextual warnings open the Settings child page.
+                        onOpenIdentity = { nav.navigate("settings/identity") },
+                        onOpenTelegram = { nav.navigate("settings/telegram") },
+                        onOpenChannels = { nav.navigate("settings/channels") },
                         onOpenJob = { rid -> nav.navigate("job/${Uri.encode(rid)}") },
                         onOpenSettings = { nav.navigateTab("settings") },
                     )
@@ -194,9 +202,9 @@ fun MvRoot(
                 composable("add") {
                     AddMediaScreen(
                         core = core,
-                        onOpenTelegram = { nav.navigate("telegram") },
-                        onOpenChannels = { nav.navigate("channels") },
-                        onOpenIdentity = { nav.navigate("identity") },
+                        onOpenTelegram = { nav.navigate("settings/telegram") },
+                        onOpenChannels = { nav.navigate("settings/channels") },
+                        onOpenIdentity = { nav.navigate("settings/identity") },
                         onOpenSettings = { nav.navigateTab("settings") },
                         onStaged = { nav.navigateTab("jobs") },
                         onPublishNow = { rid ->
@@ -240,24 +248,24 @@ fun MvRoot(
                         onBackToLibrary = { nav.enterLibrary() },
                     )
                 }
-                composable("nostr") {
+                composable("settings/nostr") {
                     NostrScreen(core = core)
                 }
-                composable("staging") {
+                composable("settings/staging") {
                     StagingScreen(core = core)
                 }
-                composable("doctor") {
+                composable("settings/doctor") {
                     DoctorScreen(core = core)
                 }
                 composable("settings") {
                     SettingsScreen(
                         core = core,
-                        onIdentity = { nav.navigate("identity") },
-                        onTelegram = { nav.navigate("telegram") },
-                        onChannels = { nav.navigate("channels") },
-                        onNostr = { nav.navigate("nostr") },
-                        onStaging = { nav.navigate("staging") },
-                        onDoctor = { nav.navigate("doctor") },
+                        onIdentity = { nav.navigate("settings/identity") },
+                        onTelegram = { nav.navigate("settings/telegram") },
+                        onChannels = { nav.navigate("settings/channels") },
+                        onNostr = { nav.navigate("settings/nostr") },
+                        onStaging = { nav.navigate("settings/staging") },
+                        onDoctor = { nav.navigate("settings/doctor") },
                     )
                 }
             }

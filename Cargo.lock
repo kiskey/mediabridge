@@ -1943,6 +1943,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "grammers-session",
  "hex",
  "jni",
  "mediavault",

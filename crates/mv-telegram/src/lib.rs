@@ -14,7 +14,7 @@ pub use error::TelegramError;
 pub use governor::TelegramGovernor;
 pub use mock::MockTransport;
 pub use transport::{TelegramTransport, UploadJournalSink};
-pub use types::{ChannelRef, DocumentRef, UploadedDocument};
+pub use types::{ChannelRef, ChannelRights, DialogChannel, DocumentRef, UploadedDocument};
 
 #[cfg(feature = "live-telegram")]
 pub mod live;

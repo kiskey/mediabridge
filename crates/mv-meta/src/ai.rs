@@ -518,6 +518,45 @@ pub async fn extract(
     Err(format!("openrouter request failed after retries: {last_err}"))
 }
 
+/// Review 3.0 §7.3: cheap provider connection test (`Ai ConfigTest` parity).
+/// Validates required configuration, then performs ONE authenticated request
+/// against `{base_url}/models` (no metadata generation, no retries beyond the
+/// configured request timeout).
+pub async fn config_test(cfg: &AiConfig) -> Result<String, String> {
+    if !cfg.enabled {
+        return Err("ai metadata is disabled (enable it in Settings → Metadata)".into());
+    }
+    if cfg.api_key.is_empty() {
+        return Err("ai.api_key missing".into());
+    }
+    if cfg.model.is_empty() {
+        return Err("ai.model missing".into());
+    }
+    let url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(cfg.request_timeout_seconds.min(30)))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", cfg.api_key))
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect::<String>();
+        return Err(format!("provider returned status {status}: {body}"));
+    }
+    Ok(format!("connected to {} (model {})", cfg.provider, cfg.model))
+}
+
 /// Fill gaps in the deterministic parse from the AI result (§11.4.4).
 /// `override_mode` replaces parser values (publisher_confirmed still wins).
 /// Returns the fields that were applied (provenance list for audit).

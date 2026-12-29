@@ -188,6 +188,24 @@ object PublishCoordinator {
         }
     }
 
+    /**
+     * Review 3.0 §11.1: records whether the native cancellation reached the
+     * core before teardown. If it did not, the banner must tell the user the
+     * job still needs attention instead of implying a clean pause.
+     */
+    internal fun noteTimeoutCancellation(releaseId: String, delivered: Boolean) {
+        _state.update { st ->
+            if (!delivered) {
+                st.copy(
+                    lastCompletedSummary =
+                        "Paused by Android background time limit — the upload pause request may still be pending. Open the job to confirm or retry.",
+                )
+            } else {
+                st
+            }
+        }
+    }
+
     internal fun onError(e: MvException) {
         _state.update { st ->
             st.copy(
@@ -361,12 +379,21 @@ class PublishService : Service() {
         PublishCoordinator.onTimeout(rid)
         activeUploadJob?.cancel()
         if (!rid.isNullOrBlank()) {
-            serviceScope.launch {
-                val core = (application as MvApp).core
-                if (core != null) {
-                    runCatching { ffi { core.jobCancel(rid) } }
+            // Review 3.0 §11.1: the native cancellation request must REACH the
+            // Rust core and the durable journal before service teardown. The
+            // previous best-effort coroutine could be cancelled by onDestroy()
+            // before it ever ran. Block briefly here (onTimeout runs on a
+            // binder thread, not the main thread) so the cancellation is
+            // guaranteed to have been delivered before stopSelf().
+            val delivered = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                val core = (application as MvApp).awaitCore() ?: (application as MvApp).core
+                if (core == null) {
+                    false
+                } else {
+                    runCatching { ffi { core.jobCancel(rid) } }.isSuccess
                 }
             }
+            PublishCoordinator.noteTimeoutCancellation(rid, delivered)
             postCompleteNotification(
                 this,
                 rid,

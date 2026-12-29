@@ -327,6 +327,11 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("mv_ui", Activity.MODE_PRIVATE) }
+    // Review 3.0 §4.1: concise status summaries on the Settings root —
+    // fetched asynchronously after first frame (never during composition).
+    var identitySummary by remember { mutableStateOf<String?>(null) }
+    var channelSummary by remember { mutableStateOf<String?>(null) }
+    var telegramConfigured by remember { mutableStateOf(false) }
     var advancedMode by remember { mutableStateOf(prefs.getBoolean("advanced_mode", false)) }
     var config by remember { mutableStateOf("") }
     var editingRaw by remember { mutableStateOf(false) }
@@ -377,7 +382,37 @@ fun SettingsScreen(
         }
     }
 
-    LaunchedEffect(Unit) { loadConfig() }
+    LaunchedEffect(Unit) {
+        loadConfig()
+        scope.launch(Dispatchers.IO) {
+            val hasIdentity = runCatching { core.identityExists() }.getOrDefault(false)
+            val idLine = if (hasIdentity) {
+                runCatching {
+                    val info = JSONObject(core.identityShow())
+                    "Publisher ID ${info.optString("publisher_id").take(16)}…"
+                }.getOrDefault("Created")
+            } else {
+                "Not created yet"
+            }
+            val tg = runCatching { core.telegramSettingsSnapshot() }
+            val chans = runCatching { JSONArray(core.channelList()) }
+            val roles = mutableMapOf<String, Int>()
+            if (chans.isSuccess) {
+                for (i in 0 until chans.getOrNull()!!.length()) {
+                    val k = chans.getOrNull()!!.getJSONObject(i).optString("kind")
+                    roles[k] = (roles[k] ?: 0) + 1
+                }
+            }
+            withContext(Dispatchers.Main) {
+                identitySummary = idLine
+                telegramConfigured = tg.getOrNull()?.sessionState != "not_configured"
+                channelSummary = buildString {
+                    append("${roles["metadata"] ?: 0} metadata • ${roles["storage"] ?: 0} storage • ${roles["directory"] ?: 0} directory")
+                    if ((roles["metadata"] ?: 0) == 0 || (roles["storage"] ?: 0) == 0) append(" — setup incomplete")
+                }
+            }
+        }
+    }
 
     Column(
         Modifier
@@ -391,11 +426,29 @@ fun SettingsScreen(
         error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { error = null }) }
         savedLine?.let { InfoBanner(it, BannerTone.Ok) }
 
-        ListRow("Publisher identity", "Create, back up, restore signing key", null, onClick = onIdentity)
+        ListRow(
+            "Publisher identity",
+            identitySummary ?: "Create, back up, restore signing key",
+            if (identitySummary == null || identitySummary == "Not created yet") "Backup recommended" else null,
+            onClick = onIdentity,
+        )
         HorizontalDivider()
-        ListRow("Telegram", "Session status and sign in/out", null, onClick = onTelegram)
+        ListRow(
+            "Telegram",
+            when {
+                telegramConfigured -> "Credentials configured — session, replace or remove"
+                else -> "Sign-in required"
+            },
+            if (telegramConfigured) null else "Needs attention",
+            onClick = onTelegram,
+        )
         HorizontalDivider()
-        ListRow("Channels", "Metadata, storage & directory channels", null, onClick = onChannels)
+        ListRow(
+            "Destinations & channels",
+            channelSummary ?: "Metadata, storage & directory channels",
+            null,
+            onClick = onChannels,
+        )
         HorizontalDivider()
 
         Row(
@@ -436,6 +489,7 @@ fun SettingsScreen(
 
             if (config.isNotEmpty()) {
                 MvTypedSettingsSection(
+                    core = core,
                     config = config,
                     busy = busy,
                     onSave = { updated -> saveToml(updated) },

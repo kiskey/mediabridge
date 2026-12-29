@@ -11,6 +11,8 @@ use mediavault::config::DEFAULT_CONFIG;
 use mediavault::pipeline;
 use mediavault::Config;
 use mv_identity::PublisherIdentity;
+#[cfg(feature = "live-telegram")]
+use mv_telegram::TelegramTransport;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -119,6 +121,29 @@ fn identity_info(id: &PublisherIdentity) -> IdentityInfo {
         fingerprint: id.fingerprint(),
         key_history: id.key_history.len(),
     }
+}
+
+/// RFC 3339 / ISO-8601 UTC timestamp for rights-check bookkeeping (§6.4).
+fn iso8601_now() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // days since 1970-01-01 → civil date (Howard Hinnant's algorithm)
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 impl MediaVaultCore {
@@ -452,6 +477,211 @@ impl MediaVaultCore {
         Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
     }
 
+    /// Review 3.0 §5.4: safe credential/session snapshot — no transport
+    /// construction, no network round-trip, no secret values.
+    pub fn telegram_settings_snapshot(&self) -> FfiResult<TgSettingsSnapshot> {
+        let cfg = self.cfg()?;
+        let configured = cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty();
+        let session_exists = self.data_dir.join(&cfg.telegram.session_file).exists();
+        let session_state = if !configured {
+            "not_configured"
+        } else if session_exists {
+            "session_file_present"
+        } else {
+            "saved_no_session"
+        };
+        Ok(TgSettingsSnapshot {
+            api_id: cfg.telegram.api_id,
+            api_hash_configured: !cfg.telegram.api_hash.is_empty(),
+            session_file: cfg.telegram.session_file.clone(),
+            session_state: session_state.to_string(),
+        })
+    }
+
+    /// Review 3.0 §5.4: replace credentials. A blank/absent `api_hash`
+    /// PRESERVES the stored secret; a supplied value replaces it. Invalidates
+    /// the in-memory transport so the next operation reconnects.
+    pub fn tg_update_credentials(&self, api_id: i64, api_hash: Option<&str>) -> FfiResult<()> {
+        let mut cfg = self.cfg()?;
+        let hash: Option<String> = match api_hash.map(str::trim) {
+            Some(h) if !h.is_empty() => Some(h.to_string()),
+            _ => None,
+        };
+        if api_id != 0 {
+            cfg.telegram.api_id = api_id;
+        }
+        if let Some(h) = hash {
+            cfg.telegram.api_hash = h;
+        }
+        if cfg.telegram.api_id == 0 || cfg.telegram.api_hash.is_empty() {
+            return Err(FfiError::usage(
+                "E_NOT_CONFIGURED",
+                "api_id and api_hash must both be set (leave the hash field empty to keep the saved one)",
+            ));
+        }
+        let txt =
+            toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.config_save(&txt)?;
+        self.invalidate_transport();
+        Ok(())
+    }
+
+    /// Review 3.0 §5.4: explicit credential removal — sign out, remove the
+    /// session, clear api_id/api_hash and invalidate the transport. Distinct
+    /// from `tg_logout` (sign-out only, keeps credentials).
+    pub fn tg_clear_credentials(&self) -> FfiResult<()> {
+        self.invalidate_transport();
+        let cfg = self.cfg()?;
+        let _ = std::fs::remove_file(self.data_dir.join(&cfg.telegram.session_file));
+        let mut cfg = cfg;
+        cfg.telegram.api_id = 0;
+        cfg.telegram.api_hash = String::new();
+        let txt =
+            toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.config_save(&txt)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "live-telegram")]
+    pub(crate) fn invalidate_transport(&self) {
+        let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub(crate) fn invalidate_transport(&self) {}
+
+    /// Review 3.0 §6.3: enumerate the account's Telegram channels (dialog
+    /// discovery) as safe DTOs. Requires a live, authorized transport.
+    #[cfg(feature = "live-telegram")]
+    pub fn tg_list_channels(&self) -> FfiResult<Vec<TgChannelDto>> {
+        let t = self.transport()?;
+        let dialogs = self
+            .rt
+            .block_on(t.list_dialog_channels())
+            .map_err(FfiError::from)?;
+        Ok(dialogs
+            .into_iter()
+            .map(|d| TgChannelDto {
+                tg_channel_id: d.channel_id,
+                title: d.title,
+                username: d.username,
+                peer_type: d.peer_type,
+                can_post_hint: d.can_post_hint,
+            })
+            .collect())
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub fn tg_list_channels(&self) -> FfiResult<Vec<TgChannelDto>> {
+        Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
+    }
+
+    /// Review 3.0 §6.3: save a channel discovered from the account's dialogs
+    /// by its internal Telegram id (no invite link needed). The access hash
+    /// stays inside the transport; the by-id reference re-learns it via the
+    /// dialog scan when the upload engine resolves the peer.
+    pub fn channel_add_discovered(
+        &self,
+        kind: &str,
+        tg_channel_id: i64,
+        title: Option<&str>,
+        label: Option<&str>,
+    ) -> FfiResult<ChannelInfo> {
+        if !matches!(kind, "storage" | "metadata" | "directory") {
+            return Err(FfiError::usage(
+                "E_KIND",
+                "--kind must be 'storage', 'metadata' or 'directory'",
+            ));
+        }
+        let label = label
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .or_else(|| title.map(|t| t.trim().to_string()))
+            .unwrap_or_else(|| format!("ch-{tg_channel_id}"));
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO channel(label, kind, invite_hash, tg_channel_id, verified) VALUES (?1,?2,'',?3,0)
+             ON CONFLICT(label) DO UPDATE SET invite_hash=excluded.invite_hash, kind=excluded.kind, tg_channel_id=excluded.tg_channel_id",
+            rusqlite::params![label, kind, tg_channel_id],
+        )?;
+        Ok(ChannelInfo {
+            label,
+            kind: kind.to_string(),
+            visibility: "by-id".to_string(),
+            reference: format!("#{tg_channel_id}"),
+            verified: false,
+            access_state: String::new(),
+            checked_at: String::new(),
+        })
+    }
+
+    /// Review 3.0 §6.4: a REAL server-side write-permission check for a
+    /// configured destination. Persists the outcome so `channel_list` can
+    /// report `access_state` / `checked_at` distinctly from local selection.
+    #[cfg(feature = "live-telegram")]
+    pub fn channel_check_access(&self, label: &str) -> FfiResult<ChannelAccessDto> {
+        let conn = self.conn()?;
+        let (invite_hash, tg_channel_id): (Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT invite_hash, tg_channel_id FROM channel WHERE label=?1",
+                [label],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| FfiError::usage("E_NO_CHANNEL", format!("no channel named '{label}'")))?;
+        let t = self.transport()?;
+        let rights = if let Some(id) = tg_channel_id.filter(|v| *v != 0) {
+            self.rt
+                .block_on(async {
+                    if t.learn_channel_hash(id).await? {
+                        t.check_can_post(id).await
+                    } else {
+                        Err(mv_telegram::TelegramError::ChannelAccessDenied)
+                    }
+                })
+                .map_err(FfiError::from)?
+        } else {
+            let invite = invite_hash.unwrap_or_default();
+            let ch = self.rt.block_on(t.resolve_or_join_channel(&invite)).map_err(FfiError::from)?;
+            self.rt
+                .block_on(t.check_can_post(ch.channel_id))
+                .map_err(FfiError::from)?
+        };
+        let checked_at = iso8601_now();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS channel_access(
+                label TEXT PRIMARY KEY, accessible INTEGER NOT NULL, can_post INTEGER NOT NULL, checked_at TEXT NOT NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO channel_access(label, accessible, can_post, checked_at) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(label) DO UPDATE SET accessible=excluded.accessible, can_post=excluded.can_post, checked_at=excluded.checked_at",
+            rusqlite::params![label, rights.accessible as i64, rights.can_post as i64, checked_at],
+        )?;
+        Ok(ChannelAccessDto {
+            label: label.to_string(),
+            accessible: rights.accessible,
+            can_post: rights.can_post,
+            checked_at,
+        })
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub fn channel_check_access(&self, _label: &str) -> FfiResult<ChannelAccessDto> {
+        Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
+    }
+
+    /// Review 3.0 §7.3: AI provider connection test (`Ai ConfigTest` parity).
+    #[cfg(feature = "live-telegram")]
+    pub fn ai_config_test(&self) -> FfiResult<AiTestResultDto> {
+        self.ai_config_test_impl()
+    }
+
+    #[cfg(not(feature = "live-telegram"))]
+    pub fn ai_config_test(&self) -> FfiResult<AiTestResultDto> {
+        self.ai_config_test_impl()
+    }
+
     // ---------- A6: channels ----------
 
     /// channel add — accepts private invite (t.me/+hash, +hash), public
@@ -526,13 +756,22 @@ impl MediaVaultCore {
             visibility: vis.to_string(),
             reference: stored,
             verified: false,
+            access_state: String::new(),
+            checked_at: String::new(),
         })
     }
 
     pub fn channel_list(&self) -> FfiResult<Vec<ChannelInfo>> {
         let conn = self.conn()?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS channel_access(
+                label TEXT PRIMARY KEY, accessible INTEGER NOT NULL, can_post INTEGER NOT NULL, checked_at TEXT NOT NULL)",
+            [],
+        )?;
         let mut st = conn.prepare(
-            "SELECT label, kind, invite_hash, tg_channel_id, verified FROM channel ORDER BY label",
+            "SELECT c.label, c.kind, c.invite_hash, c.tg_channel_id, c.verified, \
+                    COALESCE(a.accessible, -1), a.checked_at \
+             FROM channel c LEFT JOIN channel_access a ON a.label = c.label ORDER BY c.label",
         )?;
         let rows = st
             .query_map([], |r| {
@@ -541,6 +780,8 @@ impl MediaVaultCore {
                 let invite: Option<String> = r.get(2)?;
                 let id: Option<i64> = r.get(3)?;
                 let verified: i64 = r.get(4)?;
+                let accessible: i64 = r.get(5)?;
+                let checked_at: Option<String> = r.get(6)?;
                 let vis = if invite
                     .as_deref()
                     .map(|i| i.starts_with('+') || i.starts_with("t.me/+"))
@@ -556,12 +797,21 @@ impl MediaVaultCore {
                     .filter(|s| !s.is_empty())
                     .or_else(|| id.map(|v| format!("#{v}")))
                     .unwrap_or_default();
+                // §6.4 state vocabulary: "" (never checked), "read_only",
+                // "can_post" (accessible implied by can_post).
+                let access_state = match accessible {
+                    -1 => String::new(),
+                    0 => "needs_attention".to_string(),
+                    _ => "can_post".to_string(),
+                };
                 Ok(ChannelInfo {
                     label,
                     kind,
                     visibility: vis.to_string(),
                     reference,
                     verified: verified != 0,
+                    access_state,
+                    checked_at: checked_at.unwrap_or_default(),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -650,6 +900,15 @@ impl MediaVaultCore {
         }
         let out = map_anyhow(pipeline::ai_extract_cached(&cfg, &self.data_dir, filename, folder, hints))?;
         serde_json::to_string(&out).map_err(|e| FfiError::runtime("E_SERIALIZE", format!("{e}")))
+    }
+
+    /// Review 3.0 §7.3: AI provider connection test (Settings → Metadata).
+    fn ai_config_test_impl(&self) -> FfiResult<AiTestResultDto> {
+        let cfg = self.cfg()?;
+        match self.rt.block_on(mv_meta::ai::config_test(&cfg.ai)) {
+            Ok(detail) => Ok(AiTestResultDto { ok: true, detail }),
+            Err(detail) => Ok(AiTestResultDto { ok: false, detail }),
+        }
     }
 
     // ---------- A9/A10: SAF ingest + staging ----------

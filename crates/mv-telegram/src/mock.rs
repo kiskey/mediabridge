@@ -5,7 +5,7 @@
 //! against this; live Telegram is only touched behind `--features live-telegram`.
 
 use crate::error::TelegramError;
-use crate::types::{ChannelRef, DocumentRef, UploadedDocument};
+use crate::types::{ChannelRef, DialogChannel, DocumentRef, UploadedDocument};
 use crate::transport::{TelegramTransport, UploadJournalSink};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -47,6 +47,8 @@ struct SharedState {
     next_channel_id: i64,
     next_message_id: i64,
     joined: Vec<i64>,
+    /// Review 3.0 §6.3: seeded dialog listing for destination-discovery tests.
+    dialogs: Vec<DialogChannel>,
     /// invite_hash → channel_id: resolution is idempotent per invite
     /// (publisher and consumer resolving the same hash reach the same channel)
     invites: HashMap<String, i64>,
@@ -99,6 +101,22 @@ impl MockTransport {
             upload_count: AtomicU64::new(0),
             logged_in: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Review 3.0 §6.3: seed a dialog entry so `list_dialog_channels` returns
+    /// deterministic sample channels for tests and non-live Android builds.
+    pub fn seed_dialog(&self, title: &str, peer_type: &str, can_post: bool) -> i64 {
+        let id = self.next_channel.fetch_sub(1, Ordering::SeqCst);
+        let mut st = self.st.lock().unwrap();
+        st.next_channel_id -= 1;
+        st.dialogs.push(DialogChannel {
+            channel_id: id.abs(),
+            title: title.to_string(),
+            username: Some(title.trim_start_matches('@').to_lowercase().replace(' ', "_")),
+            peer_type: peer_type.to_string(),
+            can_post_hint: can_post,
+        });
+        id.abs()
     }
 
     /// Configure a private channel; returns its ref. (Mock channels are always
@@ -226,8 +244,20 @@ impl TelegramTransport for MockTransport {
         st.invites.insert(invite_hash.to_string(), id);
         if !st.joined.contains(&id) {
             st.joined.push(id);
+            st.dialogs.push(DialogChannel {
+                channel_id: id.abs(),
+                title: label.clone(),
+                username: None,
+                peer_type: "broadcast".into(),
+                can_post_hint: true,
+            });
         }
         Ok(ChannelRef { channel_id: id, invite_hash: invite_hash.to_string(), label: Some(label) })
+    }
+
+    async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
+        let st = self.st.lock().unwrap();
+        Ok(st.dialogs.clone())
     }
 
     async fn begin_upload(

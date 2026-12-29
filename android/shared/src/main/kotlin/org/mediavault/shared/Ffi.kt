@@ -26,6 +26,91 @@ data class ServeStatusInfo(
     val lan: Boolean,
 )
 
+/**
+ * Review 3.0 §5.4: safe Telegram credential/session snapshot. Carries the
+ * saved api_id and whether the hash is configured — NEVER the hash value.
+ */
+data class TgSettingsSnapshot(
+    val apiId: Long,
+    val apiHashConfigured: Boolean,
+    val sessionFile: String,
+    /** not_configured | saved_no_session | session_file_present */
+    val sessionState: String,
+) {
+    companion object {
+        fun parse(json: String): TgSettingsSnapshot {
+            val o = JSONObject(json)
+            return TgSettingsSnapshot(
+                apiId = o.optLong("api_id", 0L),
+                apiHashConfigured = o.optBoolean("api_hash_configured", false),
+                sessionFile = o.optString("session_file"),
+                sessionState = o.optString("session_state", "not_configured"),
+            )
+        }
+    }
+}
+
+/**
+ * Review 3.0 §6.3: a Telegram channel discovered from the connected account's
+ * dialogs. No access hash is ever returned by the native core.
+ */
+data class TgChannelInfo(
+    val tgChannelId: Long,
+    val title: String,
+    val username: String?,
+    /** broadcast | supergroup | group */
+    val peerType: String,
+    val canPostHint: Boolean,
+)
+
+/**
+ * Review 3.0 §6.4: outcome of the real server-side rights check.
+ */
+data class ChannelAccessInfo(
+    val label: String,
+    val accessible: Boolean,
+    val canPost: Boolean,
+    val checkedAt: String,
+)
+
+/** Review 3.0 §7.3: AI provider connection test result. */
+data class AiTestResult(val ok: Boolean, val detail: String)
+
+/** Review 3.0 §7.2: Publisher Details (Publisher Show parity). */
+data class PublisherDetail(
+    val publisherId: String,
+    val displayName: String?,
+    val mode: String,
+    val status: String,
+    val trust: Boolean,
+    val lastSeq: Long?,
+    val catalogTitles: Long,
+    val lastSyncAt: String?,
+    val allowlisted: Boolean,
+)
+
+/** Review 3.0 §10.4: aggregate StreamBridge summary (one FFI round-trip). */
+data class SbHomeSnapshot(
+    val publisherCount: Int,
+    val trustedPublishers: Int,
+    val catalogTitles: Long,
+    val serveRunning: Boolean,
+    val stremioUrl: String,
+) {
+    companion object {
+        fun parse(json: String): SbHomeSnapshot {
+            val o = JSONObject(json)
+            return SbHomeSnapshot(
+                publisherCount = o.optInt("publisher_count", 0),
+                trustedPublishers = o.optInt("trusted_publishers", 0),
+                catalogTitles = o.optLong("catalog_titles", 0L),
+                serveRunning = o.optBoolean("serve_running", false),
+                stremioUrl = o.optString("stremio_url"),
+            )
+        }
+    }
+}
+
 private fun jniNullException(op: String): MvException {
     val msg = escapeJsonString("$op returned null from native core")
     return MvException("""{"domain":"mv","code":"E_JNI_NULL","kind":"runtime","detail":$msg,"retriable":false}""")
@@ -104,6 +189,15 @@ class MvAndroidCore(dataDir: String) {
     external fun nativeTgLogout(): String?
     external fun nativeTgFetchLimits(): String?
 
+    // telegram credential management + destination discovery (review 3.0 §5/§6)
+    external fun nativeTelegramSettingsSnapshot(): String?
+    external fun nativeTgUpdateCredentials(apiId: Long, apiHash: String): String?
+    external fun nativeTgClearCredentials(): String?
+    external fun nativeTgListChannels(): String?
+    external fun nativeChannelAddDiscovered(kind: String, tgChannelId: Long, title: String, label: String): String?
+    external fun nativeChannelCheckAccess(label: String): String?
+    external fun nativeAiConfigTest(): String?
+
     // channels (A6)
     external fun nativeChannelAdd(kind: String, reference: String, byId: Long, label: String): String?
     external fun nativeChannelList(): String?
@@ -172,6 +266,57 @@ class MvAndroidCore(dataDir: String) {
         reqStr("nativeTgCheckPassword", nativeTgCheckPassword(password)).trim() == "true"
     fun tgLogout(): Boolean = reqStr("nativeTgLogout", nativeTgLogout()).trim() == "true"
     fun tgFetchLimits(): String = reqStr("nativeTgFetchLimits", nativeTgFetchLimits())
+
+    /** Review 3.0 §5.4: safe credential/session state (no network, no secrets). */
+    fun telegramSettingsSnapshot(): TgSettingsSnapshot =
+        TgSettingsSnapshot.parse(reqStr("nativeTelegramSettingsSnapshot", nativeTelegramSettingsSnapshot()))
+
+    /** §5.4: replace credentials; blank [apiHash] preserves the stored secret. */
+    fun tgUpdateCredentials(apiId: Long, apiHash: String): Boolean =
+        reqStr("nativeTgUpdateCredentials", nativeTgUpdateCredentials(apiId, apiHash)).trim() == "true"
+
+    /** §5.4: explicit credential removal (distinct from [tgLogout]). */
+    fun tgClearCredentials(): Boolean =
+        reqStr("nativeTgClearCredentials", nativeTgClearCredentials()).trim() == "true"
+
+    /** §6.3: enumerate the account's Telegram channels for destination discovery. */
+    fun tgListChannels(): List<TgChannelInfo> {
+        val arr = JSONArray(reqStr("nativeTgListChannels", nativeTgListChannels()))
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            TgChannelInfo(
+                tgChannelId = o.optLong("tg_channel_id", 0L),
+                title = o.optString("title"),
+                username = o.optString("username").takeIf { o.has("username") && !o.isNull("username") },
+                peerType = o.optString("peer_type", "broadcast"),
+                canPostHint = o.optBoolean("can_post_hint", false),
+            )
+        }
+    }
+
+    /** §6.3: save a discovered channel by internal Telegram id. */
+    fun channelAddDiscovered(kind: String, tgChannelId: Long, title: String? = null, label: String? = null): String =
+        reqStr(
+            "nativeChannelAddDiscovered",
+            nativeChannelAddDiscovered(kind, tgChannelId, title.orEmpty(), label.orEmpty()),
+        )
+
+    /** §6.4: real server-side write-permission check for a destination. */
+    fun channelCheckAccess(label: String): ChannelAccessInfo {
+        val o = JSONObject(reqStr("nativeChannelCheckAccess", nativeChannelCheckAccess(label)))
+        return ChannelAccessInfo(
+            label = o.optString("label"),
+            accessible = o.optBoolean("accessible", false),
+            canPost = o.optBoolean("can_post", false),
+            checkedAt = o.optString("checked_at"),
+        )
+    }
+
+    /** §7.3: AI provider connection test (Settings → Metadata). */
+    fun aiConfigTest(): AiTestResult {
+        val o = JSONObject(reqStr("nativeAiConfigTest", nativeAiConfigTest()))
+        return AiTestResult(ok = o.optBoolean("ok", false), detail = o.optString("detail"))
+    }
 
     fun channelAdd(
         kind: String,
@@ -283,9 +428,14 @@ class SbAndroidCore(dataDir: String) {
     external fun nativeTgSignIn(code: String): String?
     external fun nativeTgCheckPassword(password: String): String?
     external fun nativeTgLogout(): String?
+    external fun nativeTelegramSettingsSnapshot(): String?
+    external fun nativeTgUpdateCredentials(apiId: Long, apiHash: String): String?
+    external fun nativeTgClearCredentials(): String?
 
     // publishers (A18) + discovery/sync (A19)
     external fun nativePublisherImport(envelope: ByteArray): String?
+    external fun nativePublisherShow(publisherId: String): String?
+    external fun nativeSyncPublisher(publisherId: String): String?
     external fun nativePublisherList(): String?
     external fun nativePublisherVerify(publisherId: String): String?
     external fun nativePublisherRemove(publisherId: String): String?
@@ -307,6 +457,9 @@ class SbAndroidCore(dataDir: String) {
     external fun nativeCacheReindex(): String?
     external fun nativeTelemetry(): String?
     external fun nativeDoctor(): String?
+    external fun nativeNostrStatusDetail(): String?
+    external fun nativeDirectoryStatus(): String?
+    external fun nativeHomeSnapshot(): String?
 
     // ---------- Typed Kotlin facade (null-safe at JNI boundary) ----------
 
@@ -327,6 +480,18 @@ class SbAndroidCore(dataDir: String) {
         reqStr("nativeTgCheckPassword", nativeTgCheckPassword(password)).trim() == "true"
     fun tgLogout(): Boolean = reqStr("nativeTgLogout", nativeTgLogout()).trim() == "true"
 
+    /** Review 3.0 §5.4: safe credential/session state (no network, no secrets). */
+    fun telegramSettingsSnapshot(): TgSettingsSnapshot =
+        TgSettingsSnapshot.parse(reqStr("nativeTelegramSettingsSnapshot", nativeTelegramSettingsSnapshot()))
+
+    /** §5.4: replace credentials; blank [apiHash] preserves the stored secret. */
+    fun tgUpdateCredentials(apiId: Long, apiHash: String): Boolean =
+        reqStr("nativeTgUpdateCredentials", nativeTgUpdateCredentials(apiId, apiHash)).trim() == "true"
+
+    /** §5.4: explicit credential removal (distinct from [tgLogout]). */
+    fun tgClearCredentials(): Boolean =
+        reqStr("nativeTgClearCredentials", nativeTgClearCredentials()).trim() == "true"
+
     fun publisherImport(envelope: ByteArray): String =
         reqStr("nativePublisherImport", nativePublisherImport(envelope))
     fun publisherList(): String = reqStr("nativePublisherList", nativePublisherList())
@@ -335,6 +500,36 @@ class SbAndroidCore(dataDir: String) {
     fun publisherRemove(publisherId: String): Boolean =
         reqStr("nativePublisherRemove", nativePublisherRemove(publisherId)).trim() == "true"
     fun discoverNow(): String = reqStr("nativeDiscoverNow", nativeDiscoverNow())
+
+    /** §7.2: Publisher Details (`Publisher Show` parity). */
+    fun publisherShow(publisherId: String): PublisherDetail {
+        val o = JSONObject(reqStr("nativePublisherShow", nativePublisherShow(publisherId)))
+        return PublisherDetail(
+            publisherId = o.optString("publisher_id"),
+            displayName = o.optString("display_name").takeIf { !o.isNull("display_name") },
+            mode = o.optString("mode"),
+            status = o.optString("status"),
+            trust = o.optBoolean("trust", false),
+            lastSeq = o.optLong("last_seq", -1L).takeIf { !o.isNull("last_seq") && o.optLong("last_seq", -1L) >= 0 },
+            catalogTitles = o.optLong("catalog_titles", 0L),
+            lastSyncAt = o.optString("last_sync_at").takeIf { !o.isNull("last_sync_at") },
+            allowlisted = o.optBoolean("allowlisted", true),
+        )
+    }
+
+    /** §7.2: sync one publisher (`sync --publisher` parity). */
+    fun syncPublisher(publisherId: String): String =
+        reqStr("nativeSyncPublisher", nativeSyncPublisher(publisherId))
+
+    /** §7.2: Nostr discovery status for StreamBridge. */
+    fun nostrStatusDetail(): String = reqStr("nativeNostrStatusDetail", nativeNostrStatusDetail())
+
+    /** §7.2: directory status for StreamBridge. */
+    fun directoryStatus(): String = reqStr("nativeDirectoryStatus", nativeDirectoryStatus())
+
+    /** §10.4: aggregate snapshot for home/settings summaries (one FFI call). */
+    fun homeSnapshot(): SbHomeSnapshot =
+        SbHomeSnapshot.parse(reqStr("nativeHomeSnapshot", nativeHomeSnapshot()))
 
     fun serveStart(port: Long = 0L): String = reqStr("nativeServeStart", nativeServeStart(port))
     fun serveStop(): Boolean = reqStr("nativeServeStop", nativeServeStop()).trim() == "true"

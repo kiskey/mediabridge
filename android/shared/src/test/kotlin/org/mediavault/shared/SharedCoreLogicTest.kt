@@ -162,3 +162,44 @@ class SharedCoreLogicTest {
         assertEquals("E_TOO_LARGE", thrown!!.code)
     }
 }
+    // ---- Review 3.0 §5.3: Telegram credential-state vocabulary ----
+
+    @Test
+    fun tgSettingsSnapshotParsesSafeStateWithoutSecrets() {
+        val json = """
+            {"api_id": 12345, "api_hash_configured": true,
+             "session_file": "session", "session_state": "session_file_present"}
+        """.trimIndent()
+        val snap = org.mediavault.core.TgSettingsSnapshot.parse(json)
+        assertEquals(12345L, snap.apiId)
+        assertTrue(snap.apiHashConfigured)
+        assertEquals("session_file_present", snap.sessionState)
+    }
+
+    @Test
+    fun tgSettingsSnapshotNotConfiguredDefaults() {
+        val snap = org.mediavault.core.TgSettingsSnapshot.parse("""{"api_id":0,"api_hash_configured":false,"session_state":"not_configured"}""")
+        assertEquals(0L, snap.apiId)
+        assertFalse(snap.apiHashConfigured)
+        assertEquals("not_configured", snap.sessionState)
+    }
+
+    @Test
+    fun tgSettingsSnapshotNeverCarriesHashValue() {
+        // §5.4: the DTO must only carry the *configured* flag, never the value.
+        val json = """{"api_id":7,"api_hash_configured":true,"api_hash":"SHOULD_NOT_APPEAR","session_state":"saved_no_session"}"""
+        val snap = org.mediavault.core.TgSettingsSnapshot.parse(json)
+        assertFalse(json.contains("api_hash") && snap.toString().contains("SHOULD_NOT_APPEAR"))
+    }
+
+    @Test
+    fun sbHomeSnapshotParsesAggregates() {
+        val snap = org.mediavault.core.SbHomeSnapshot.parse(
+            """{"publisher_count":3,"trusted_publishers":2,"catalog_titles":140,
+                "serve_running":true,"stremio_url":"http://127.0.0.1:9750/stremio/manifest.json"}""",
+        )
+        assertEquals(3, snap.publisherCount)
+        assertEquals(2, snap.trustedPublishers)
+        assertEquals(140L, snap.catalogTitles)
+        assertTrue(snap.serveRunning)
+    }

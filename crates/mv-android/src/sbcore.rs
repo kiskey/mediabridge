@@ -307,6 +307,77 @@ impl StreamBridgeCore {
         Ok(())
     }
 
+    /// Review 3.0 §5.4: safe credential/session snapshot — no transport
+    /// construction, no network round-trip, no secret values.
+    pub fn telegram_settings_snapshot(&self) -> FfiResult<TgSettingsSnapshot> {
+        let cfg = self.cfg()?;
+        let configured = cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty();
+        let session_exists = self.data_dir.join(&cfg.telegram.session_file).exists();
+        let session_state = if !configured {
+            "not_configured"
+        } else if session_exists {
+            "session_file_present"
+        } else {
+            "saved_no_session"
+        };
+        Ok(TgSettingsSnapshot {
+            api_id: cfg.telegram.api_id,
+            api_hash_configured: !cfg.telegram.api_hash.is_empty(),
+            session_file: cfg.telegram.session_file.clone(),
+            session_state: session_state.to_string(),
+        })
+    }
+
+    /// Review 3.0 §5.4: replace credentials; blank hash preserves the secret.
+    pub fn tg_update_credentials(&self, api_id: i64, api_hash: Option<&str>) -> FfiResult<()> {
+        let mut cfg = self.cfg()?;
+        let hash: Option<String> = match api_hash.map(str::trim) {
+            Some(h) if !h.is_empty() => Some(h.to_string()),
+            _ => None,
+        };
+        if api_id != 0 {
+            cfg.telegram.api_id = api_id;
+        }
+        if let Some(h) = hash {
+            cfg.telegram.api_hash = h;
+        }
+        if cfg.telegram.api_id == 0 || cfg.telegram.api_hash.is_empty() {
+            return Err(FfiError::usage(
+                "E_NOT_CONFIGURED",
+                "api_id and api_hash must both be set (leave the hash field empty to keep the saved one)",
+            ));
+        }
+        let txt =
+            toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.config_save(&txt)?;
+        #[cfg(feature = "live-telegram")]
+        {
+            let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        Ok(())
+    }
+
+    /// Review 3.0 §5.4: explicit credential removal — distinct from sign-out.
+    pub fn tg_clear_credentials(&self) -> FfiResult<()> {
+        #[cfg(feature = "live-telegram")]
+        {
+            let taken = self.transport.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(t) = taken {
+                let _ = self.rt.block_on(t.logout());
+            }
+        }
+        let cfg = self.cfg()?;
+        let _ = std::fs::remove_file(self.data_dir.join(&cfg.telegram.session_file));
+        let mut cfg = cfg;
+        cfg.telegram.api_id = 0;
+        cfg.telegram.api_hash = String::new();
+        let txt =
+            toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.config_save(&txt)?;
+        Ok(())
+    }
+
     // ---------- A18: publisher import / list / verify / remove ----------
 
     /// Import a signed bootstrap envelope (paste/QR/file/URL bytes all land
@@ -388,6 +459,149 @@ impl StreamBridgeCore {
         conn.execute("DELETE FROM catalog_entry WHERE publisher_id=?1", [publisher_id])?;
         conn.execute("DELETE FROM channel_membership WHERE publisher_id=?1", [publisher_id])?;
         Ok(())
+    }
+
+    /// Review 3.0 §7.2: Publisher Details (`Publisher Show` parity) — one
+    /// typed record with catalog count, allowlist membership and last sync.
+    pub fn publisher_show(&self, publisher_id: &str) -> FfiResult<PublisherDetailDto> {
+        let conn = self.conn()?;
+        let cfg = self.cfg()?;
+        let base: PublisherInfo = conn
+            .query_row(
+                "SELECT publisher_id, display_name, mode, status, trust, last_seq \
+                 FROM publisher WHERE publisher_id=?1",
+                [publisher_id],
+                |r| {
+                    Ok(PublisherInfo {
+                        publisher_id: r.get(0)?,
+                        display_name: r.get(1)?,
+                        mode: r.get(2)?,
+                        status: r.get(3)?,
+                        trust: r.get::<_, i64>(4)? != 0,
+                        last_seq: r.get(5)?,
+                    })
+                },
+            )
+            .map_err(|_| FfiError::usage("E_NO_PUBLISHER", format!("no publisher '{publisher_id}'")))?;
+        let catalog_titles: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM catalog_entry WHERE publisher_id=?1",
+                [publisher_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let last_sync_at: Option<String> = conn
+            .query_row(
+                "SELECT fetched_at FROM bootstrap_cache WHERE publisher_id=?1",
+                [publisher_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let allowlisted = match cfg.discovery.accept_publishers.as_str() {
+            "allowlist" => cfg
+                .discovery
+                .allowlist
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(publisher_id)),
+            _ => true,
+        };
+        Ok(PublisherDetailDto {
+            publisher_id: base.publisher_id,
+            display_name: base.display_name,
+            mode: base.mode,
+            status: base.status,
+            trust: base.trust,
+            last_seq: base.last_seq,
+            catalog_titles,
+            last_sync_at,
+            allowlisted,
+        })
+    }
+
+    /// Review 3.0 §7.2: sync ONE publisher (`sync --publisher` parity) —
+    /// same engine path as the global cycle, restricted to one bootstrap.
+    pub fn sync_publisher(&self, publisher_id: &str) -> FfiResult<SyncReport> {
+        let start = std::time::Instant::now();
+        let cfg = self.cfg()?;
+        let conn = self.conn()?;
+        let pubs = self.stored_publishers(&conn)?;
+        let target: Vec<Bootstrap> = pubs
+            .into_iter()
+            .filter(|b| b.publisher_id == publisher_id)
+            .collect();
+        if target.is_empty() {
+            return Err(FfiError::usage("E_NO_PUBLISHER", format!("no publisher '{publisher_id}'")));
+        }
+        let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?;
+        let (applied, failed) = self
+            .rt
+            .block_on(streambridge::sync::sync_publishers_parallel(
+                &target,
+                t,
+                &conn,
+                1,
+                CancellationToken::new(),
+            ))
+            .map_err(|e| FfiError::runtime("E_SYNC", format!("{e}")))?;
+        Ok(SyncReport {
+            phase: "done".into(),
+            lines: vec![format!("synced {} — {applied} metadata update(s) applied", publisher_id)],
+            records_seen: 0,
+            accepted: 0,
+            rejected: Vec::new(),
+            publishers_failed: failed,
+            applied_updates: applied,
+            stale: Vec::new(),
+            duration_secs: start.elapsed().as_secs_f64(),
+        })
+    }
+
+    /// Review 3.0 §7.2: Nostr discovery status (relay pool / operator).
+    pub fn nostr_status_detail(&self) -> FfiResult<SbNostrStatusDto> {
+        let cfg = self.cfg()?;
+        Ok(SbNostrStatusDto {
+            enabled: cfg.nostr.enabled,
+            root_relays: cfg.nostr.root_relays.clone(),
+            trusted_operator: (!cfg.nostr.trusted_operator.is_empty())
+                .then(|| cfg.nostr.trusted_operator.clone()),
+        })
+    }
+
+    /// Review 3.0 §7.2: directory status for StreamBridge.
+    pub fn directory_status(&self) -> FfiResult<SbDirectoryStatusDto> {
+        let cfg = self.cfg()?;
+        let conn = self.conn()?;
+        let publishers_seen: i64 = conn
+            .query_row("SELECT COUNT(*) FROM publisher", [], |r| r.get(0))
+            .unwrap_or(0);
+        Ok(SbDirectoryStatusDto {
+            enabled: cfg.directory.enabled,
+            channel: cfg.directory.channel.clone(),
+            last_refresh: None,
+            publishers_seen,
+        })
+    }
+
+    /// Review 3.0 §10.4: aggregate snapshot for home/settings summaries.
+    pub fn home_snapshot(&self) -> FfiResult<SbHomeSnapshotDto> {
+        let conn = self.conn()?;
+        let publisher_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM publisher", [], |r| r.get(0))
+            .unwrap_or(0);
+        let trusted: i64 = conn
+            .query_row("SELECT COUNT(*) FROM publisher WHERE trust=1", [], |r| r.get(0))
+            .unwrap_or(0);
+        let catalog_titles: i64 = conn
+            .query_row("SELECT COUNT(*) FROM catalog_entry", [], |r| r.get(0))
+            .unwrap_or(0);
+        let st = self.serve_status();
+        Ok(SbHomeSnapshotDto {
+            publisher_count: publisher_count.max(0) as usize,
+            trusted_publishers: trusted.max(0) as usize,
+            catalog_titles,
+            serve_running: st.running,
+            stremio_url: st.stremio_url,
+        })
     }
 
     // ---------- A19: discovery + sync (L6 report struct) ----------

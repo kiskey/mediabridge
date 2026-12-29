@@ -30,8 +30,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import org.mediavault.consumer.screens.*
 import org.mediavault.core.SbAndroidCore
 import org.mediavault.shared.*
@@ -105,7 +103,9 @@ fun SbRoot(
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route ?: "library"
-    val showTopNav = route in listOf("library", "discover", "settings")
+    // Review 3.0 §4.1: Settings stays the selected tab while a child page
+    // (settings/...) is open.
+    val showTopNav = route in listOf("library", "discover", "settings") || route.startsWith("settings/")
 
     val prefs = remember { context.getSharedPreferences("sb_ui", Activity.MODE_PRIVATE) }
     val discoverVm: DiscoverViewModel = viewModel()
@@ -116,15 +116,13 @@ fun SbRoot(
     var importPrefill by remember { mutableStateOf("") }
     val pendingLink by deepLinkFlow.collectAsStateWithLifecycle()
 
+    // Review 3.0 §10.1 (P0): the start destination comes ONLY from the local
+    // persisted onboarding preference. Never call tgStatus()/publisherList()
+    // (or any FFI that may connect the Telegram transport) during composition —
+    // account/publisher status is loaded asynchronously after the first frame.
     val startDestination = remember {
         val dismissed = prefs.getBoolean("onboarding_completed", false)
-        val hasSession = runCatching {
-            JSONObject(core.tgStatus()).optBoolean("authorized", false)
-        }.getOrDefault(false)
-        val hasPublishers = runCatching {
-            JSONArray(core.publisherList()).length() > 0
-        }.getOrDefault(false)
-        if (dismissed || hasSession || hasPublishers) "library" else "onboarding"
+        if (dismissed) "library" else "onboarding"
     }
 
     // Reconcile persisted local-server preference against engine truth off main thread (P0.5)
@@ -184,7 +182,7 @@ fun SbRoot(
                 composable("onboarding") {
                     OnboardingScreen(
                         core = core,
-                        onSignIn = { nav.navigate("telegram") },
+                        onSignIn = { nav.navigate("settings/telegram") },
                         onAddPublisher = {
                             importPrefill = ""
                             nav.navigate("import")
@@ -202,7 +200,7 @@ fun SbRoot(
                         },
                     )
                 }
-                composable("telegram") {
+                composable("settings/telegram") {
                     TelegramSignInScreen(
                         core = core,
                         onDone = {
@@ -289,8 +287,8 @@ fun SbRoot(
                         kind = kind,
                         id = id,
                         releaseId = releaseId,
-                        onOpenStremio = { nav.navigate("stremio") },
-                        onOpenDiagnostics = { nav.navigate("doctor") },
+                        onOpenStremio = { nav.navigate("settings/stremio") },
+                        onOpenDiagnostics = { nav.navigate("settings/doctor") },
                         onSwitchRelease = { nextRid ->
                             val enc = Uri.encode(nextRid.ifBlank { "_" })
                             nav.navigate("player/${Uri.encode(kind)}/${Uri.encode(id)}/$enc") {
@@ -299,23 +297,28 @@ fun SbRoot(
                         },
                     )
                 }
-                composable("stremio") {
+                // Review 3.0 §4: configuration routes live under Settings.
+                composable("settings/stremio") {
                     StremioScreen(core)
                 }
-                composable("doctor") {
+                composable("settings/doctor") {
                     DiagnosticsScreen(core)
                 }
-                composable("cache") {
+                composable("settings/cache") {
                     CacheScreen(core)
+                }
+                composable("settings/nostr") {
+                    SbNostrDirectoryScreen(core)
                 }
                 composable("settings") {
                     SettingsScreen(
                         core = core,
-                        onTelegram = { nav.navigate("telegram") },
+                        onTelegram = { nav.navigate("settings/telegram") },
                         onImport = { nav.navigate("discover") },
-                        onStremio = { nav.navigate("stremio") },
-                        onCache = { nav.navigate("cache") },
-                        onDoctor = { nav.navigate("doctor") },
+                        onStremio = { nav.navigate("settings/stremio") },
+                        onCache = { nav.navigate("settings/cache") },
+                        onNostrDirectory = { nav.navigate("settings/nostr") },
+                        onDoctor = { nav.navigate("settings/doctor") },
                     )
                 }
             }

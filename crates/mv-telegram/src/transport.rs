@@ -1,7 +1,7 @@
 //! TelegramTransport trait (SRD §20) + journal sink.
 
 use crate::error::TelegramError;
-use crate::types::{ChannelRef, DocumentRef, UploadedDocument};
+use crate::types::{ChannelRef, DialogChannel, DocumentRef, UploadedDocument};
 use async_trait::async_trait;
 
 /// Durable per-part acknowledgment sink (backed by the MediaVault SQLite
@@ -111,4 +111,8 @@ pub trait TelegramTransport: Send + Sync {
         limit: u32,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<Vec<(i64, Vec<u8>)>, TelegramError>;
+    /// Review 3.0 §6.3: enumerate the dialogs/channels visible to the logged-in
+    /// account (MediaVault destination discovery). Implementations must cache
+    /// any learned access hashes internally and MUST NOT expose them.
+    async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError>;
 }

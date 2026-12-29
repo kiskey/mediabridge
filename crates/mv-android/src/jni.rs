@@ -1088,3 +1088,171 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDoctor<'loca
 ) -> jstring {
     sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.doctor())
 }
+
+// ---- Review 3.0 additions: MediaVault (org.mediavault.core.MvAndroidCore) ----
+
+/// §5.4: safe Telegram credential/session snapshot (no transport, no secrets).
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTelegramSettingsSnapshot<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.telegram_settings_snapshot())
+}
+
+/// §5.4: replace credentials. An empty `api_hash` string preserves the stored secret.
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgUpdateCredentials<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    api_id: jlong,
+    api_hash: JString<'local>,
+) -> jstring {
+    let h = to_rs(&mut env, &api_hash);
+    let hash: Option<&str> = if h.trim().is_empty() { None } else { Some(&h) };
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
+        core.tg_update_credentials(api_id as i64, hash).map(|_| true)
+    })
+}
+
+/// §5.4: explicit credential removal (distinct from sign-out).
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgClearCredentials<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.tg_clear_credentials().map(|_| true))
+}
+
+/// §6.3: enumerate the account's Telegram channels (destination discovery).
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgListChannels<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.tg_list_channels())
+}
+
+/// §6.3: add a discovered channel by internal Telegram id (no invite link).
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelAddDiscovered<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    kind: JString<'local>,
+    tg_channel_id: jlong,
+    title: JString<'local>,
+    label: JString<'local>,
+) -> jstring {
+    let k = to_rs(&mut env, &kind);
+    let t = to_rs(&mut env, &title);
+    let l = to_rs(&mut env, &label);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
+        core.channel_add_discovered(
+            &k,
+            tg_channel_id as i64,
+            if t.is_empty() { None } else { Some(&t) },
+            if l.is_empty() { None } else { Some(&l) },
+        )
+    })
+}
+
+/// §6.4: REAL server-side write-permission check for a destination.
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelCheckAccess<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    label: JString<'local>,
+) -> jstring {
+    let l = to_rs(&mut env, &label);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.channel_check_access(&l))
+}
+
+/// §7.3: AI provider connection test (`Ai ConfigTest` parity).
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeAiConfigTest<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.ai_config_test())
+}
+
+// ---- Review 3.0 additions: StreamBridge (org.mediavault.core.SbAndroidCore) ----
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTelegramSettingsSnapshot<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.telegram_settings_snapshot())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgUpdateCredentials<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    api_id: jlong,
+    api_hash: JString<'local>,
+) -> jstring {
+    let h = to_rs(&mut env, &api_hash);
+    let hash: Option<&str> = if h.trim().is_empty() { None } else { Some(&h) };
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| {
+        core.tg_update_credentials(api_id as i64, hash).map(|_| true)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgClearCredentials<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.tg_clear_credentials().map(|_| true))
+}
+
+/// §7.2: Publisher Details (`Publisher Show` parity).
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativePublisherShow<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    publisher_id: JString<'local>,
+) -> jstring {
+    let p = to_rs(&mut env, &publisher_id);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.publisher_show(&p))
+}
+
+/// §7.2: sync one publisher (`sync --publisher` parity).
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeSyncPublisher<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    publisher_id: JString<'local>,
+) -> jstring {
+    let p = to_rs(&mut env, &publisher_id);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.sync_publisher(&p))
+}
+
+/// §7.2: Nostr discovery status (relay pool / trusted operator).
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeNostrStatusDetail<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.nostr_status_detail())
+}
+
+/// §7.2: directory status for StreamBridge.
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDirectoryStatus<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.directory_status())
+}
+
+/// §10.4: aggregate home/settings snapshot (one FFI round-trip).
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeHomeSnapshot<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.home_snapshot())
+}

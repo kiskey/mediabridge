@@ -486,8 +486,18 @@ fun SettingsScreen(
     onImport: () -> Unit,
     onStremio: () -> Unit,
     onCache: () -> Unit,
+    onNostrDirectory: () -> Unit,
     onDoctor: () -> Unit,
 ) {
+    // Review 3.0 §4.1: concise status summaries on the Settings root.
+    var homeSnapshot by remember { mutableStateOf<org.mediavault.core.SbHomeSnapshot?>(null) }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            runCatching { ffi { core.homeSnapshot() } }.onSuccess { snap ->
+                withContext(Dispatchers.Main) { homeSnapshot = snap }
+            }
+        }
+    }
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("sb_ui", Activity.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
@@ -549,11 +559,37 @@ fun SettingsScreen(
         error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { error = null }) }
         savedLine?.let { InfoBanner(it, BannerTone.Ok) }
 
-        ListRow("Telegram", "Session, sign in/out", null, onClick = onTelegram)
+        ListRow(
+            "Telegram",
+            "Session, sign in/out, replace or remove API credentials",
+            null,
+            onClick = onTelegram,
+        )
         HorizontalDivider()
-        ListRow("Publishers", "Manage and discover publishers", null, onClick = onImport)
+        ListRow(
+            "Publisher sources",
+            homeSnapshot?.let { "${it.publisherCount} imported • ${it.trustedPublishers} trusted" }
+                ?: "Manage, import and discover publishers",
+            null,
+            onClick = onImport,
+        )
         HorizontalDivider()
-        ListRow("Connect Stremio", "Local add-on server status & URL", null, onClick = onStremio)
+        ListRow(
+            "Discovery",
+            homeSnapshot?.let { "${it.catalogTitles} catalog titles synced" }
+                ?: "Directory & Nostr source order, accepted publishers",
+            null,
+            onClick = onNostrDirectory,
+        )
+        HorizontalDivider()
+        ListRow(
+            "Connect Stremio",
+            homeSnapshot?.let {
+                if (it.serveRunning) "Server running — ${it.stremioUrl}" else "Local add-on server stopped"
+            } ?: "Local add-on server status & URL",
+            null,
+            onClick = onStremio,
+        )
         HorizontalDivider()
 
         Spacer(Modifier.height(8.dp))
@@ -675,6 +711,94 @@ fun SettingsScreen(
                 draft = config
             },
             onDismiss = { confirmReveal = false },
+        )
+    }
+}
+
+/**
+ * Review 3.0 §7.2: Nostr status/topology and Directory status/test surfaces for
+ * StreamBridge (Settings → Discovery). Typed core DTOs — never raw TOML.
+ */
+@Composable
+fun SbNostrDirectoryScreen(core: SbAndroidCore) {
+    val scope = rememberCoroutineScope()
+    var nostr by remember { mutableStateOf<JSONObject?>(null) }
+    var directory by remember { mutableStateOf<JSONObject?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<MvException?>(null) }
+
+    fun refresh() = scope.launch(Dispatchers.IO) {
+        busy = true
+        error = null
+        try {
+            val n = JSONObject(ffi { core.nostrStatusDetail() })
+            val d = JSONObject(ffi { core.directoryStatus() })
+            withContext(Dispatchers.Main) { nostr = n; directory = d; busy = false }
+        } catch (e: MvException) {
+            withContext(Dispatchers.Main) { busy = false; error = e }
+        }
+    }
+
+    LaunchedEffect(Unit) { refresh() }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Discovery", style = MaterialTheme.typography.headlineSmall)
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { refresh() }) }
+
+        nostr?.let { n ->
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Nostr fabric", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        StatusChip(
+                            if (n.optBoolean("enabled")) "enabled" else "off",
+                            if (n.optBoolean("enabled")) MvColors.StatusOk else MvColors.StatusNeutral,
+                        )
+                    }
+                    val relays = n.optJSONArray("root_relays")
+                    Text(
+                        if (relays != null && relays.length() > 0) {
+                            "Root relays: " + (0 until relays.length()).joinToString(", ") { relays.getString(it) }
+                        } else {
+                            "Root relays: default pool (§8.7.4)"
+                        },
+                        style = tabularBodySmall(),
+                    )
+                    val op = n.optString("trusted_operator")
+                    Text(
+                        if (op.isNotBlank()) "Trusted operator: ${op.take(16)}…${op.takeLast(8)}" else "Trusted operator: none (any signed shard accepted with a warning)",
+                        style = tabularBodySmall(),
+                    )
+                }
+            }
+        }
+
+        directory?.let { d ->
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Directory source", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        StatusChip(
+                            if (d.optBoolean("enabled")) "enabled" else "off",
+                            if (d.optBoolean("enabled")) MvColors.StatusOk else MvColors.StatusNeutral,
+                        )
+                    }
+                    Text("Directory channel: ${d.optString("channel").ifBlank { "not set" }}", style = tabularBodySmall())
+                    Text("Publishers seen: ${d.optLong("publishers_seen")}", style = tabularBodySmall())
+                }
+            }
+        }
+
+        Text(
+            "Discovery refresh runs when you tap Check for updates in Discover. Source order, refresh interval and allowlist live in the typed engine settings (Advanced).",
+            style = MaterialTheme.typography.bodySmall,
         )
     }
 }

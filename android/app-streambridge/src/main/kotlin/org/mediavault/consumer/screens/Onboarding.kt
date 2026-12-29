@@ -157,6 +157,10 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
     var step by remember { mutableIntStateOf(0) }
     var apiId by remember { mutableStateOf("") }
     var apiHash by remember { mutableStateOf("") }
+    // Review 3.0 §5: credential-state management (replace / remove, blank hash keeps saved secret).
+    var replacing by remember { mutableStateOf(false) }
+    var hashSaved by remember { mutableStateOf(false) }
+    var confirmRemoveCredentials by remember { mutableStateOf(false) }
     var phone by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -181,6 +185,15 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
+            // §5.2: hydrate saved api_id / credential state from the typed
+            // snapshot (no transport construction, no network).
+            val snap = runCatching { core.telegramSettingsSnapshot() }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (snap != null && snap.sessionState != "not_configured") {
+                    apiId = snap.apiId.takeIf { it != 0L }?.toString().orEmpty()
+                    hashSaved = snap.apiHashConfigured
+                }
+            }
             val status = runCatching {
                 JSONObject(ffi { core.tgStatus() })
             }.getOrNull()
@@ -193,7 +206,12 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                         step = 4
                         doneLine = "Telegram connected. Your session stays on this device."
                     }
-                    isConfigured -> step = 1
+                    isConfigured -> {
+                        doneLine = "API credentials saved" +
+                            (snap?.apiId?.takeIf { it != 0L }?.let { " (api_id $it)" } ?: "") +
+                            ". Sign in to activate the session."
+                        step = 1
+                    }
                 }
             }
         }
@@ -296,9 +314,19 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
         when (step) {
             0 -> {
                 Text(
-                    "Register an app at my.telegram.org (API development tools), then enter api_id and api_hash below.",
+                    if (replacing) {
+                        "Replace API credentials. Leave the api_hash field empty to keep the saved API hash."
+                    } else {
+                        "Register an app at my.telegram.org (API development tools), then enter api_id and api_hash below."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                 )
+                if (replacing && hashSaved) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("API hash: saved (masked)", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        StatusChip("Saved", MvColors.StatusOk)
+                    }
+                }
                 OutlinedTextField(
                     value = apiId,
                     onValueChange = { apiId = it.filter { ch -> ch.isDigit() } },
@@ -309,13 +337,14 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                 OutlinedTextField(
                     value = apiHash,
                     onValueChange = { apiHash = it },
-                    label = { Text("api_hash") },
+                    label = { Text(if (replacing && hashSaved) "api_hash (leave empty to keep saved)" else "api_hash") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth().testTag("sb_tg_api_hash"),
                 )
                 Button(
-                    enabled = apiId.toLongOrNull() != null && apiHash.isNotBlank() && !busy,
+                    enabled = apiId.toLongOrNull() != null &&
+                        (apiHash.isNotBlank() || (replacing && hashSaved)) && !busy,
                     onClick = {
                         val parsedId = apiId.trim().toLongOrNull() ?: return@Button
                         busy = true
@@ -323,16 +352,40 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                         doneLine = null
                         scope.launch(Dispatchers.IO) {
                             try {
-                                ffi { core.tgSetup(parsedId, apiHash.trim()) }
-                                withContext(Dispatchers.Main) { busy = false; step = 1 }
+                                if (replacing) {
+                                    // §5.2: blank hash preserves the stored secret.
+                                    ffi { core.tgUpdateCredentials(parsedId, apiHash.trim()) }
+                                    withContext(Dispatchers.Main) {
+                                        busy = false
+                                        replacing = false
+                                        hashSaved = true
+                                        doneLine = "API credentials updated."
+                                        step = 1
+                                    }
+                                } else {
+                                    ffi { core.tgSetup(parsedId, apiHash.trim()) }
+                                    withContext(Dispatchers.Main) {
+                                        busy = false
+                                        hashSaved = true
+                                        step = 1
+                                    }
+                                }
                             } catch (e: MvException) {
+                                // §5.2: never clear saved credentials on failure.
                                 withContext(Dispatchers.Main) { busy = false; error = e }
                             }
                         }
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("sb_tg_continue"),
                 ) {
-                    Text("Continue")
+                    Text(if (replacing) "Save credentials" else "Continue")
+                }
+                if (replacing) {
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { replacing = false; apiHash = "" },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text("Cancel") }
                 }
             }
             1 -> {
@@ -358,10 +411,16 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                 }
                 TextButton(
                     enabled = !busy,
-                    onClick = { error = null; doneLine = null; step = 0 },
+                    onClick = {
+                        error = null; doneLine = null
+                        // §5.2: editing saved credentials = replace flow.
+                        replacing = true
+                        apiHash = ""
+                        step = 0
+                    },
                     modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_change_api"),
                 ) {
-                    Text("Change api_id / api_hash")
+                    Text("Replace API credentials")
                 }
             }
             2 -> {
@@ -456,16 +515,71 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                 }
             }
             4 -> {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Telegram session", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                            StatusChip("Connected", MvColors.StatusOk)
+                        }
+                        Text(
+                            "api_id ${apiId.ifBlank { "—" }} • API hash saved (masked)",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
                 Button(
                     onClick = onDone,
                     modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_done"),
                 ) {
                     Text("Done — add a publisher")
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        enabled = !busy,
+                        onClick = {
+                            replacing = true
+                            apiHash = ""
+                            step = 0
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_replace_credentials"),
+                    ) { Text("Replace API credentials") }
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { confirmRemoveCredentials = true },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_remove_credentials"),
+                    ) { Text("Remove saved API credentials", color = MaterialTheme.colorScheme.error) }
+                }
             }
         }
         if (busy) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
         }
+    }
+
+    if (confirmRemoveCredentials) {
+        ConfirmDialog(
+            title = "Remove saved API credentials?",
+            body = "Signs out, deletes the local Telegram session and clears api_id/api_hash from this device. Catalog syncing and playback require credentials and a session.",
+            confirmText = "Remove credentials",
+            onConfirm = {
+                confirmRemoveCredentials = false
+                busy = true
+                error = null
+                scope.launch(Dispatchers.IO) {
+                    runCatching { ffi { core.tgClearCredentials() } }
+                    withContext(Dispatchers.Main) {
+                        busy = false
+                        authorized = false
+                        apiId = ""
+                        apiHash = ""
+                        hashSaved = false
+                        replacing = false
+                        doneLine = "API credentials removed."
+                        step = 0
+                    }
+                }
+            },
+            onDismiss = { confirmRemoveCredentials = false },
+        )
     }
 }

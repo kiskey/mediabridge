@@ -19,6 +19,53 @@ pub enum LoginStep {
     PasswordRequired,
 }
 
+/// Review 3.0 §5.4: safe typed Telegram credential/session state. Contains
+/// the saved api_id and whether the hash is configured — NEVER the hash value.
+/// Computed without touching the network or building a transport, so it is
+/// safe to call at page-entry time.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TgSettingsSnapshot {
+    pub api_id: i64,
+    pub api_hash_configured: bool,
+    pub session_file: String,
+    /// `not_configured` | `saved_no_session` | `session_file_present`.
+    /// Live authorization (a real `is_authorized` round-trip) still comes
+    /// from `tg_status()` — UIs must call that asynchronously, not during
+    /// composition (review §10.1).
+    pub session_state: String,
+}
+
+/// Review 3.0 §6.3: a discovered Telegram channel for destination selection.
+/// No access hash crosses this boundary (held as transport state in Rust).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TgChannelDto {
+    pub tg_channel_id: i64,
+    pub title: String,
+    pub username: Option<String>,
+    /// `broadcast` | `supergroup` | `group`.
+    pub peer_type: String,
+    /// Best-effort writability hint; the authoritative check is
+    /// `channel_check_access`.
+    pub can_post_hint: bool,
+}
+
+/// Review 3.0 §6.4: result of the real per-role rights test for a configured
+/// destination — distinct from local selection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelAccessDto {
+    pub label: String,
+    pub accessible: bool,
+    pub can_post: bool,
+    pub checked_at: String,
+}
+
+/// Review 3.0 §7.3: AI provider connection test result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiTestResultDto {
+    pub ok: bool,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InitReport {
     pub data_dir: String,
@@ -68,6 +115,11 @@ pub struct ChannelInfo {
     pub visibility: String,
     pub reference: String,
     pub verified: bool,
+    /// Review 3.0 §6.4: last remote rights-check outcome ("" = never checked).
+    #[serde(default)]
+    pub access_state: String,
+    #[serde(default)]
+    pub checked_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +294,48 @@ pub struct PublisherInfo {
     pub status: String,
     pub trust: bool,
     pub last_seq: Option<i64>,
+}
+
+/// Review 3.0 §7.2: Publisher Details (`Publisher Show` parity).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublisherDetailDto {
+    pub publisher_id: String,
+    pub display_name: Option<String>,
+    pub mode: String,
+    pub status: String,
+    pub trust: bool,
+    pub last_seq: Option<i64>,
+    pub catalog_titles: i64,
+    pub last_sync_at: Option<String>,
+    pub allowlisted: bool,
+}
+
+/// Review 3.0 §7.2: Nostr discovery health for StreamBridge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SbNostrStatusDto {
+    pub enabled: bool,
+    pub root_relays: Vec<String>,
+    pub trusted_operator: Option<String>,
+}
+
+/// Review 3.0 §7.2: Directory status for StreamBridge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SbDirectoryStatusDto {
+    pub enabled: bool,
+    pub channel: String,
+    pub last_refresh: Option<String>,
+    pub publishers_seen: i64,
+}
+
+/// Review 3.0 §10.4: aggregate snapshot so home/settings summaries cost one
+/// FFI call instead of several.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SbHomeSnapshotDto {
+    pub publisher_count: usize,
+    pub trusted_publishers: usize,
+    pub catalog_titles: i64,
+    pub serve_running: bool,
+    pub stremio_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

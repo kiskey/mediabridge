@@ -225,13 +225,13 @@ class SbLibraryViewModel : ViewModel() {
                     val targetSkip = if (append) snap.skip + PAGE_SIZE else 0L
                     val arr = JSONArray(ffi { core.catalogList(snap.kind, targetSkip) })
                     val page = (0 until arr.length()).map { arr.getJSONObject(it) }
-                    val pubs = runCatching { JSONArray(ffi { core.publisherList() }).length() }.getOrDefault(snap.publisherCount)
+                    // Review 3.0 §10.4: publisher counts are refreshed only by
+                    // import/remove/discovery — NOT on every local page or search.
                     _uiState.update {
                         it.copy(
                             rows = if (append) it.rows + page else page,
                             skip = targetSkip,
                             hasMore = page.size.toLong() >= PAGE_SIZE,
-                            publisherCount = pubs,
                             loading = false,
                         )
                     }
@@ -244,6 +244,10 @@ class SbLibraryViewModel : ViewModel() {
 
     fun checkForUpdates(core: SbAndroidCore, prefs: SharedPreferences) {
         if (_uiState.value.syncingUpdates) return
+        // Review 3.0 §10.4: a SINGLE coroutine owns check-for-updates and
+        // AWAITS the post-sync catalog refresh before completing — the old
+        // version launched reloadLocal() as a separate coroutine and could
+        // mark syncing complete before the refresh finished.
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(syncingUpdates = true, error = null, showingStaleCacheWarning = false) }
             try {
@@ -253,9 +257,27 @@ class SbLibraryViewModel : ViewModel() {
                     .putString(KEY_SYNC_REPORT_JSON, rep.toString())
                     .putLong(KEY_SYNC_AT_MS, now)
                     .apply()
-                _uiState.update { it.copy(lastCheckedAtMs = now) }
-                reloadLocal(core, append = false)
-                _uiState.update { it.copy(syncingUpdates = false) }
+                // In-place local refresh (no separate coroutine).
+                val snap = _uiState.value
+                val q = snap.searchQuery.trim()
+                val arr = if (snap.searchOpen && q.length >= 2) {
+                    JSONArray(ffi { core.catalogSearch(q) })
+                } else {
+                    JSONArray(ffi { core.catalogList(snap.kind, 0L) })
+                }
+                val rows = (0 until arr.length()).map { arr.getJSONObject(it) }
+                val pubs = runCatching { JSONArray(ffi { core.publisherList() }).length() }
+                    .getOrDefault(snap.publisherCount)
+                _uiState.update {
+                    it.copy(
+                        lastCheckedAtMs = now,
+                        syncingUpdates = false,
+                        rows = rows,
+                        skip = 0L,
+                        hasMore = rows.size.toLong() >= PAGE_SIZE,
+                        publisherCount = pubs,
+                    )
+                }
             } catch (e: MvException) {
                 _uiState.update {
                     it.copy(
@@ -264,6 +286,29 @@ class SbLibraryViewModel : ViewModel() {
                         error = e,
                     )
                 }
+            }
+        }
+    }
+
+    /** §7.2: per-publisher sync (`sync --publisher` parity). */
+    fun syncPublisher(core: SbAndroidCore, publisherId: String) {
+        if (_uiState.value.syncing) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(syncing = true, phaseLabel = "Syncing $publisherId…", error = null)
+            }
+            try {
+                ffi { core.syncPublisher(publisherId) }
+                refreshPublishers(core)
+                _uiState.update {
+                    it.copy(
+                        syncing = false,
+                        phaseLabel = "",
+                        statusMessage = "Synced $publisherId — catalog updated.",
+                    )
+                }
+            } catch (e: MvException) {
+                _uiState.update { it.copy(syncing = false, phaseLabel = "", error = e) }
             }
         }
     }

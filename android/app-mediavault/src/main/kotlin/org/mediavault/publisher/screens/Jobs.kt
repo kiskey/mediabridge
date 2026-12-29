@@ -22,7 +22,6 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -215,19 +214,13 @@ fun JobDetailScreen(
         }
     }
 
+    // Review 3.0 §10.2 (P0): PublishService is the SOLE live poller while it
+    // owns the job — this screen only collects PublishCoordinator.state (the
+    // runtime flow above). The old 1 Hz jobShow() loop here duplicated JNI
+    // calls, SQLite queries and JSON parsing. When the service is NOT active,
+    // one snapshot on entry plus explicit refreshes are used.
     LaunchedEffect(serviceOwnsThis, runtime.phase) {
-        if (serviceOwnsThis) {
-            while (true) {
-                delay(1000L)
-                withContext(Dispatchers.IO) {
-                    runCatching { JSONObject(core.jobShow(releaseId)) }.onSuccess { dto ->
-                        withContext(Dispatchers.Main) { showDto = dto }
-                    }
-                }
-            }
-        } else {
-            loadStateFromCore()
-        }
+        if (!serviceOwnsThis) loadStateFromCore()
     }
 
     val liveSnapshot = if (serviceOwnsThis && runtime.liveJobSnapshot != null) runtime.liveJobSnapshot else showDto

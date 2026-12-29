@@ -2,6 +2,34 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Review 3.0 §6.3: a normalized dialog/channel descriptor returned by
+/// [`TelegramTransport::list_dialog_channels`]. Never carries the Telegram
+/// `access_hash` — that stays transport-internal state in Rust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogChannel {
+    /// Telegram numeric channel id (bare, positive form as returned by MTProto).
+    pub channel_id: i64,
+    /// Visible channel title (best available).
+    pub title: String,
+    /// Public @username, when the channel has one.
+    pub username: Option<String>,
+    /// `broadcast` | `supergroup` | `group`.
+    pub peer_type: String,
+    /// Best-effort writability hint from dialog metadata (creator/admin or a
+    /// non-broadcast group). The authoritative check is the per-role
+    /// rights test performed separately by the core.
+    pub can_post_hint: bool,
+}
+
+/// Review 3.0 §6.4: result of a real server-side rights check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRights {
+    /// Telegram resolved the peer with the logged-in account.
+    pub accessible: bool,
+    /// The account has the required write permission.
+    pub can_post: bool,
+}
+
 /// A resolved-or-joined private channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelRef {

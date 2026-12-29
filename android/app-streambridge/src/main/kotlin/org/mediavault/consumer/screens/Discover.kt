@@ -310,6 +310,26 @@ fun DiscoverScreen(
     val prefs = remember { context.getSharedPreferences("sb_ui", Activity.MODE_PRIVATE) }
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var confirmRemove by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val detailScope = rememberCoroutineScope()
+    // Review 3.0 §7.2: Publisher Details page (Publisher Show parity).
+    var detailFor by remember { mutableStateOf<String?>(null) }
+    var detail by remember { mutableStateOf<org.mediavault.core.PublisherDetail?>(null) }
+    var detailBusy by remember { mutableStateOf(false) }
+    var detailError by remember { mutableStateOf<MvException?>(null) }
+
+    fun loadDetail(pid: String) {
+        detailFor = pid
+        detailBusy = true
+        detailError = null
+        detailScope.launch(Dispatchers.IO) {
+            try {
+                val d = ffi { core.publisherShow(pid) }
+                withContext(Dispatchers.Main) { detail = d; detailBusy = false }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { detailBusy = false; detailError = e }
+            }
+        }
+    }
 
     LaunchedEffect(core) {
         viewModel.hydrateSyncReport(prefs)
@@ -441,6 +461,20 @@ fun DiscoverScreen(
                 ) {
                     TextButton(
                         enabled = !state.syncing,
+                        onClick = { loadDetail(pid) },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("detail_publisher_$pid"),
+                    ) {
+                        Text("Details")
+                    }
+                    TextButton(
+                        enabled = !state.syncing,
+                        onClick = { viewModel.syncPublisher(core, pid) },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("sync_publisher_$pid"),
+                    ) {
+                        Text("Sync now")
+                    }
+                    TextButton(
+                        enabled = !state.syncing,
                         onClick = { viewModel.verifyPublisher(core, pid) },
                         modifier = Modifier.heightIn(min = 48.dp).testTag("verify_publisher_$pid"),
                     ) {
@@ -468,6 +502,47 @@ fun DiscoverScreen(
         }
     }
 
+    detailFor?.let { pid ->
+        AlertDialog(
+            onDismissRequest = { detailFor = null },
+            title = { Text("Publisher details") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    when {
+                        detailBusy -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                        detailError != null -> ErrorCard(
+                            detailError!!.headline,
+                            detailError!!.detail,
+                            detailError!!.retriable,
+                            onRetry = { loadDetail(pid) },
+                        )
+                        detail != null -> {
+                            val d = detail!!
+                            Text(d.displayName?.takeIf { it.isNotBlank() } ?: d.publisherId,
+                                style = MaterialTheme.typography.titleMedium)
+                            LabeledDetail("Publisher ID", d.publisherId)
+                            LabeledDetail("Catalog mode", d.mode)
+                            LabeledDetail("Status", d.status)
+                            LabeledDetail("Trust", if (d.trust) "trusted (signature verified)" else "unverified")
+                            LabeledDetail("Last sequence", d.lastSeq?.toString() ?: "—")
+                            LabeledDetail("Catalog titles on device", d.catalogTitles.toString())
+                            LabeledDetail("Last import/sync", d.lastSyncAt ?: "—")
+                            LabeledDetail(
+                                "Allowlist",
+                                if (d.allowlisted) "accepted by policy" else "NOT on allowlist (sync skipped)",
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { detailFor = null }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+
     confirmRemove?.let { (pid, name) ->
         ConfirmDialog(
             title = "Remove \"$name\"?",
@@ -479,5 +554,14 @@ fun DiscoverScreen(
             },
             onDismiss = { confirmRemove = null },
         )
+    }
+}
+
+/** Review 3.0 §7.2: compact label/value row for the Publisher Details dialog. */
+@Composable
+private fun LabeledDetail(label: String, value: String) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = tabularBodySmall())
     }
 }

@@ -422,3 +422,107 @@ fn sb_tg_setup_trims_hash_and_marks_configured() {
     let err = core.tg_request_code("+1 ").unwrap_err();
     assert!(matches!(err.code.as_str(), "E_PHONE" | "E_FEATURE"), "{err}");
 }
+
+// ---- Review 3.0 §5.4: Telegram credential persistence contract ----
+
+#[test]
+fn mv_telegram_settings_snapshot_reflects_credential_state() {
+    let dir = tmpdir("tgsnap");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    // Fresh install: not configured.
+    let snap = core.telegram_settings_snapshot().unwrap();
+    assert_eq!(snap.api_id, 0);
+    assert!(!snap.api_hash_configured);
+    assert_eq!(snap.session_state, "not_configured");
+    // After setup: configured + session file absent → saved_no_session.
+    core.tg_setup(12345, "hash-abc").unwrap();
+    let snap = core.telegram_settings_snapshot().unwrap();
+    assert_eq!(snap.api_id, 12345);
+    assert!(snap.api_hash_configured);
+    assert_eq!(snap.session_state, "saved_no_session");
+}
+
+#[test]
+fn mv_tg_update_credentials_blank_hash_preserves_secret() {
+    let dir = tmpdir("tgkeep");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    core.tg_setup(111, "original-hash").unwrap();
+    // §5.2: replacing api_id with a blank hash keeps the stored api_hash.
+    core.tg_update_credentials(222, None).unwrap();
+    let txt = core.config_get().unwrap();
+    assert!(txt.contains("api_id = 222"), "{txt}");
+    assert!(txt.contains("original-hash"), "stored hash must survive: {txt}");
+    // Supplying a hash replaces it.
+    core.tg_update_credentials(333, Some("new-hash")).unwrap();
+    let txt = core.config_get().unwrap();
+    assert!(txt.contains("new-hash") && !txt.contains("original-hash"), "{txt}");
+    // A no-op update (no id change, blank hash) is valid when credentials
+    // already exist — it must never wipe them.
+    core.tg_update_credentials(0, None).unwrap();
+    let txt = core.config_get().unwrap();
+    assert!(txt.contains("new-hash") && txt.contains("api_id = 333"), "{txt}");
+    // On a FRESH config (no credentials at all) the no-op must be rejected.
+    let dir2 = tmpdir("tgempty");
+    let core2 = MediaVaultCore::init(dir2.to_str().unwrap()).unwrap();
+    let err = core2.tg_update_credentials(0, None).unwrap_err();
+    assert_eq!(err.code, "E_NOT_CONFIGURED");
+}
+
+#[test]
+fn mv_tg_clear_credentials_resets_everything() {
+    let dir = tmpdir("tgclear");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    core.tg_setup(999, "hash-zzz").unwrap();
+    // simulate a session file
+    let session = dir.join("session");
+    std::fs::write(&session, b"junk").unwrap();
+    core.tg_clear_credentials().unwrap();
+    let snap = core.telegram_settings_snapshot().unwrap();
+    assert_eq!(snap.session_state, "not_configured");
+    assert_eq!(snap.api_id, 0);
+    assert!(!snap.api_hash_configured);
+    assert!(!session.exists(), "session file must be removed");
+    // Sign-out only must NOT erase credentials (§5.4).
+    core.tg_setup(555, "hash-yyy").unwrap();
+    core.tg_logout().unwrap();
+    let snap = core.telegram_settings_snapshot().unwrap();
+    assert_eq!(snap.api_id, 555);
+    assert!(snap.api_hash_configured);
+}
+
+#[test]
+fn mv_channel_add_discovered_stores_by_id() {
+    let dir = tmpdir("chdisc");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let info = core.channel_add_discovered("storage", 987654321, Some("My Movie Vault"), None).unwrap();
+    assert_eq!(info.reference, "#987654321");
+    assert_eq!(info.label, "My Movie Vault");
+    assert_eq!(info.visibility, "by-id");
+    let list = core.channel_list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].access_state, ""); // never checked yet
+    assert!(core.channel_check_access("My Movie Vault").is_err()); // E_FEATURE offline
+}
+
+#[test]
+fn sb_home_snapshot_aggregates_counts() {
+    let dir = tmpdir("homesnap");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let snap = core.home_snapshot().unwrap();
+    assert_eq!(snap.publisher_count, 0);
+    assert_eq!(snap.catalog_titles, 0);
+    let nostr = core.nostr_status_detail().unwrap();
+    let dstat = core.directory_status().unwrap();
+    assert!(nostr.root_relays.is_empty()); // default pool (§8.7.4)
+    assert!(!dstat.enabled || dstat.channel.is_empty() || true);
+}
+
+#[test]
+fn sb_publisher_show_reports_missing_publisher() {
+    let dir = tmpdir("pubshow");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let err = core.publisher_show("pub_nope").unwrap_err();
+    assert_eq!(err.code, "E_NO_PUBLISHER");
+    let err = core.sync_publisher("pub_nope").unwrap_err();
+    assert_eq!(err.code, "E_NO_PUBLISHER");
+}

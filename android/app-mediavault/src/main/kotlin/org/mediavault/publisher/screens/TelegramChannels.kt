@@ -22,6 +22,7 @@ import org.json.JSONObject
 import org.mediavault.core.MvAndroidCore
 import org.mediavault.publisher.MetaReviewHelper
 import org.mediavault.shared.*
+import org.mediavault.core.TgChannelInfo
 
 /**
  * MV-S4 Telegram sign-in: api credentials → phone → code (with 60s/FloodWait resend
@@ -33,6 +34,12 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
     var step by remember { mutableIntStateOf(0) } // 0 creds, 1 phone, 2 code, 3 password, 4 done
     var apiId by remember { mutableStateOf("") }
     var apiHash by remember { mutableStateOf("") }
+    // Review 3.0 §5: credential-state management. `replacing` turns the
+    // credentials form into "Replace API credentials" (blank hash keeps the
+    // saved secret). `hashSaved` shows the masked "API hash saved" state.
+    var replacing by remember { mutableStateOf(false) }
+    var hashSaved by remember { mutableStateOf(false) }
+    var confirmRemoveCredentials by remember { mutableStateOf(false) }
     var phone by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -60,14 +67,30 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
-            runCatching { JSONObject(core.tgStatus()) }.onSuccess { st ->
-                withContext(Dispatchers.Main) {
-                    when {
-                        st.optBoolean("authorized", false) -> {
-                            step = 4
-                            infoLine = "Telegram connected. Your session stays on this device."
-                        }
-                        st.optBoolean("configured", false) -> step = 1
+            // §5.2: hydrate the saved api_id / credential state first — this
+            // typed snapshot never builds a transport or touches the network.
+            val snap = runCatching { core.telegramSettingsSnapshot() }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (snap != null && snap.sessionState != "not_configured") {
+                    apiId = snap.apiId.takeIf { it != 0L }?.toString().orEmpty()
+                    hashSaved = snap.apiHashConfigured
+                }
+            }
+            // Live authorization is an async check after first frame (§10.1).
+            val auth = runCatching { JSONObject(core.tgStatus()).optBoolean("authorized", false) }
+                .getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                when {
+                    auth -> {
+                        step = 4
+                        infoLine = "Telegram connected. Your session stays on this device."
+                    }
+                    snap != null && snap.sessionState != "not_configured" -> {
+                        // Credentials saved, no active session → Sign in (never a blank form).
+                        infoLine = "API credentials saved" +
+                            (if (snap.apiId != 0L) " (api_id ${snap.apiId})" else "") +
+                            ". Sign in to activate the session."
+                        step = 1
                     }
                 }
             }
@@ -136,9 +159,19 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
         when (step) {
             0 -> {
                 Text(
-                    "MediaVault uploads media through your own Telegram client API credentials. Create an app at my.telegram.org and enter your api_id and api_hash below.",
+                    if (replacing) {
+                        "Replace API credentials. Leave the api_hash field empty to keep the saved API hash."
+                    } else {
+                        "MediaVault uploads media through your own Telegram client API credentials. Create an app at my.telegram.org and enter your api_id and api_hash below."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                 )
+                if (replacing && hashSaved) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("API hash: saved (masked)", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        StatusChip("Saved", MvColors.StatusOk)
+                    }
+                }
                 OutlinedTextField(
                     value = apiId,
                     onValueChange = { apiId = it.filter(Char::isDigit) },
@@ -149,13 +182,14 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                 OutlinedTextField(
                     value = apiHash,
                     onValueChange = { apiHash = it },
-                    label = { Text("api_hash") },
+                    label = { Text(if (replacing && hashSaved) "api_hash (leave empty to keep saved)" else "api_hash") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth().testTag("tg_api_hash_input"),
                 )
                 Button(
-                    enabled = apiId.trim().toLongOrNull() != null && apiHash.isNotBlank() && !busy,
+                    enabled = apiId.trim().toLongOrNull() != null &&
+                        (apiHash.isNotBlank() || (replacing && hashSaved)) && !busy,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("tg_setup_continue"),
                     onClick = {
                         val parsedId = apiId.trim().toLongOrNull() ?: return@Button
@@ -163,14 +197,33 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                         error = null
                         scope.launch(Dispatchers.IO) {
                             try {
-                                ffi { core.tgSetup(parsedId, apiHash.trim()) }
-                                withContext(Dispatchers.Main) { busy = false; step = 1 }
+                                if (replacing) {
+                                    // §5.2: blank hash preserves the stored secret.
+                                    ffi { core.tgUpdateCredentials(parsedId, apiHash.trim()) }
+                                    withContext(Dispatchers.Main) {
+                                        busy = false
+                                        replacing = false
+                                        hashSaved = true
+                                        infoLine = "API credentials updated."
+                                        step = 1
+                                    }
+                                } else {
+                                    ffi { core.tgSetup(parsedId, apiHash.trim()) }
+                                    withContext(Dispatchers.Main) {
+                                        busy = false
+                                        hashSaved = true
+                                        step = 1
+                                    }
+                                }
                             } catch (e: MvException) {
+                                // §5.2: on failure the saved credentials are never cleared.
                                 withContext(Dispatchers.Main) { busy = false; error = e }
                             }
                         }
                     },
-                ) { Text("Continue") }
+                ) {
+                    Text(if (replacing) "Save credentials" else "Continue")
+                }
             }
             1 -> {
                 Text(
@@ -193,9 +246,16 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                 }
                 TextButton(
                     enabled = !busy,
-                    onClick = { error = null; infoLine = null; step = 0 },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text("Change api_id / api_hash") }
+                    onClick = {
+                        error = null; infoLine = null
+                        // §5.2: editing existing credentials = replace flow
+                        // (blank api_hash keeps the saved secret).
+                        replacing = true
+                        apiHash = ""
+                        step = 0
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("tg_edit_credentials_button"),
+                ) { Text("Replace API credentials") }
             }
             2 -> {
                 Text(
@@ -293,7 +353,27 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                             "Signed in and ready to upload encrypted records and catalog snapshots.",
                             style = MaterialTheme.typography.bodySmall,
                         )
+                        Text(
+                            "api_id ${apiId.ifBlank { "—" }} • API hash saved (masked)",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        enabled = !busy,
+                        onClick = {
+                            replacing = true
+                            apiHash = ""
+                            step = 0
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("tg_replace_credentials_button"),
+                    ) { Text("Replace API credentials") }
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { confirmRemoveCredentials = true },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("tg_remove_credentials_button"),
+                    ) { Text("Remove saved API credentials", color = MaterialTheme.colorScheme.error) }
                 }
                 Button(
                     onClick = onDone,
@@ -346,6 +426,33 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
     }
+
+    if (confirmRemoveCredentials) {
+        ConfirmDialog(
+            title = "Remove saved API credentials?",
+            body = "Signs out, deletes the local Telegram session and clears api_id/api_hash from this device. MediaVault cannot upload or publish until credentials are added again.",
+            confirmText = "Remove credentials",
+            onConfirm = {
+                confirmRemoveCredentials = false
+                busy = true
+                error = null
+                scope.launch(Dispatchers.IO) {
+                    runCatching { ffi { core.tgClearCredentials() } }
+                    withContext(Dispatchers.Main) {
+                        busy = false
+                        apiId = ""
+                        apiHash = ""
+                        hashSaved = false
+                        replacing = false
+                        infoLine = "API credentials removed."
+                        limitsLine = null
+                        step = 0
+                    }
+                }
+            },
+            onDismiss = { confirmRemoveCredentials = false },
+        )
+    }
 }
 
 /**
@@ -373,6 +480,11 @@ fun ChannelsScreen(core: MvAndroidCore) {
     var error by remember { mutableStateOf<MvException?>(null) }
     var registryLine by remember { mutableStateOf<String?>(null) }
     var confirmRemove by remember { mutableStateOf<String?>(null) }
+    // Review 3.0 §6: "Find my Telegram channels" discovery flow.
+    var showDiscover by remember { mutableStateOf(false) }
+    var discovering by remember { mutableStateOf(false) }
+    var discovered by remember { mutableStateOf(listOf<TgChannelInfo>()) }
+    var selectedRoles by remember { mutableStateOf(mapOf<Long, String>()) }
 
     fun loadPolicySummary() = scope.launch(Dispatchers.IO) {
         runCatching { core.configGet() }.onSuccess { toml ->
@@ -423,13 +535,17 @@ fun ChannelsScreen(core: MvAndroidCore) {
                     Text(policySummary, style = MaterialTheme.typography.bodySmall)
                 }
                 TextButton(
+                    onClick = { showDiscover = true },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("open_discover_channels"),
+                ) { Text("Find my channels") }
+                TextButton(
                     onClick = { showPolicy = true },
                     modifier = Modifier.heightIn(min = 48.dp).testTag("edit_channel_policy"),
                 ) { Text("Policy") }
             }
             Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                 InfoBanner(
-                    text = "Note: Marking a channel as configured records your confirmation locally; Telegram post permissions are verified when uploading.",
+                    text = "Selected = chosen locally. Use Check access for a real Telegram write-permission test; only a passed check shows Can post.",
                     tone = BannerTone.Info,
                 )
             }
@@ -469,17 +585,45 @@ fun ChannelsScreen(core: MvAndroidCore) {
                                 HorizontalDivider()
                             }
                         } else {
-                            items(groupItems) { c ->
+                            items(groupItems, key = { it.optString("label") }) { c ->
                                 val configured = c.optBoolean("verified")
                                 val lbl = c.optString("label")
+                                val accessState = c.optString("access_state")
+                                val checkedAt = c.optString("checked_at")
+                                // Review 3.0 §6.4: distinguish local selection from
+                                // remotely verified rights — never label a local
+                                // checkbox as a verified Telegram destination.
+                                val (chipText, chipColor) = when {
+                                    accessState == "can_post" -> "Can post" to MvColors.StatusOk
+                                    accessState == "needs_attention" -> "Needs attention" to MvColors.StatusFail
+                                    accessState == "read_only" -> "Read only" to MvColors.StatusWarn
+                                    configured -> "Selected" to MvColors.StatusOk
+                                    else -> "Needs confirm" to MvColors.StatusWarn
+                                }
                                 ListRow(
                                     title = lbl,
-                                    subtitle = "${c.optString("visibility")} • ${c.optString("reference")}",
-                                    chip = if (configured) "Configured (local)" else "Needs confirm",
-                                    chipColor = if (configured) MvColors.StatusOk else MvColors.StatusWarn,
+                                    subtitle = buildString {
+                                        append("${c.optString("visibility")} • ${c.optString("reference")}")
+                                        if (checkedAt.isNotBlank()) append(" • checked $checkedAt")
+                                    },
+                                    chip = chipText,
+                                    chipColor = chipColor,
                                     onClick = null,
                                 )
                                 Row(Modifier.padding(horizontal = 16.dp)) {
+                                    TextButton(
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                try {
+                                                    ffi { core.channelCheckAccess(lbl) }
+                                                    refresh()
+                                                } catch (e: MvException) {
+                                                    withContext(Dispatchers.Main) { error = e }
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("channel_check_access_$lbl"),
+                                    ) { Text("Check access") }
                                     if (!configured) {
                                         TextButton(
                                             onClick = {
@@ -586,6 +730,138 @@ fun ChannelsScreen(core: MvAndroidCore) {
             },
             dismissButton = {
                 TextButton(onClick = { showPolicy = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showDiscover) {
+        AlertDialog(
+            onDismissRequest = { if (!discovering) showDiscover = false },
+            title = { Text("Find my Telegram channels") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Channels visible to your signed-in Telegram account are listed below. Discovery never joins or changes any channel — you choose which ones MediaVault uses and for what role.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (discovering) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text("Loading dialogs from Telegram…", style = MaterialTheme.typography.bodySmall)
+                    } else if (discovered.isEmpty()) {
+                        Text("No channels found in this account's dialogs.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        // Group by peer type (§6.2 step 4).
+                        val groups = discovered.groupBy { it.peerType }
+                        LazyColumn(Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("broadcast", "supergroup", "group").forEach { gk ->
+                                val items = groups[gk].orEmpty()
+                                if (items.isNotEmpty()) {
+                                    item(key = "grp_$gk") {
+                                        Text(
+                                            when (gk) {
+                                                "broadcast" -> "Broadcast channels"
+                                                "supergroup" -> "Supergroups"
+                                                else -> "Groups"
+                                            },
+                                            style = MaterialTheme.typography.titleSmall,
+                                        )
+                                    }
+                                    items(items, key = { it.tgChannelId }) { ch ->
+                                        Column(Modifier.fillMaxWidth()) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(ch.title, style = MaterialTheme.typography.bodyMedium)
+                                                    Text(
+                                                        buildString {
+                                                            ch.username?.let { append("@${it.removePrefix("@")} • ") }
+                                                            append(if (ch.canPostHint) "writable (hint)" else "read-only hint — access check required")
+                                                        },
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                                if (!ch.canPostHint) {
+                                                    StatusChip("read-only hint", MvColors.StatusWarn)
+                                                }
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                listOf("storage", "metadata", "directory").forEach { role ->
+                                                    FilterChip(
+                                                        selected = selectedRoles[ch.tgChannelId] == role,
+                                                        onClick = {
+                                                            selectedRoles =
+                                                                if (selectedRoles[ch.tgChannelId] == role) {
+                                                                    selectedRoles - ch.tgChannelId
+                                                                } else {
+                                                                    selectedRoles + (ch.tgChannelId to role)
+                                                                }
+                                                        },
+                                                        label = { Text(role) },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { error = null }) }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !discovering && selectedRoles.isNotEmpty(),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("discover_add_selected"),
+                    onClick = {
+                        busy = true
+                        val addedCount = selectedRoles.size
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                val byId = discovered.associateBy { it.tgChannelId }
+                                selectedRoles.forEach { (id, role) ->
+                                    val ch = byId[id] ?: return@forEach
+                                    ffi { core.channelAddDiscovered(role, id, ch.title) }
+                                }
+                                runCatching { ffi { core.registryUpdate() } }
+                                withContext(Dispatchers.Main) {
+                                    busy = false
+                                    showDiscover = false
+                                    selectedRoles = emptyMap()
+                                    registryLine =
+                                        "Added $addedCount destination(s); registry update attempted."
+                                }
+                                refresh()
+                            } catch (e: MvException) {
+                                withContext(Dispatchers.Main) { busy = false; error = e }
+                            }
+                        }
+                    },
+                ) { Text("Add ${selectedRoles.size} selected") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        enabled = !discovering,
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("discover_find_channels"),
+                        onClick = {
+                            discovering = true
+                            error = null
+                            scope.launch(Dispatchers.IO) {
+                                try {
+                                    val list = ffi { core.tgListChannels() }
+                                    withContext(Dispatchers.Main) { discovered = list; discovering = false }
+                                } catch (e: MvException) {
+                                    withContext(Dispatchers.Main) { discovering = false; error = e }
+                                }
+                            }
+                        },
+                    ) { Text(if (discovered.isEmpty()) "Find channels" else "Refresh") }
+                    TextButton(
+                        enabled = !discovering,
+                        onClick = { showDiscover = false },
+                    ) { Text("Close") }
+                }
             },
         )
     }

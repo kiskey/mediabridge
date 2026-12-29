@@ -23,7 +23,7 @@ pub enum LoginStep {
     PasswordRequired,
 }
 
-use crate::types::{ChannelRef, DocumentRef, UploadedDocument};
+use crate::types::{ChannelRef, ChannelRights, DialogChannel, DocumentRef, UploadedDocument};
 use crate::transport::TelegramTransport;
 use async_trait::async_trait;
 use grammers_client as gc;
@@ -154,6 +154,97 @@ impl LiveTransport {
             .is_authorized()
             .await
             .map_err(|e| Self::map_err(&e))
+    }
+
+    /// Learn the access hash for `channel_id` by scanning the account's
+    /// dialogs (used when a discovered channel was added by id).
+    pub async fn learn_channel_hash(&self, channel_id: i64) -> Result<bool, TelegramError> {
+        if self.channel_hashes.lock().unwrap().contains_key(&channel_id) {
+            return Ok(true);
+        }
+        let client = self.client()?;
+        let mut dialogs = client.iter_dialogs();
+        loop {
+            match dialogs.next().await {
+                Ok(Some(d)) => {
+                    if let gc::peer::Peer::Channel(ch) = &d.peer {
+                        if ch.raw.id == channel_id {
+                            self.channel_hashes
+                                .lock()
+                                .unwrap()
+                                .insert(channel_id, ch.raw.access_hash.unwrap_or(0));
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(None) => return Ok(false),
+                Err(e) => return Err(Self::map_err(&e)),
+            }
+        }
+    }
+
+    /// Review 3.0 §6.4: a REAL server-side rights test for a discovered
+    /// channel. Combines `channels.getChannels` (creator/admin/broadcast
+    /// flags) with `channels.getParticipant` (banned restrictions) for the
+    /// logged-in account. Never returns the access hash.
+    pub async fn check_can_post(&self, channel_id: i64) -> Result<ChannelRights, TelegramError> {
+        let hash = self
+            .channel_hashes
+            .lock()
+            .unwrap()
+            .get(&channel_id)
+            .copied()
+            .ok_or(TelegramError::ChannelAccessDenied)?;
+        let client = self.client()?;
+        let input = tl::types::InputChannel { channel_id, access_hash: hash };
+        let chats = client
+            .invoke(&tl::functions::channels::GetChannels {
+                id: vec![tl::enums::InputChannel::Channel(input.clone())],
+            })
+            .await
+            .map_err(|e| Self::map_err(&e))?;
+        let (broadcast, is_creator, is_admin) = match chats {
+            tl::enums::messages::Chats::Chats(list) => list
+                .chats
+                .iter()
+                .find_map(|c| match c {
+                    tl::enums::Chat::Channel(ch) if ch.id == channel_id => Some((
+                        ch.broadcast,
+                        ch.creator,
+                        ch.admin_rights
+                            .as_ref()
+                            .map(|r| match r {
+                                tl::enums::ChatAdminRights::Rights(rr) => rr.post_messages,
+                            })
+                            .unwrap_or(false),
+                    )),
+                    _ => None,
+                })
+                .unwrap_or((false, false, false)),
+            _ => (false, false, false),
+        };
+        // channels.getParticipant for the logged-in account surfaces bans.
+        let can_post = if is_creator || is_admin {
+            true
+        } else {
+            match client
+                .invoke(&tl::functions::channels::GetParticipant {
+                    channel: tl::enums::InputChannel::Channel(input),
+                    participant: tl::enums::InputPeer::PeerSelf,
+                })
+                .await
+            {
+                Ok(cp) => match cp {
+                tl::enums::channels::ChannelParticipant::Participant(p) => match p.participant {
+                    tl::enums::ChannelParticipant::Banned(b) => match &b.banned_rights {
+                        tl::enums::ChatBannedRights::Rights(rr) => !rr.send_messages,
+                    },
+                    _ => !broadcast,
+                } },
+                Err(_) => !broadcast,
+            }
+        };
+        Ok(ChannelRights { accessible: true, can_post })
     }
 
     /// Sign out of the current session (TL auth.LogOut) and disconnect.
@@ -429,6 +520,51 @@ impl TelegramTransport for LiveTransport {
             }
             Err(e) => Err(TelegramError::Other(format!("join: {e}"))),
         }
+    }
+
+    /// Review 3.0 §6.3: enumerate the account's dialogs once, extract channel
+    /// descriptors, and cache each learned access hash internally. Access
+    /// hashes never leave this transport.
+    async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
+        let client = self.client()?;
+        let mut dialogs = client.iter_dialogs();
+        let mut out: Vec<DialogChannel> = Vec::new();
+        loop {
+            match dialogs.next().await {
+                Ok(Some(d)) => {
+                    if let gc::peer::Peer::Channel(ch) = &d.peer {
+                        let raw = &ch.raw;
+                        let id = raw.id;
+                        if let Some(hash) = raw.access_hash {
+                            self.channel_hashes.lock().unwrap().insert(id, hash);
+                        }
+                        let peer_type = if raw.broadcast {
+                            "broadcast"
+                        } else if raw.megagroup {
+                            "supergroup"
+                        } else {
+                            "group"
+                        };
+                        // Best-effort writability hint only — the authoritative
+                        // per-role rights test is `check_can_post`.
+                        let can_post_hint = raw.creator
+                            || raw.admin_rights.is_some()
+                            || (!raw.broadcast && !raw.restricted);
+                        out.push(DialogChannel {
+                            channel_id: id,
+                            title: raw.title.clone(),
+                            username: raw.username.clone(),
+                            peer_type: peer_type.to_string(),
+                            can_post_hint,
+                        });
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return Err(Self::map_err(&e)),
+            }
+        }
+        out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        Ok(out)
     }
 
     async fn begin_upload(
