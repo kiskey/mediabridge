@@ -754,15 +754,21 @@ impl MediaVaultCore {
                 "--kind must be 'storage', 'metadata' or 'directory'",
             ));
         }
-        let base_label = label
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().to_string())
+        let explicit_label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let has_explicit_label = explicit_label.is_some();
+        let base_label = explicit_label
             .or_else(|| title.map(|t| t.trim().to_string()).filter(|s| !s.is_empty()))
             .unwrap_or_else(|| format!("ch-{tg_channel_id}"));
         let conn = self.conn()?;
         ensure_channel_access_table(&conn)?;
-        // 30.4 audit: never let a colliding title/label overwrite a DIFFERENT
+        // 30.4 audit §5.7: when the label is auto-derived from a discovered
+        // channel title, never let a colliding title overwrite a DIFFERENT
         // Telegram channel's row. Disambiguate with ` (#<tg_channel_id>)`.
+        // Explicit user-supplied labels allow deliberate reassignment (which
+        // resets `verified=0` and clears stale access records below).
         let existing_tg_id: Option<i64> = conn
             .query_row(
                 "SELECT tg_channel_id FROM channel WHERE label=?1",
@@ -772,7 +778,9 @@ impl MediaVaultCore {
             .ok()
             .flatten();
         let label = match existing_tg_id {
-            Some(existing_id) if existing_id != 0 && existing_id != tg_channel_id => {
+            Some(existing_id)
+                if !has_explicit_label && existing_id != 0 && existing_id != tg_channel_id =>
+            {
                 format!("{base_label} (#{tg_channel_id})")
             }
             _ => base_label,
@@ -790,6 +798,14 @@ impl MediaVaultCore {
             "DELETE FROM channel_access WHERE ch_key=?1 OR ch_key=?2",
             rusqlite::params![format!("L:{label}"), format!("#{tg_channel_id}")],
         )?;
+        if has_explicit_label {
+            if let Some(old_id) = existing_tg_id.filter(|&id| id != 0 && id != tg_channel_id) {
+                conn.execute(
+                    "DELETE FROM channel_access WHERE ch_key=?1",
+                    [format!("#{old_id}")],
+                )?;
+            }
+        }
         Ok(ChannelInfo {
             label,
             kind: kind.to_string(),

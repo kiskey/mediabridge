@@ -578,13 +578,27 @@ fn mv_channel_remove_invalidates_permission_records() {
 fn mv_channel_reassign_same_label_resets_verified() {
     let dir = tmpdir("accmove");
     let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
-    core.channel_add_discovered("storage", 111, Some("Move"), None).unwrap();
-    // Re-adding the same label with a different id must reset verified=0.
-    core.channel_add_discovered("storage", 222, Some("Move"), None).unwrap();
+    core.channel_add_discovered("storage", 111, Some("Move"), Some("Move")).unwrap();
+    {
+        let conn = mv_android::test_support::open_mv_db(&core);
+        mv_android::test_support::set_access_state(&conn, "#111", "can_post");
+        conn.execute("UPDATE channel SET verified=1 WHERE label='Move'", []).unwrap();
+    }
+    // Explicitly reassigning the same label to a different id must reset
+    // verified=0 and clear stale access evidence for the old channel id.
+    core.channel_add_discovered("storage", 222, Some("Move"), Some("Move")).unwrap();
     let list = core.channel_list().unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].reference, "#222");
     assert!(!list[0].verified);
+    assert_eq!(list[0].access_state, "");
+    {
+        let conn = mv_android::test_support::open_mv_db(&core);
+        let old_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM channel_access WHERE ch_key='#111'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old_count, 0);
+    }
 }
 
 // ---- Follow-up audit §2: incremental discovery operation ----
@@ -832,10 +846,18 @@ fn mv_channel_add_discovered_disambiguates_colliding_labels() {
     let dir = tmpdir("mv-ch-dup");
     let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
     let c1 = core.channel_add_discovered("storage", 1001, Some("Shared Name"), None).unwrap();
+    {
+        let conn = mv_android::test_support::open_mv_db(&core);
+        mv_android::test_support::set_access_state(&conn, "#1001", "can_post");
+    }
     let c2 = core.channel_add_discovered("storage", 2002, Some("Shared Name"), None).unwrap();
     assert_eq!(c1.label, "Shared Name");
     assert_eq!(c2.label, "Shared Name (#2002)");
     assert_ne!(c1.label, c2.label);
+    let list = core.channel_list().unwrap();
+    assert_eq!(list.len(), 2);
+    let kept = list.iter().find(|c| c.reference == "#1001").unwrap();
+    assert_eq!(kept.access_state, "can_post");
 }
 
 #[test]
