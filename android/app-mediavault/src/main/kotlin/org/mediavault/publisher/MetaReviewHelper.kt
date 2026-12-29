@@ -41,6 +41,14 @@ data class EditableMetaForm(
     val subtitleLangs: MetaFieldState = MetaFieldState(),
     val baselineJson: String = "{}",
     val aiWarnings: List<String> = emptyList(),
+    /** Follow-up2 30.3: human-readable lines for EVERY normalized AI field
+     *  the review form has no dedicated editor for (original_title, end_year,
+     *  tmdb/tvdb ids, full track details, cut, dual_audio, confidence…) —
+     *  nothing the model returned is hidden from the user. */
+    val aiExtras: List<String> = emptyList(),
+    /** Follow-up2 30.3: the FULL normalized mv.ai-meta JSON (retained for the
+     *  details expander; never re-parsed into editable fields). */
+    val aiRawJson: String? = null,
 )
 
 data class AiMergeResult(
@@ -258,6 +266,67 @@ object MetaReviewHelper {
                 container = acceptIfEligible(updated.container, r.optString("container")),
             )
         }
+
+        // ---- Follow-up2 30.3: surface EVERY remaining normalized field so the
+        // review screen never silently hides what the AI returned. These are
+        // display-only (the form has no dedicated editors); they ride along
+        // and are shown in the "Full AI enrichment" section.
+        val extras = mutableListOf<String>()
+        ai.optJSONObject("title")?.let { t ->
+            t.optString("original_title").takeIf { it.isNotBlank() && it != "null" }?.let {
+                extras.add("original title: $it")
+            }
+            if (t.has("end_year") && !t.isNull("end_year")) extras.add("end year: ${t.optLong("end_year")}")
+            t.optJSONArray("external_ids")?.let { ext ->
+                for (i in 0 until ext.length()) {
+                    val item = ext.optJSONObject(i) ?: continue
+                    val prov = item.optString("provider")
+                    if (prov != "imdb") extras.add("external id: ${prov} ${item.optString("entity")} = ${item.optString("id")}")
+                }
+            }
+        }
+        ai.optJSONObject("release")?.let { r ->
+            r.optString("cut").takeIf { it.isNotBlank() && it != "null" }?.let { extras.add("cut: $it") }
+            if (r.has("dual_audio") && !r.isNull("dual_audio")) extras.add("dual audio: ${r.optBoolean("dual_audio")}")
+            r.optJSONArray("video")?.let { vids ->
+                for (i in 0 until vids.length()) {
+                    val v = vids.optJSONObject(i) ?: continue
+                    val parts = mutableListOf<String>()
+                    v.optString("profile").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
+                    v.optString("resolution").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
+                    if (v.optInt("width", 0) > 0 && v.optInt("height", 0) > 0) parts.add("${v.optInt("width")}×${v.optInt("height")}")
+                    if (v.has("frame_rate") && !v.isNull("frame_rate")) parts.add("${v.optDouble("frame_rate")} fps")
+                    if (parts.isNotEmpty()) extras.add("video track ${i + 1}: ${parts.joinToString(" · ")}")
+                }
+            }
+            r.optJSONArray("audio")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val a = arr.optJSONObject(i) ?: continue
+                    val parts = mutableListOf<String>()
+                    a.optString("codec").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
+                    a.optString("channels").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
+                    if (a.optBoolean("atmos", false)) parts.add("Atmos")
+                    a.optString("lang_bcp47").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
+                    if (parts.isNotEmpty()) extras.add("audio track ${i + 1}: ${parts.joinToString(" · ")}")
+                }
+            }
+            r.optJSONArray("subtitles")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val sub = arr.optJSONObject(i) ?: continue
+                    val parts = mutableListOf<String>()
+                    sub.optString("format").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
+                    if (sub.optBoolean("forced", false)) parts.add("forced")
+                    sub.optString("lang_bcp47").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
+                    if (parts.isNotEmpty()) extras.add("subtitle track ${i + 1}: ${parts.joinToString(" · ")}")
+                }
+            }
+        }
+        ai.optJSONObject("confidence")?.let { c ->
+            for (key in c.keys()) {
+                c.optDouble(key, -1.0).takeIf { it >= 0 }?.let { extras.add("confidence $key: $it") }
+            }
+        }
+        updated = updated.copy(aiExtras = extras, aiRawJson = aiMetaJson)
 
         val warningsArr = ai.optJSONArray("warnings")
         val warnings = if (warningsArr != null) {

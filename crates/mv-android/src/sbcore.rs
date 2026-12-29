@@ -942,6 +942,65 @@ impl StreamBridgeCore {
         self.save_config_locked(&txt)
     }
 
+    /// Follow-up2 30.3: Nostr relay topology options (app vs user).
+    /// StreamBridge shards come from the fabric shard index by default;
+    /// the user chooses the ROOT relays (and shard count).
+    pub fn nostr_relay_options(&self) -> FfiResult<NostrRelayOptionsDto> {
+        let cfg = self.cfg()?;
+        let user_roots = cfg.nostr.root_relays.clone();
+        let mode = if user_roots.is_empty() { "app" } else { "user" };
+        Ok(NostrRelayOptionsDto {
+            enabled: cfg.nostr.enabled,
+            mode: mode.into(),
+            app_root_relays: crate::mvcore::default_root_relays(),
+            app_relay_pool: Vec::new(), // SB: shard sets come from the fabric index
+            user_root_relays: user_roots,
+            user_relay_pool: Vec::new(),
+            shard_count: cfg.nostr.shard_count,
+            relays_per_shard: 0,
+            write_quorum_root: 0,
+            write_quorum_shard: 0,
+        })
+    }
+
+    /// Follow-up2 30.3: mode "app" restores built-in root relays; mode "user"
+    /// persists validated user root relays. Shards keep coming from the
+    /// fabric shard index (§8.7.4) unless pinned via the expert raw editor.
+    pub fn nostr_relay_update(
+        &self,
+        mode: &str,
+        enabled: bool,
+        root_relays: &[String],
+        _relay_pool: &[String],
+    ) -> FfiResult<NostrRelayOptionsDto> {
+        let mut cfg = self.cfg()?;
+        match mode {
+            "app" => cfg.nostr.root_relays = Vec::new(),
+            "user" => {
+                if root_relays.is_empty() {
+                    return Err(FfiError::usage(
+                        "E_RELAYS",
+                        "user mode needs at least one root relay (wss://…)",
+                    ));
+                }
+                crate::settings_contract::validate_relay_list(root_relays, "root relays")
+                    .map_err(|e| FfiError::usage("E_RELAYS", e))?;
+                cfg.nostr.root_relays = root_relays.to_vec();
+            }
+            other => {
+                return Err(FfiError::usage(
+                    "E_MODE",
+                    format!("mode must be 'app' or 'user', got '{other}'"),
+                ));
+            }
+        }
+        cfg.nostr.enabled = enabled;
+        let txt =
+            toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.save_config_locked(&txt)?;
+        self.nostr_relay_options()
+    }
+
     /// Review 3.0 §7.2 + audit §6.3: Nostr discovery status (relay pool /
     /// operator + persisted last-cycle counters).
     pub fn nostr_status_detail(&self) -> FfiResult<SbNostrStatusDto> {

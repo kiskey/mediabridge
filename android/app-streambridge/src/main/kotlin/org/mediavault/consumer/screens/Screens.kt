@@ -834,6 +834,50 @@ fun SbNostrDirectoryScreen(core: SbAndroidCore) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<MvException?>(null) }
 
+    // ---- Follow-up2 30.3: relay topology selection (app vs user) ----
+    var relayOpts by remember { mutableStateOf<org.mediavault.shared.NostrRelayOptions?>(null) }
+    var relayMode by remember { mutableStateOf("app") }
+    var relayEnabled by remember { mutableStateOf(true) }
+    var includeRoots by remember { mutableStateOf(setOf<String>()) }
+    var userRootsText by remember { mutableStateOf("") }
+    var relayBusy by remember { mutableStateOf(false) }
+    var relayMsg by remember { mutableStateOf<String?>(null) }
+
+    fun loadRelayOptions() = scope.launch(Dispatchers.IO) {
+        runCatching { ffi { core.nostrRelayOptions() } }.onSuccess { o ->
+            withContext(Dispatchers.Main) {
+                relayOpts = o
+                relayMode = o.mode
+                relayEnabled = o.enabled
+                includeRoots = o.userRootRelays.toSet().ifEmpty { o.appRootRelays.toSet() }
+                userRootsText = o.userRootRelays.joinToString("\n")
+            }
+        }
+    }
+
+    fun saveRelays() {
+        val roots = if (relayMode == "user") {
+            val typed = userRootsText.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+            (includeRoots + typed).toList()
+        } else {
+            emptyList()
+        }
+        relayBusy = true
+        error = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                val o = ffi { core.nostrRelayUpdate(relayMode, relayEnabled, roots) }
+                withContext(Dispatchers.Main) {
+                    relayBusy = false
+                    relayOpts = o
+                    relayMsg = "Nostr relays saved (${o.mode}-provided topology)."
+                }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { relayBusy = false; error = e }
+            }
+        }
+    }
+
     fun refresh() = scope.launch(Dispatchers.IO) {
         busy = true
         error = null
@@ -846,7 +890,7 @@ fun SbNostrDirectoryScreen(core: SbAndroidCore) {
         }
     }
 
-    LaunchedEffect(Unit) { refresh() }
+    LaunchedEffect(Unit) { refresh(); loadRelayOptions() }
 
     Column(
         Modifier
@@ -856,6 +900,7 @@ fun SbNostrDirectoryScreen(core: SbAndroidCore) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Discovery", style = MaterialTheme.typography.headlineSmall)
+        relayMsg?.let { InfoBanner(it, BannerTone.Ok) }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { refresh() }) }
 
@@ -883,6 +928,77 @@ fun SbNostrDirectoryScreen(core: SbAndroidCore) {
                         if (op.isNotBlank()) "Trusted operator: ${op.take(16)}…${op.takeLast(8)}" else "Trusted operator: none (any signed shard accepted with a warning)",
                         style = tabularBodySmall(),
                     )
+                }
+            }
+        }
+
+        relayOpts?.let { o ->
+            Card(Modifier.fillMaxWidth().testTag("sb_nostr_relay_card")) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Nostr relays", style = MaterialTheme.typography.titleMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (relayMode == "app") "Application-provided root relays"
+                            else "User-provided root relays (validated by Rust)",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = relayEnabled,
+                            onCheckedChange = { relayEnabled = it },
+                            modifier = Modifier.testTag("sb_nostr_enabled_switch"),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = relayMode == "app",
+                            onClick = { relayMode = "app" },
+                            label = { Text("Application-provided") },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                        FilterChip(
+                            selected = relayMode == "user",
+                            onClick = { relayMode = "user" },
+                            label = { Text("User-provided") },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                    if (relayMode == "app") {
+                        Text(
+                            "Uses the application's built-in root relays (${o.appRootRelays.joinToString(", ")}). " +
+                                "Shard sets are fetched from the fabric shard index (${o.shardCount} shards) — " +
+                                "pinned shard overrides remain available in the expert raw config.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text("Include root relays from the application list and/or add your own (one wss:// URL per line):", style = MaterialTheme.typography.bodySmall)
+                        o.appRootRelays.forEach { r ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = r in includeRoots,
+                                    onCheckedChange = { on -> includeRoots = if (on) includeRoots + r else includeRoots - r },
+                                )
+                                Text(r, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            }
+                        }
+                        OutlinedTextField(
+                            value = userRootsText,
+                            onValueChange = { userRootsText = it },
+                            label = { Text("Your root relays (wss://…)") },
+                            modifier = Modifier.fillMaxWidth().testTag("sb_nostr_user_roots"),
+                        )
+                        Text(
+                            "Rust validates every URL (wss:// + host, no duplicates) and keeps this structure for the whole lifecycle.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Button(
+                        enabled = !relayBusy,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("sb_nostr_save_relays"),
+                        onClick = { saveRelays() },
+                    ) { Text(if (relayBusy) "Saving…" else "Save relay topology") }
                 }
             }
         }

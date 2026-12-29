@@ -280,6 +280,8 @@ class MvAndroidCore(dataDir: String) {
     external fun nativeNostrPublish(): String?
     external fun nativeNostrStatus(): String?
     external fun nativeNostrStatusDetail(): String?
+    external fun nativeNostrRelayOptions(): String?
+    external fun nativeNostrRelayUpdate(mode: String, enabled: Boolean, rootRelays: String, relayPool: String): String?
     external fun nativeDirectoryPublish(): String?
     external fun nativeDirectoryStatus(): String?
     external fun nativeGovernorDiagnostics(): String?
@@ -402,6 +404,26 @@ class MvAndroidCore(dataDir: String) {
     /** Follow-up audit §6.1: EXPLICIT secret action — blank clears the key. */
     fun aiSetKey(key: String): Boolean =
         reqStr("nativeAiSetKey", nativeAiSetKey(key)).trim() == "true"
+
+    /** Follow-up2 30.3: Nostr relay topology options (app vs user). */
+    fun nostrRelayOptions(): NostrRelayOptions =
+        NostrRelayOptions.parse(reqStr("nativeNostrRelayOptions", nativeNostrRelayOptions()))
+
+    /** 30.3: set topology — "app" restores built-ins; "user" persists [rootRelays] (+ optional shard pool). */
+    fun nostrRelayUpdate(
+        mode: String,
+        enabled: Boolean,
+        rootRelays: List<String>,
+        relayPool: List<String> = emptyList(),
+    ): NostrRelayOptions {
+        val payload = JSONObject()
+            .put("roots", JSONArray(rootRelays))
+            .put("pool", JSONArray(relayPool))
+            .toString()
+        return NostrRelayOptions.parse(
+            reqStr("nativeNostrRelayUpdate", nativeNostrRelayUpdate(mode, enabled, payload, payload)),
+        )
+    }
 
     /** §7.3: AI provider connection test (Settings → Metadata). */
     fun aiConfigTest(): AiTestResult {
@@ -573,6 +595,8 @@ class SbAndroidCore(dataDir: String) {
     external fun nativeLanSetToken(token: String): String?
     external fun nativeSettingsSnapshot(): String?
     external fun nativeSettingsUpdate(patchJson: String): String?
+    external fun nativeNostrRelayOptions(): String?
+    external fun nativeNostrRelayUpdate(mode: String, enabled: Boolean, rootRelays: String, relayPool: String): String?
     external fun nativeDirectoryStatus(): String?
     external fun nativeHomeSnapshot(): String?
 
@@ -705,6 +729,26 @@ class SbAndroidCore(dataDir: String) {
     /** Follow-up audit §6.1: EXPLICIT secret action — blank clears the token. */
     fun lanSetToken(token: String): Boolean =
         reqStr("nativeLanSetToken", nativeLanSetToken(token)).trim() == "true"
+
+    /** Follow-up2 30.3: Nostr relay topology options (app vs user). */
+    fun nostrRelayOptions(): NostrRelayOptions =
+        NostrRelayOptions.parse(reqStr("nativeNostrRelayOptions", nativeNostrRelayOptions()))
+
+    /** 30.3: set topology — "app" restores built-ins; "user" persists [rootRelays]. */
+    fun nostrRelayUpdate(
+        mode: String,
+        enabled: Boolean,
+        rootRelays: List<String>,
+        relayPool: List<String> = emptyList(),
+    ): NostrRelayOptions {
+        val payload = JSONObject()
+            .put("roots", JSONArray(rootRelays))
+            .put("pool", JSONArray(relayPool))
+            .toString()
+        return NostrRelayOptions.parse(
+            reqStr("nativeNostrRelayUpdate", nativeNostrRelayUpdate(mode, enabled, payload, payload)),
+        )
+    }
 
     /** §7.2: Nostr discovery status for StreamBridge. */
     fun nostrStatusDetail(): String = reqStr("nativeNostrStatusDetail", nativeNostrStatusDetail())

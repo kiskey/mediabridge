@@ -229,6 +229,46 @@ fn revision_seq() -> u64 {
     TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Follow-up2 30.3: a Nostr relay URL must be `ws://`/`wss://` with a
+/// non-empty host and no whitespace. Used by BOTH apps' relay-update APIs so
+/// the entire application lifecycle only ever sees valid relay structures.
+pub(crate) fn validate_relay_url(url: &str) -> Result<(), String> {
+    let u = url.trim();
+    if u.is_empty() {
+        return Err("empty relay URL".into());
+    }
+    if u.chars().any(|c| c.is_whitespace()) {
+        return Err(format!("whitespace in relay URL '{u}'"));
+    }
+    let (scheme, rest) = u
+        .strip_prefix("wss://")
+        .map(|r| ("wss", r))
+        .or_else(|| u.strip_prefix("ws://").map(|r| ("ws", r)))
+        .ok_or_else(|| format!("relay '{u}' must start with wss:// (or ws:// for testing)"))?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() {
+        return Err(format!("relay '{u}' has no host"));
+    }
+    if !host.contains('.') && host != "localhost" && !host.contains(':') {
+        return Err(format!("relay host '{host}' in '{u}' does not look like a hostname"));
+    }
+    let _ = scheme;
+    Ok(())
+}
+
+pub(crate) fn validate_relay_list(list: &[String], what: &str) -> Result<(), String> {
+    if list.is_empty() {
+        return Ok(());
+    }
+    for r in list {
+        validate_relay_url(r).map_err(|e| format!("{what}: {e}"))?;
+    }
+    if list.len() != list.iter().collect::<std::collections::HashSet<_>>().len() {
+        return Err(format!("{what}: duplicate relay URLs"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +307,17 @@ mod tests {
         assert_eq!(tg.get("api_hash").unwrap(), &serde_json::json!({"configured": true}));
         let pub_sec = snap.get("publish").unwrap().as_object().unwrap();
         assert_eq!(pub_sec.get("replica_count").unwrap(), &serde_json::json!(3));
+    }
+
+    #[test]
+    fn relay_url_validation_rejects_garbage() {
+        assert!(validate_relay_url("wss://relay.damus.io").is_ok());
+        assert!(validate_relay_url("ws://127.0.0.1:7000").is_ok());
+        assert!(validate_relay_url("https://relay.damus.io").is_err());
+        assert!(validate_relay_url("wss://").is_err());
+        assert!(validate_relay_url("wss://no spaces").is_err());
+        assert!(validate_relay_url("wss://notahost").is_err());
+        assert!(validate_relay_list(&["wss://a.io".into(), "wss://a.io".into()], "roots").is_err());
     }
 
     #[test]

@@ -65,6 +65,30 @@ pub struct ChannelAccessDto {
     pub detail: String,
 }
 
+/// Follow-up2 30.3 analysis: Nostr relay configuration options —
+/// application-provided vs user-provided topology. Rust owns the structure
+/// for the whole lifecycle (publish/discovery read the config each cycle).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NostrRelayOptionsDto {
+    pub enabled: bool,
+    /// "app" (built-in root/shard topology) or "user" (explicit lists).
+    pub mode: String,
+    /// The application's built-in root relays.
+    pub app_root_relays: Vec<String>,
+    /// The application's built-in shard pool (MediaVault; shards are cut
+    /// from it deterministically). StreamBridge shards come from the fabric
+    /// index, so this is empty there.
+    pub app_relay_pool: Vec<String>,
+    /// The user's root relays (empty = not configured).
+    pub user_root_relays: Vec<String>,
+    /// The user's shard pool (MediaVault only).
+    pub user_relay_pool: Vec<String>,
+    pub shard_count: u32,
+    pub relays_per_shard: usize,
+    pub write_quorum_root: usize,
+    pub write_quorum_shard: usize,
+}
+
 /// Review 3.0 §7.3: AI provider connection test result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiTestResultDto {

@@ -834,6 +834,72 @@ impl MediaVaultCore {
         Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
     }
 
+    /// Follow-up2 30.3: Nostr relay topology options (app vs user).
+    pub fn nostr_relay_options(&self) -> FfiResult<NostrRelayOptionsDto> {
+        let cfg = self.cfg()?;
+        let user_roots = cfg.nostr.root_relays.clone();
+        let mode = if user_roots.is_empty() { "app" } else { "user" };
+        Ok(NostrRelayOptionsDto {
+            enabled: cfg.nostr.enabled,
+            mode: mode.into(),
+            app_root_relays: crate::mvcore::default_root_relays(),
+            app_relay_pool: crate::mvcore::default_relay_pool(),
+            user_root_relays: user_roots,
+            user_relay_pool: cfg.nostr.relay_pool.clone(),
+            shard_count: cfg.nostr.shard_count,
+            relays_per_shard: cfg.nostr.relays_per_shard,
+            write_quorum_root: cfg.nostr.write_quorum_root,
+            write_quorum_shard: cfg.nostr.write_quorum_shard,
+        })
+    }
+
+    /// Follow-up2 30.3: set the Nostr topology. mode "app" restores the
+    /// application's built-in relays (user lists cleared); mode "user"
+    /// persists the given root/shard pool — validated (wss://, unique,
+    /// non-empty) so the entire lifecycle only sees a sound structure.
+    pub fn nostr_relay_update(
+        &self,
+        mode: &str,
+        enabled: bool,
+        root_relays: &[String],
+        relay_pool: &[String],
+    ) -> FfiResult<NostrRelayOptionsDto> {
+        let mut cfg = self.cfg()?;
+        match mode {
+            "app" => {
+                cfg.nostr.root_relays = Vec::new(); // empty = built-in defaults
+                cfg.nostr.relay_pool = crate::mvcore::default_relay_pool();
+            }
+            "user" => {
+                if root_relays.is_empty() {
+                    return Err(FfiError::usage(
+                        "E_RELAYS",
+                        "user mode needs at least one root relay (wss://…)",
+                    ));
+                }
+                crate::settings_contract::validate_relay_list(root_relays, "root relays")
+                    .map_err(|e| FfiError::usage("E_RELAYS", e))?;
+                crate::settings_contract::validate_relay_list(relay_pool, "shard pool")
+                    .map_err(|e| FfiError::usage("E_RELAYS", e))?;
+                cfg.nostr.root_relays = root_relays.to_vec();
+                if !relay_pool.is_empty() {
+                    cfg.nostr.relay_pool = relay_pool.to_vec();
+                }
+            }
+            other => {
+                return Err(FfiError::usage(
+                    "E_MODE",
+                    format!("mode must be 'app' or 'user', got '{other}'"),
+                ));
+            }
+        }
+        cfg.nostr.enabled = enabled;
+        let txt =
+            toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.save_config_locked(&txt)?;
+        self.nostr_relay_options()
+    }
+
     /// Review 3.0 §7.3: AI provider connection test (`Ai ConfigTest` parity).
     #[cfg(feature = "live-telegram")]
     pub fn ai_config_test(&self) -> FfiResult<AiTestResultDto> {
@@ -1991,6 +2057,29 @@ pub(crate) fn effective_release_id(raw_rid: &str, object_id: &str) -> String {
     String::new()
 }
 
+
+/// The application's built-in Nostr ROOT relays (30.3: defaults surfaced to
+/// the UI so users can see exactly what "application-provided" means).
+pub(crate) fn default_root_relays() -> Vec<String> {
+    ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+pub(crate) fn default_relay_pool() -> Vec<String> {
+    [
+        "wss://relay.damus.io",
+        "wss://nos.lol",
+        "wss://nostr.wine",
+        "wss://relay.primal.net",
+        "wss://relay.nostr.band",
+        "wss://offchain.pub",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
 
 /// Public re-export for sibling modules (sbcore discovery persistence).
 pub(crate) fn iso8601_now_pub() -> String {

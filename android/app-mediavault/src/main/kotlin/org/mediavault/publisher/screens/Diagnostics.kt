@@ -44,6 +44,64 @@ fun NostrScreen(core: MvAndroidCore) {
 
     LaunchedEffect(Unit) { refresh() }
 
+    // ---- Follow-up2 30.3: relay topology selection (app vs user) ----
+    var relayOpts by remember { mutableStateOf<org.mediavault.shared.NostrRelayOptions?>(null) }
+    var relayMode by remember { mutableStateOf("app") }
+    var relayEnabled by remember { mutableStateOf(true) }
+    // include/exclude checkboxes over the APPLICATION's relay lists
+    var includeRoots by remember { mutableStateOf(setOf<String>()) }
+    var includePool by remember { mutableStateOf(setOf<String>()) }
+    // user-provided relays (guided structure: one wss:// URL per line)
+    var userRootsText by remember { mutableStateOf("") }
+    var userPoolText by remember { mutableStateOf<String?>(null) }
+    var relayBusy by remember { mutableStateOf(false) }
+
+    fun loadRelayOptions() = scope.launch(Dispatchers.IO) {
+        runCatching { ffi { core.nostrRelayOptions() } }.onSuccess { o ->
+            withContext(Dispatchers.Main) {
+                relayOpts = o
+                relayMode = o.mode
+                relayEnabled = o.enabled
+                includeRoots = o.userRootRelays.toSet().ifEmpty { o.appRootRelays.toSet() }
+                includePool = o.userRelayPool.toSet().ifEmpty { o.appRelayPool.toSet() }
+                userRootsText = o.userRootRelays.joinToString("\n")
+                userPoolText = o.userRelayPool.joinToString("\n").ifEmpty { null }
+            }
+        }
+    }
+
+    fun saveRelays() {
+        val roots = if (relayMode == "user") {
+            // user roots = checked app relays + typed extras (guided merge)
+            val typed = userRootsText.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+            (includeRoots + typed).toList()
+        } else {
+            emptyList()
+        }
+        val pool = if (relayMode == "user" && userPoolText != null) {
+            val typed = userPoolText!!.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+            (includePool + typed).toList()
+        } else {
+            emptyList()
+        }
+        relayBusy = true
+        error = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                val o = ffi { core.nostrRelayUpdate(relayMode, relayEnabled, roots, pool) }
+                withContext(Dispatchers.Main) {
+                    relayBusy = false
+                    relayOpts = o
+                    dirMsg = "Nostr relays saved (${o.mode}-provided topology)."
+                }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { relayBusy = false; error = e }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) { loadRelayOptions() }
+
     val relaysArray = detail?.optJSONArray("relays") ?: JSONArray()
     val relays = remember(detail) {
         (0 until relaysArray.length()).map { relaysArray.getJSONObject(it) }
@@ -65,6 +123,95 @@ fun NostrScreen(core: MvAndroidCore) {
                     d.optString("npub_hex").takeIf { it.isNotBlank() && it != "null" }?.let {
                         Text("npub (hex): ${it.take(24)}…", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
                     }
+                }
+            }
+        }
+
+        // ---- Follow-up2 30.3: relay topology (application vs user) ----
+        relayOpts?.let { o ->
+            Card(Modifier.fillMaxWidth().testTag("nostr_relay_card")) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Relay topology", style = MaterialTheme.typography.titleMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (relayMode == "app") "Application-provided relays (built-in roots + shard pool)"
+                            else "User-provided relays (validated by Rust)",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = relayEnabled,
+                            onCheckedChange = { relayEnabled = it },
+                            modifier = Modifier.testTag("nostr_enabled_switch"),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = relayMode == "app",
+                            onClick = { relayMode = "app" },
+                            label = { Text("Application-provided") },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                        FilterChip(
+                            selected = relayMode == "user",
+                            onClick = { relayMode = "user" },
+                            label = { Text("User-provided") },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                    if (relayMode == "app") {
+                        Text(
+                            "Uses the application's built-in Nostr topology: " +
+                                "${o.appRootRelays.size} root relay(s) and a ${o.appRelayPool.size}-relay shard pool " +
+                                "(cut into ${o.shardCount} shards × ${o.relaysPerShard} relay(s), " +
+                                "write quorum ${o.writeQuorumShard}/${o.relaysPerShard} per shard and ${o.writeQuorumRoot} root ack(s)).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text("Root relays — include from the application list and/or add your own (one wss:// URL per line):", style = MaterialTheme.typography.bodySmall)
+                        o.appRootRelays.forEach { r ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = r in includeRoots,
+                                    onCheckedChange = { on -> includeRoots = if (on) includeRoots + r else includeRoots - r },
+                                )
+                                Text(r, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            }
+                        }
+                        OutlinedTextField(
+                            value = userRootsText,
+                            onValueChange = { userRootsText = it },
+                            label = { Text("Your root relays (wss://…)") },
+                            modifier = Modifier.fillMaxWidth().testTag("nostr_user_roots"),
+                        )
+                        Text("Shard pool — shards are cut from this pool exactly like the application's (${o.shardCount} shards × ${o.relaysPerShard} relay(s)):", style = MaterialTheme.typography.bodySmall)
+                        o.appRelayPool.forEach { r ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = r in includePool,
+                                    onCheckedChange = { on -> includePool = if (on) includePool + r else includePool - r },
+                                )
+                                Text(r, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            }
+                        }
+                        OutlinedTextField(
+                            value = userPoolText ?: "",
+                            onValueChange = { userPoolText = it },
+                            label = { Text("Your shard-pool relays (wss://…, optional)") },
+                            modifier = Modifier.fillMaxWidth().testTag("nostr_user_pool"),
+                        )
+                        Text(
+                            "Rust validates every URL (wss:// + host, no duplicates) and keeps this structure for the whole application lifecycle.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Button(
+                        enabled = !relayBusy,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("nostr_save_relays"),
+                        onClick = { saveRelays() },
+                    ) { Text(if (relayBusy) "Saving…" else "Save relay topology") }
                 }
             }
         }

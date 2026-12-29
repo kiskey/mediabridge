@@ -468,6 +468,31 @@ fun AddMediaScreen(
                 ) { Text("Enrich with AI") }
             }
 
+            if (form.aiExtras.isNotEmpty()) {
+                var aiDetailsOpen by remember { mutableStateOf(false) }
+                TextButton(
+                    onClick = { aiDetailsOpen = !aiDetailsOpen },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("ai_full_details_toggle"),
+                ) {
+                    Text(
+                        if (aiDetailsOpen) "Hide full AI enrichment"
+                        else "Full AI enrichment (${form.aiExtras.size} more field(s))",
+                    )
+                }
+                if (aiDetailsOpen) {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            // Follow-up2 30.3: every normalized AI field the form
+                            // has no dedicated editor for — nothing the model
+                            // returned is hidden. The frozen mv.ai-meta JSON is
+                            // also persisted in the manifest's ai_enrichment.
+                            form.aiExtras.forEach { line ->
+                                Text(line, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+            }
             if (form.aiWarnings.isNotEmpty()) {
                 InfoBanner("AI notes: ${form.aiWarnings.joinToString("; ")}", BannerTone.Warn)
             }

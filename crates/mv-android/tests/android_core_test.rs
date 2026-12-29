@@ -747,3 +747,42 @@ fn mv_library_list_page_filters_and_paginates() {
     sorted.dedup();
     assert_eq!(sorted.len(), ids.len(), "pages must not repeat or skip rows");
 }
+
+// ---- Follow-up2 30.3: Nostr relay topology (app vs user) ----
+
+#[test]
+fn nostr_relay_options_app_and_user_modes() {
+    let dir = tmpdir("relays");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    // Default: application-provided (built-in roots, empty user list).
+    let o = core.nostr_relay_options().unwrap();
+    assert_eq!(o.mode, "app");
+    assert!(!o.app_root_relays.is_empty());
+    assert!(!o.app_relay_pool.is_empty());
+    assert!(o.user_root_relays.is_empty());
+    // User mode: validated list persists and is reflected.
+    let o = core
+        .nostr_relay_update("user", true, &["wss://my.relay.example".into()], &[])
+        .unwrap();
+    assert_eq!(o.mode, "user");
+    assert_eq!(o.user_root_relays, vec!["wss://my.relay.example".to_string()]);
+    // Bad URL rejected with an actionable code, config untouched.
+    let err = core.nostr_relay_update("user", true, &["not-a-relay".into()], &[]).unwrap_err();
+    assert_eq!(err.code, "E_RELAYS");
+    assert_eq!(core.nostr_relay_options().unwrap().user_root_relays.len(), 1);
+    // Empty user list rejected.
+    let err = core.nostr_relay_update("user", true, &[], &[]).unwrap_err();
+    assert_eq!(err.code, "E_RELAYS");
+    // Back to app mode: user lists cleared, built-ins restored.
+    let o = core.nostr_relay_update("app", true, &[], &[]).unwrap();
+    assert_eq!(o.mode, "app");
+    assert!(o.user_root_relays.is_empty());
+    // StreamBridge: same contract (root-only).
+    let dir2 = tmpdir("sbrelays");
+    let sb = StreamBridgeCore::init(dir2.to_str().unwrap()).unwrap();
+    let o = sb.nostr_relay_update("user", true, &["wss://sb.relay.example".into()], &[]).unwrap();
+    assert_eq!(o.mode, "user");
+    assert_eq!(o.user_root_relays.len(), 1);
+    let _ = sb.nostr_relay_update("app", true, &[], &[]).unwrap();
+    assert_eq!(sb.nostr_relay_options().unwrap().mode, "app");
+}

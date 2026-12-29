@@ -1375,3 +1375,59 @@ pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeLibraryListP
         core.library_list_page(&q, &f, skip.max(0) as usize, limit.max(1) as usize)
     })
 }
+
+// ---- Follow-up2 30.3: Nostr relay topology options (both apps) ----
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeNostrRelayOptions<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.nostr_relay_options())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeNostrRelayUpdate<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    mode: JString<'local>,
+    enabled: jboolean,
+    root_relays: JString<'local>,
+    relay_pool: JString<'local>,
+) -> jstring {
+    let m = to_rs(&mut env, &mode);
+    let roots = to_rs(&mut env, &root_relays);
+    let pool = to_rs(&mut env, &relay_pool);
+    let root_list: Vec<String> = serde_json::from_str(&roots).unwrap_or_default();
+    let pool_list: Vec<String> = serde_json::from_str(&pool).unwrap_or_default();
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
+        core.nostr_relay_update(&m, enabled != 0, &root_list, &pool_list)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeNostrRelayOptions<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.nostr_relay_options())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeNostrRelayUpdate<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    mode: JString<'local>,
+    enabled: jboolean,
+    root_relays: JString<'local>,
+    relay_pool: JString<'local>,
+) -> jstring {
+    let m = to_rs(&mut env, &mode);
+    let roots = to_rs(&mut env, &root_relays);
+    let pool = to_rs(&mut env, &relay_pool);
+    let root_list: Vec<String> = serde_json::from_str(&roots).unwrap_or_default();
+    let pool_list: Vec<String> = serde_json::from_str(&pool).unwrap_or_default();
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| {
+        core.nostr_relay_update(&m, enabled != 0, &root_list, &pool_list)
+    })
+}
