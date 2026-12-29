@@ -601,3 +601,4 @@ fun AdaptiveAppScaffold(
         }
     }
 }
+

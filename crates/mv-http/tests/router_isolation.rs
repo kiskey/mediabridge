@@ -79,3 +79,4 @@ async fn stremio_search_route_matches_canonical_shape() {
     assert_eq!(r.status(), 200);
     let _ = core;
 }
+

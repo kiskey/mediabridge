@@ -1049,3 +1049,4 @@ mod merkle_tests {
         assert_ne!(merkle::root(&four), merkle::root(&tampered));
     }
 }
+

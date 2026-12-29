@@ -604,19 +604,28 @@ fun ChannelsScreen(core: MvAndroidCore) {
                                 // Review 3.0 §6.4: distinguish local selection from
                                 // remotely verified rights — never label a local
                                 // checkbox as a verified Telegram destination.
+                                val isFresh = remember(checkedAt) {
+                                    if (checkedAt.isBlank()) false else runCatching {
+                                        val parsed = java.time.Instant.parse(checkedAt)
+                                        java.time.Duration.between(parsed, java.time.Instant.now()).seconds <= 7L * 24L * 3600L
+                                    }.getOrDefault(false)
+                                }
                                 val (chipText, chipColor) = when {
-                                    accessState == "can_post" -> "Can post" to MvColors.StatusOk
-                                    accessState == "needs_attention" -> "Needs attention" to MvColors.StatusFail
+                                    accessState == "can_post" && isFresh -> "Can post" to MvColors.StatusOk
+                                    accessState == "can_post" && !isFresh -> "Check required (stale)" to MvColors.StatusWarn
+                                    accessState == "needs_attention" || accessState == "failed" -> "Needs attention" to MvColors.StatusFail
                                     accessState == "read_only" -> "Read only" to MvColors.StatusWarn
                                     configured -> "Selected" to MvColors.StatusOk
                                     else -> "Needs confirm" to MvColors.StatusWarn
                                 }
+                                val freshnessLabel = when {
+                                    checkedAt.isBlank() -> "never checked"
+                                    isFresh -> "checked recently ($checkedAt)"
+                                    else -> "stale — check required ($checkedAt)"
+                                }
                                 ListRow(
                                     title = lbl,
-                                    subtitle = buildString {
-                                        append("${c.optString("visibility")} • ${c.optString("reference")}")
-                                        if (checkedAt.isNotBlank()) append(" • checked $checkedAt")
-                                    },
+                                    subtitle = "${c.optString("visibility")} • ${c.optString("reference")} • $freshnessLabel",
                                     chip = chipText,
                                     chipColor = chipColor,
                                     onClick = null,
@@ -950,3 +959,4 @@ fun ChannelsScreen(core: MvAndroidCore) {
         )
     }
 }
+

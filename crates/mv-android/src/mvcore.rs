@@ -138,6 +138,52 @@ pub(crate) fn channel_access_key(tg_channel_id: Option<i64>, label: &str) -> Str
     }
 }
 
+/// 30.4 audit: channel rights evidence expires after 7 days.
+pub const CHANNEL_ACCESS_TTL_SECS: u64 = 7 * 24 * 3600;
+
+/// Returns `true` when `checked_at` (RFC 3339 UTC `YYYY-MM-DDTHH:MM:SSZ`) is
+/// within `CHANNEL_ACCESS_TTL_SECS` of `now_secs`.
+pub fn is_channel_access_fresh(checked_at: &str, now_secs: u64) -> bool {
+    let Some(ts) = parse_iso8601_utc_secs(checked_at) else {
+        return false;
+    };
+    now_secs.saturating_sub(ts) <= CHANNEL_ACCESS_TTL_SECS
+}
+
+fn parse_iso8601_utc_secs(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.len() < 19 {
+        return None;
+    }
+    let y: i64 = t.get(0..4)?.parse().ok()?;
+    if t.as_bytes().get(4)? != &b'-' { return None; }
+    let mo: i64 = t.get(5..7)?.parse().ok()?;
+    if t.as_bytes().get(7)? != &b'-' { return None; }
+    let d: i64 = t.get(8..10)?.parse().ok()?;
+    let sep = *t.as_bytes().get(10)?;
+    if sep != b'T' && sep != b' ' { return None; }
+    let h: i64 = t.get(11..13)?.parse().ok()?;
+    if t.as_bytes().get(13)? != &b':' { return None; }
+    let m: i64 = t.get(14..16)?.parse().ok()?;
+    if t.as_bytes().get(16)? != &b':' { return None; }
+    let sec: i64 = t.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || m > 59 || sec > 59 {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse: days since 1970-01-01
+    let y_adj = if mo <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let mp = mo + if mo > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + (h as u64) * 3600 + (m as u64) * 60 + (sec as u64))
+}
+
 pub(crate) fn ensure_channel_access_table(conn: &Connection) -> FfiResult<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS channel_access(
@@ -147,13 +193,9 @@ pub(crate) fn ensure_channel_access_table(conn: &Connection) -> FfiResult<()> {
             detail TEXT NOT NULL DEFAULT '')",
         [],
     )?;
-    // ---- Follow-up2 audit P0.4: migrate the PREVIOUS schema ----
-    // The 3.0 tree created `channel_access(label, accessible, can_post,
-    // checked_at)`. CREATE TABLE IF NOT EXISTS cannot change an existing
-    // table, so detect the old layout via PRAGMA table_info and migrate
-    // transactionally: rename → create new → map rows to stable `L:<label>`
-    // keys → drop old. `accessible=0` (or missing can_post evidence) maps to
-    // `failed` — never to a permission (fail-closed).
+    // ---- Follow-up2 audit P0.4 / 30.4: migrate legacy schema atomically ----
+    // Wrap the rename/recreate/backfill/drop/reset sequence in an explicit
+    // SQLite transaction so a crash or error mid-migration rolls back cleanly.
     let cols: Vec<String> = {
         let mut st = conn.prepare("PRAGMA table_info(channel_access)")?;
         let rows = st
@@ -167,46 +209,50 @@ pub(crate) fn ensure_channel_access_table(conn: &Connection) -> FfiResult<()> {
         && cols.contains(&"can_post".to_string())
         && !cols.contains(&"ch_key".to_string());
     if legacy_layout {
-        conn.execute("ALTER TABLE channel_access RENAME TO channel_access_legacy", [])?;
-        conn.execute(
-            "CREATE TABLE channel_access(
-                ch_key TEXT PRIMARY KEY,
-                state TEXT NOT NULL,
-                checked_at TEXT NOT NULL,
-                detail TEXT NOT NULL DEFAULT '')",
-            [],
-        )?;
-        let legacy: Vec<(String, i64, i64, String)> = {
-            let mut st = conn.prepare(
-                "SELECT label, accessible, can_post, checked_at FROM channel_access_legacy",
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let migrate = (|| -> FfiResult<()> {
+            conn.execute("ALTER TABLE channel_access RENAME TO channel_access_legacy", [])?;
+            conn.execute(
+                "CREATE TABLE channel_access(
+                    ch_key TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    checked_at TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '')",
+                [],
             )?;
-            let rows = st
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
-        for (label, accessible, can_post, at) in legacy {
-            // Follow-up2 audit P1.1: treat prior remote results as UNTRUSTED
-            // — only a stored positive accessible+can_post pair survives as
-            // `can_post`; everything else becomes `failed` (needs attention).
-            // Legacy rows are also marked for revalidation via their checked_at
-            // (publish eligibility below is cleared regardless).
-            let state = if accessible != 0 && can_post != 0 {
-                "can_post"
-            } else {
-                "failed"
+            let legacy: Vec<(String, i64, i64, String)> = {
+                let mut st = conn.prepare(
+                    "SELECT label, accessible, can_post, checked_at FROM channel_access_legacy",
+                )?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
             };
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail)
-                 VALUES (?1,?2,?3,'migrated from legacy schema')",
-                rusqlite::params![format!("L:{label}"), state, at],
-            );
+            for (label, accessible, can_post, at) in legacy {
+                let state = if accessible != 0 && can_post != 0 {
+                    "can_post"
+                } else {
+                    "failed"
+                };
+                conn.execute(
+                    "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail)
+                     VALUES (?1,?2,?3,'migrated from legacy schema')",
+                    rusqlite::params![format!("L:{label}"), state, at],
+                )?;
+            }
+            conn.execute("DROP TABLE channel_access_legacy", [])?;
+            // Clear legacy publish eligibility until a fresh rights check runs.
+            conn.execute("UPDATE channel SET verified=0", [])?;
+            Ok(())
+        })();
+        match migrate {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
         }
-        conn.execute("DROP TABLE channel_access_legacy", [])?;
-        // Follow-up2 audit P0.3/P1.1: at UPGRADE time, legacy `verified=1`
-        // publish eligibility is cleared. Fresh can_post evidence is the
-        // only route back (the pipeline gate below enforces this too).
-        conn.execute("UPDATE channel SET verified=0", [])?;
     }
     Ok(())
 }
@@ -708,13 +754,29 @@ impl MediaVaultCore {
                 "--kind must be 'storage', 'metadata' or 'directory'",
             ));
         }
-        let label = label
+        let base_label = label
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_string())
-            .or_else(|| title.map(|t| t.trim().to_string()))
+            .or_else(|| title.map(|t| t.trim().to_string()).filter(|s| !s.is_empty()))
             .unwrap_or_else(|| format!("ch-{tg_channel_id}"));
         let conn = self.conn()?;
         ensure_channel_access_table(&conn)?;
+        // 30.4 audit: never let a colliding title/label overwrite a DIFFERENT
+        // Telegram channel's row. Disambiguate with ` (#<tg_channel_id>)`.
+        let existing_tg_id: Option<i64> = conn
+            .query_row(
+                "SELECT tg_channel_id FROM channel WHERE label=?1",
+                [&base_label],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten();
+        let label = match existing_tg_id {
+            Some(existing_id) if existing_id != 0 && existing_id != tg_channel_id => {
+                format!("{base_label} (#{tg_channel_id})")
+            }
+            _ => base_label,
+        };
         conn.execute(
             "INSERT INTO channel(label, kind, invite_hash, tg_channel_id, verified) VALUES (?1,?2,'',?3,0)
              ON CONFLICT(label) DO UPDATE SET
@@ -834,16 +896,23 @@ impl MediaVaultCore {
         Err(FfiError::runtime("E_FEATURE", "telegram network requires the live-telegram build"))
     }
 
-    /// Follow-up2 30.3: Nostr relay topology options (app vs user).
+    /// Follow-up2 30.3 / 30.4: Nostr relay topology options (app vs user).
     pub fn nostr_relay_options(&self) -> FfiResult<NostrRelayOptionsDto> {
         let cfg = self.cfg()?;
         let user_roots = cfg.nostr.root_relays.clone();
-        let mode = if user_roots.is_empty() { "app" } else { "user" };
+        let default_pool = crate::mvcore::default_relay_pool();
+        let pool_is_app_default =
+            cfg.nostr.relay_pool.is_empty() || cfg.nostr.relay_pool == default_pool;
+        let mode = if user_roots.is_empty() && pool_is_app_default {
+            "app"
+        } else {
+            "user"
+        };
         Ok(NostrRelayOptionsDto {
             enabled: cfg.nostr.enabled,
             mode: mode.into(),
             app_root_relays: crate::mvcore::default_root_relays(),
-            app_relay_pool: crate::mvcore::default_relay_pool(),
+            app_relay_pool: default_pool,
             user_root_relays: user_roots,
             user_relay_pool: cfg.nostr.relay_pool.clone(),
             shard_count: cfg.nostr.shard_count,
@@ -853,16 +922,17 @@ impl MediaVaultCore {
         })
     }
 
-    /// Follow-up2 30.3: set the Nostr topology. mode "app" restores the
-    /// application's built-in relays (user lists cleared); mode "user"
-    /// persists the given root/shard pool — validated (wss://, unique,
-    /// non-empty) so the entire lifecycle only sees a sound structure.
+    /// Follow-up2 30.3 / 30.4: set the Nostr topology. mode "app" restores the
+    /// application's built-in relays; mode "user" validates & normalizes
+    /// root/shard URLs. When `replace_pool` is `true`, `relay_pool` replaces
+    /// the stored pool even if empty (allowing explicit clear).
     pub fn nostr_relay_update(
         &self,
         mode: &str,
         enabled: bool,
         root_relays: &[String],
         relay_pool: &[String],
+        replace_pool: bool,
     ) -> FfiResult<NostrRelayOptionsDto> {
         let mut cfg = self.cfg()?;
         match mode {
@@ -877,13 +947,15 @@ impl MediaVaultCore {
                         "user mode needs at least one root relay (wss://…)",
                     ));
                 }
-                crate::settings_contract::validate_relay_list(root_relays, "root relays")
-                    .map_err(|e| FfiError::usage("E_RELAYS", e))?;
-                crate::settings_contract::validate_relay_list(relay_pool, "shard pool")
-                    .map_err(|e| FfiError::usage("E_RELAYS", e))?;
-                cfg.nostr.root_relays = root_relays.to_vec();
-                if !relay_pool.is_empty() {
-                    cfg.nostr.relay_pool = relay_pool.to_vec();
+                let norm_roots =
+                    crate::settings_contract::validate_and_normalize_relay_list(root_relays, "root relays")
+                        .map_err(|e| FfiError::usage("E_RELAYS", e))?;
+                let norm_pool =
+                    crate::settings_contract::validate_and_normalize_relay_list(relay_pool, "shard pool")
+                        .map_err(|e| FfiError::usage("E_RELAYS", e))?;
+                cfg.nostr.root_relays = norm_roots;
+                if replace_pool || !norm_pool.is_empty() {
+                    cfg.nostr.relay_pool = norm_pool;
                 }
             }
             other => {
@@ -1222,11 +1294,28 @@ impl MediaVaultCore {
         Ok((dest.to_string_lossy().into_owned(), written, hex::encode(hash)))
     }
 
-    /// A10: stage (offline steps 1-5 — works with no Telegram session).
+    /// A10 / 30.4: stage (offline steps 1-5 — works with no Telegram session).
     /// `metadata_json` is written to a unique temp file and removed on drop (B-29).
-    pub fn stage_add(&self, source_path: &str, metadata_json: Option<&str>) -> FfiResult<StagedJobDto> {
+    /// When `reviewed_ai_json` is provided, it is parsed as `mv_meta::ai::AiMeta`
+    /// and persisted directly so staging never re-calls the AI provider with
+    /// potentially different output than what the user reviewed.
+    pub fn stage_add(
+        &self,
+        source_path: &str,
+        metadata_json: Option<&str>,
+        reviewed_ai_json: Option<&str>,
+    ) -> FfiResult<StagedJobDto> {
         let cfg = self.cfg()?;
         let conn = self.conn()?;
+        let reviewed_ai: Option<mv_meta::ai::AiMeta> = reviewed_ai_json
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                serde_json::from_str::<mv_meta::ai::AiMeta>(raw).map_err(|e| {
+                    FfiError::usage("E_JSON", format!("invalid reviewed AI metadata JSON: {e}"))
+                })
+            })
+            .transpose()?;
         let meta_guard = metadata_json
             .map(|j| {
                 let inbox = self.data_dir.join("inbox");
@@ -1242,13 +1331,14 @@ impl MediaVaultCore {
             })
             .transpose()?;
         let meta_path = meta_guard.as_ref().map(|g| g.0.as_path());
-        let job = map_anyhow(pipeline::stage_path(
+        let job = map_anyhow(pipeline::stage_path_with_ai(
             &cfg,
             &self.data_dir,
             &conn,
             Path::new(source_path),
             meta_path,
             true,
+            reviewed_ai.as_ref(),
         ))?;
         drop(meta_guard);
         Ok(StagedJobDto {
@@ -1335,6 +1425,57 @@ impl MediaVaultCore {
                     next_part: r.get(6)?,
                     file_id: r.get(7)?,
                     error: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 30.4 audit: single-query job summary grouped per release, joined with
+    /// release & title metadata so JobsViewModel does not call `libraryList()`.
+    pub fn job_groups_summary(&self) -> FfiResult<Vec<JobGroupSummaryDto>> {
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "WITH normalized AS ( \
+                SELECT \
+                    CASE \
+                        WHEN release_id IS NOT NULL AND release_id != '' THEN release_id \
+                        WHEN instr(object_id, '_ob_') > 0 THEN substr(object_id, 1, instr(object_id, '_ob_') - 1) \
+                        ELSE object_id \
+                    END AS rid, \
+                    state, error, updated_at \
+                FROM upload_job \
+             ) \
+             SELECT \
+                n.rid, \
+                COALESCE(t.primary_title, r.label, n.rid), \
+                COALESCE(r.status, 'staged'), \
+                COUNT(*), \
+                SUM(CASE WHEN n.state = 'verified' THEN 1 ELSE 0 END), \
+                SUM(CASE WHEN n.state IN ('uploading', 'running', 'in_progress') THEN 1 ELSE 0 END), \
+                SUM(CASE WHEN n.state IN ('failed', 'error') THEN 1 ELSE 0 END), \
+                SUM(CASE WHEN n.state NOT IN ('verified', 'uploading', 'running', 'in_progress', 'failed', 'error') THEN 1 ELSE 0 END), \
+                MAX(CASE WHEN n.error IS NOT NULL AND n.error != '' THEN n.error ELSE NULL END), \
+                MAX(n.updated_at) \
+             FROM normalized n \
+             LEFT JOIN release r ON r.release_id = n.rid \
+             LEFT JOIN title t ON t.title_id = r.title_id \
+             GROUP BY n.rid \
+             ORDER BY COALESCE(MAX(n.updated_at), '') DESC, n.rid",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(JobGroupSummaryDto {
+                    release_id: r.get(0)?,
+                    title: r.get(1)?,
+                    release_status: r.get(2)?,
+                    total_rows: r.get::<_, i64>(3)?.max(0) as usize,
+                    verified_rows: r.get::<_, i64>(4)?.max(0) as usize,
+                    running_rows: r.get::<_, i64>(5)?.max(0) as usize,
+                    failed_rows: r.get::<_, i64>(6)?.max(0) as usize,
+                    pending_rows: r.get::<_, i64>(7)?.max(0) as usize,
+                    last_error: r.get(8)?,
                     updated_at: r.get(9)?,
                 })
             })?
@@ -1566,7 +1707,12 @@ impl MediaVaultCore {
         let limit = limit.clamp(1, 500) as i64;
         let skip = skip as i64;
         let q = format!("%{}%", query.trim().to_lowercase());
-        let st_filter = status_filter.trim();
+        let raw_filter = status_filter.trim().to_lowercase();
+        let st_filter = match raw_filter.as_str() {
+            "published" => "active",
+            "needs attention" => "failed",
+            other => other,
+        };
         let (where_sql, params): (String, Vec<Box<dyn rusqlite::ToSql>>) = if st_filter.is_empty() {
             (
                 "WHERE LOWER(COALESCE(t.primary_title, r.label)) LIKE ?1".to_string(),
@@ -2085,3 +2231,4 @@ pub(crate) fn default_relay_pool() -> Vec<String> {
 pub(crate) fn iso8601_now_pub() -> String {
     iso8601_now()
 }
+

@@ -45,3 +45,4 @@ identity_protection = "keyfile"
 [logging]
 level = "info"
 redact = true
+

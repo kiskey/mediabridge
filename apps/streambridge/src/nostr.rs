@@ -363,3 +363,4 @@ pub fn status(cfg: &Config, conn: &Connection) -> String {
     }
     out
 }
+

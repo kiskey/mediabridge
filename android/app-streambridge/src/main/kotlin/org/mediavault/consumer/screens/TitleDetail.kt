@@ -13,6 +13,7 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.consumer.ServeService
 import org.mediavault.core.SbAndroidCore
@@ -115,6 +116,8 @@ fun TitleDetailScreen(
             val episodes = d.optJSONArray("episodes")
             val streams = d.optJSONArray("streams")
 
+            val groupedEpisodes = remember(episodes) { groupEpisodesJson(episodes) }
+
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (posterUrl != null) {
                     item(key = "poster") {
@@ -149,10 +152,10 @@ fun TitleDetailScreen(
                         Button(
                             enabled = !startingPlay,
                             onClick = {
-                                if (kind == "series" && episodes != null && episodes.length() > 0) {
-                                    val e0 = episodes.getJSONObject(0)
-                                    val defaultId = "$titleId:${e0.optInt("season")}:${e0.optInt("episode")}"
-                                    val defaultRid = e0.optString("release_id")
+                                if (kind == "series" && groupedEpisodes.isNotEmpty()) {
+                                    val e0 = groupedEpisodes.first()
+                                    val defaultId = "$titleId:${e0.season}:${e0.episode}"
+                                    val defaultRid = e0.copies.firstOrNull()?.releaseId ?: e0.primaryReleaseId
                                     startPlayback("series", defaultId, defaultRid)
                                 } else {
                                     val defaultRid = streams?.optJSONObject(0)?.optString("release_id").orEmpty()
@@ -163,7 +166,7 @@ fun TitleDetailScreen(
                         ) {
                             val label = when {
                                 startingPlay -> "Starting server…"
-                                kind == "series" && episodes != null && episodes.length() > 0 -> "Play first episode"
+                                kind == "series" && groupedEpisodes.isNotEmpty() -> "Play first episode"
                                 else -> "Watch"
                             }
                             Text(label)
@@ -171,35 +174,63 @@ fun TitleDetailScreen(
                     }
                 }
 
-                if (episodes != null && episodes.length() > 0) {
+                if (groupedEpisodes.isNotEmpty()) {
                     item(key = "episodes_header") {
                         Text(
-                            "Episodes",
+                            "Episodes (${groupedEpisodes.size})",
                             style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.padding(top = 8.dp),
                         )
                     }
-                    items(count = episodes.length(), key = { i ->
-                        val e = episodes.getJSONObject(i)
-                        "ep_${e.optInt("season")}_${e.optInt("episode")}_${e.optString("release_id")}_$i"
+                    items(count = groupedEpisodes.size, key = { i ->
+                        val e = groupedEpisodes[i]
+                        "ep_${e.season}_${e.episode}"
                     }) { i ->
-                        val e = episodes.getJSONObject(i)
-                        val season = e.optInt("season")
-                        val epNum = e.optInt("episode")
-                        val epTitle = e.optString("episode_title")
-                            .ifBlank { e.optString("title", "Episode $epNum") }
-                        val epReleaseId = e.optString("release_id")
-                        val playId = "$titleId:$season:$epNum"
-                        ListRow(
-                            title = "S${season}:E${epNum}",
-                            subtitle = epTitle,
-                            chip = "Play",
-                            chipColor = MvColors.StreamBridgeAccent,
-                            onClick = if (!startingPlay) {
-                                { startPlayback("series", playId, epReleaseId) }
-                            } else null,
-                        )
-                        HorizontalDivider()
+                        val e = groupedEpisodes[i]
+                        var expanded by remember(e.season, e.episode) { mutableStateOf(false) }
+                        val playId = "$titleId:${e.season}:${e.episode}"
+                        val copySummary = if (e.copies.size > 1) {
+                            "${e.title} • ${e.copies.size} copies"
+                        } else {
+                            e.title
+                        }
+                        Column {
+                            ListRow(
+                                title = "S${e.season}:E${e.episode}",
+                                subtitle = copySummary,
+                                chip = if (e.copies.size > 1) (if (expanded) "Hide copies" else "Copies (${e.copies.size})") else "Play",
+                                chipColor = MvColors.StreamBridgeAccent,
+                                onClick = if (!startingPlay) {
+                                    if (e.copies.size > 1) {
+                                        { expanded = !expanded }
+                                    } else {
+                                        val rid = e.copies.firstOrNull()?.releaseId ?: e.primaryReleaseId
+                                        { startPlayback("series", playId, rid) }
+                                    }
+                                } else null,
+                            )
+                            if (expanded && e.copies.size > 1) {
+                                e.copies.forEach { copy ->
+                                    val desc = listOfNotNull(
+                                        copy.resolution,
+                                        copy.codec,
+                                        copy.hdr,
+                                        copy.size.takeIf { it > 0L }?.let { formatBytes(it) },
+                                        copy.publisherId.takeIf { it.isNotBlank() }?.let { "pub: ${it.take(10)}" },
+                                    ).joinToString(" • ")
+                                    ListRow(
+                                        title = copy.releaseId.take(18),
+                                        subtitle = desc.ifBlank { "Publisher copy" },
+                                        chip = "Play",
+                                        chipColor = MvColors.StreamBridgeAccent,
+                                        onClick = if (!startingPlay) {
+                                            { startPlayback("series", playId, copy.releaseId) }
+                                        } else null,
+                                    )
+                                }
+                            }
+                            HorizontalDivider()
+                        }
                     }
                 }
 
@@ -350,3 +381,99 @@ fun TitleDetailScreen(
         }
     }
 }
+
+internal data class EpisodeCopyUi(
+    val releaseId: String,
+    val publisherId: String,
+    val resolution: String?,
+    val codec: String?,
+    val hdr: String?,
+    val size: Long,
+)
+
+internal data class GroupedEpisode(
+    val season: Int,
+    val episode: Int,
+    val title: String,
+    val primaryReleaseId: String,
+    val copies: List<EpisodeCopyUi>,
+)
+
+/**
+ * Merges episode rows sharing `(season, episode)` in ascending order.
+ * Reads nested `copies` from updated Rust `title_detail()` when present,
+ * falling back to flat row fields for legacy payloads, and deduplicates by `releaseId`.
+ */
+internal fun groupEpisodesJson(episodes: JSONArray?): List<GroupedEpisode> {
+    if (episodes == null || episodes.length() == 0) return emptyList()
+    data class Acc(
+        val season: Int,
+        val episode: Int,
+        var title: String,
+        var primaryReleaseId: String,
+        val copies: LinkedHashMap<String, EpisodeCopyUi>,
+    )
+    val byKey = sortedMapOf<Pair<Int, Int>, Acc>(compareBy({ it.first }, { it.second }))
+    fun cleanOpt(obj: JSONObject, key: String): String? =
+        if (!obj.has(key) || obj.isNull(key)) null else obj.optString(key).trim().takeIf { it.isNotEmpty() && it != "null" }
+
+    for (i in 0 until episodes.length()) {
+        val obj = episodes.optJSONObject(i) ?: continue
+        val season = obj.optInt("season", 0)
+        val episode = obj.optInt("episode", 0)
+        val rawTitle = cleanOpt(obj, "title") ?: "Episode $episode"
+        val primaryRid = cleanOpt(obj, "release_id").orEmpty()
+        val acc = byKey.getOrPut(season to episode) {
+            Acc(
+                season = season,
+                episode = episode,
+                title = rawTitle,
+                primaryReleaseId = primaryRid,
+                copies = linkedMapOf(),
+            )
+        }
+        if (acc.title.startsWith("Episode ") && !rawTitle.startsWith("Episode ")) {
+            acc.title = rawTitle
+        }
+        if (acc.primaryReleaseId.isBlank() && primaryRid.isNotBlank()) {
+            acc.primaryReleaseId = primaryRid
+        }
+        val nestedCopies = obj.optJSONArray("copies")
+        if (nestedCopies != null && nestedCopies.length() > 0) {
+            for (j in 0 until nestedCopies.length()) {
+                val c = nestedCopies.optJSONObject(j) ?: continue
+                val rid = cleanOpt(c, "release_id").orEmpty()
+                val copy = EpisodeCopyUi(
+                    releaseId = rid,
+                    publisherId = cleanOpt(c, "publisher_id").orEmpty(),
+                    resolution = cleanOpt(c, "resolution"),
+                    codec = cleanOpt(c, "codec"),
+                    hdr = cleanOpt(c, "hdr"),
+                    size = c.optLong("size", 0L).coerceAtLeast(0L),
+                )
+                val key = rid.ifBlank { "idx_${i}_$j" }
+                acc.copies.putIfAbsent(key, copy)
+            }
+        } else if (primaryRid.isNotBlank()) {
+            val copy = EpisodeCopyUi(
+                releaseId = primaryRid,
+                publisherId = cleanOpt(obj, "publisher_id").orEmpty(),
+                resolution = cleanOpt(obj, "resolution"),
+                codec = cleanOpt(obj, "codec"),
+                hdr = cleanOpt(obj, "hdr"),
+                size = obj.optLong("size", 0L).coerceAtLeast(0L),
+            )
+            acc.copies.putIfAbsent(primaryRid, copy)
+        }
+    }
+    return byKey.values.map { acc ->
+        GroupedEpisode(
+            season = acc.season,
+            episode = acc.episode,
+            title = acc.title,
+            primaryReleaseId = acc.primaryReleaseId.ifBlank { acc.copies.values.firstOrNull()?.releaseId.orEmpty() },
+            copies = acc.copies.values.toList(),
+        )
+    }
+}
+

@@ -4,7 +4,13 @@ import android.os.ParcelFileDescriptor
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.shared.MvException
+import org.mediavault.shared.MvJobGroupSummary
+import org.mediavault.shared.MvLibraryPage
+import org.mediavault.shared.NostrRelayOptions
+import org.mediavault.shared.SbCatalogTitle
+import org.mediavault.shared.SbCatalogTitlePage
 import org.mediavault.shared.escapeJsonString
+import org.mediavault.shared.serializeRelayListJson
 
 /**
  * Result of copying a SAF document into the app inbox via detached fd (A9/L3).
@@ -259,13 +265,14 @@ class MvAndroidCore(dataDir: String) {
 
     // SAF ingest (A9) + staging (A10)
     external fun nativeSafCopy(name: String, readFd: Int): String?
-    external fun nativeStageAdd(path: String, metadataJson: String): String?
+    external fun nativeStageAdd(path: String, metadataJson: String, reviewedAiMetaJson: String): String?
 
     // publish + jobs (A11)
     external fun nativePublishStart(releaseId: String): String?
     external fun nativeJobCancel(releaseId: String): String?
     external fun nativeJobRetry(releaseId: String): String?
     external fun nativeJobList(): String?
+    external fun nativeJobGroupsSummary(): String?
     external fun nativeJobShow(releaseId: String): String?
     external fun nativeJobClean(): String?
 
@@ -281,7 +288,7 @@ class MvAndroidCore(dataDir: String) {
     external fun nativeNostrStatus(): String?
     external fun nativeNostrStatusDetail(): String?
     external fun nativeNostrRelayOptions(): String?
-    external fun nativeNostrRelayUpdate(mode: String, enabled: Boolean, rootRelays: String, relayPool: String): String?
+    external fun nativeNostrRelayUpdate(mode: String, enabled: Boolean, rootRelays: String, relayPool: String, replacePool: Boolean): String?
     external fun nativeDirectoryPublish(): String?
     external fun nativeDirectoryStatus(): String?
     external fun nativeGovernorDiagnostics(): String?
@@ -409,19 +416,22 @@ class MvAndroidCore(dataDir: String) {
     fun nostrRelayOptions(): NostrRelayOptions =
         NostrRelayOptions.parse(reqStr("nativeNostrRelayOptions", nativeNostrRelayOptions()))
 
-    /** 30.3: set topology — "app" restores built-ins; "user" persists [rootRelays] (+ optional shard pool). */
+    /** 30.4 §3.1/§3.3: set topology — "app" restores built-ins; "user" persists [rootRelays] (+ optional shard pool).
+     *  When [replacePool] is true, [relayPool] replaces the stored shard pool even when empty (explicit clear). */
     fun nostrRelayUpdate(
         mode: String,
         enabled: Boolean,
         rootRelays: List<String>,
         relayPool: List<String> = emptyList(),
+        replacePool: Boolean = false,
     ): NostrRelayOptions {
-        val payload = JSONObject()
-            .put("roots", JSONArray(rootRelays))
-            .put("pool", JSONArray(relayPool))
-            .toString()
+        val rootsJson = serializeRelayListJson(rootRelays)
+        val poolJson = serializeRelayListJson(relayPool)
         return NostrRelayOptions.parse(
-            reqStr("nativeNostrRelayUpdate", nativeNostrRelayUpdate(mode, enabled, payload, payload)),
+            reqStr(
+                "nativeNostrRelayUpdate",
+                nativeNostrRelayUpdate(mode, enabled, rootsJson, poolJson, replacePool),
+            ),
         )
     }
 
@@ -471,8 +481,8 @@ class MvAndroidCore(dataDir: String) {
         )
     }
 
-    fun stageAdd(path: String, metadataJson: String? = null): String =
-        reqStr("nativeStageAdd", nativeStageAdd(path, metadataJson.orEmpty()))
+    fun stageAdd(path: String, metadataJson: String? = null, reviewedAiMetaJson: String? = null): String =
+        reqStr("nativeStageAdd", nativeStageAdd(path, metadataJson.orEmpty(), reviewedAiMetaJson.orEmpty()))
 
     fun publishStart(releaseId: String? = null): String =
         reqStr("nativePublishStart", nativePublishStart(releaseId.orEmpty()))
@@ -482,6 +492,9 @@ class MvAndroidCore(dataDir: String) {
     fun jobRetry(releaseId: String): Boolean =
         reqStr("nativeJobRetry", nativeJobRetry(releaseId)).trim() == "true"
     fun jobList(): String = reqStr("nativeJobList", nativeJobList())
+    /** 30.4 §5.4: SQL-joined job groups with release title/status only for active job release IDs. */
+    fun jobGroupsSummary(): List<MvJobGroupSummary> =
+        MvJobGroupSummary.parseList(reqStr("nativeJobGroupsSummary", nativeJobGroupsSummary()))
     fun jobShow(releaseId: String): String = reqStr("nativeJobShow", nativeJobShow(releaseId))
     fun jobClean(): Int = reqStr("nativeJobClean", nativeJobClean()).trim().toIntOrNull() ?: 0
 
@@ -495,16 +508,8 @@ class MvAndroidCore(dataDir: String) {
         statusFilter: String = "",
         skip: Long = 0L,
         limit: Long = 100L,
-    ): MvLibraryPage {
-        val o = JSONObject(reqStr("nativeLibraryListPage", nativeLibraryListPage(query, statusFilter, skip, limit)))
-        val arr = o.optJSONArray("rows") ?: JSONArray()
-        return MvLibraryPage(
-            rows = (0 until arr.length()).map { arr.getJSONObject(it) },
-            skip = o.optInt("skip", 0),
-            hasMore = o.optBoolean("has_more", false),
-            totalMatching = o.optInt("total_matching", 0),
-        )
-    }
+    ): MvLibraryPage =
+        MvLibraryPage.parse(reqStr("nativeLibraryListPage", nativeLibraryListPage(query, statusFilter, skip, limit)))
     fun releaseShow(releaseId: String): String = reqStr("nativeReleaseShow", nativeReleaseShow(releaseId))
     fun catalogStatus(): String = reqStr("nativeCatalogStatus", nativeCatalogStatus())
     fun catalogSnapshot(): String = decodeJsonString(reqStr("nativeCatalogSnapshot", nativeCatalogSnapshot()))
@@ -581,6 +586,7 @@ class SbAndroidCore(dataDir: String) {
     external fun nativeStremioTest(): String?
     external fun nativeCatalogList(kind: String, skip: Long): String?
     external fun nativeCatalogTitles(kind: String, skip: Long): String?
+    external fun nativeCatalogTitlesPage(kind: String, skip: Long, query: String): String?
     external fun nativeCatalogSearch(q: String): String?
     external fun nativeTitleDetail(titleId: String): String?
     external fun nativeStreamUrl(kind: String, id: String): String?
@@ -596,7 +602,7 @@ class SbAndroidCore(dataDir: String) {
     external fun nativeSettingsSnapshot(): String?
     external fun nativeSettingsUpdate(patchJson: String): String?
     external fun nativeNostrRelayOptions(): String?
-    external fun nativeNostrRelayUpdate(mode: String, enabled: Boolean, rootRelays: String, relayPool: String): String?
+    external fun nativeNostrRelayUpdate(mode: String, enabled: Boolean, rootRelays: String, relayPool: String, replacePool: Boolean): String?
     external fun nativeDirectoryStatus(): String?
     external fun nativeHomeSnapshot(): String?
 
@@ -734,19 +740,21 @@ class SbAndroidCore(dataDir: String) {
     fun nostrRelayOptions(): NostrRelayOptions =
         NostrRelayOptions.parse(reqStr("nativeNostrRelayOptions", nativeNostrRelayOptions()))
 
-    /** 30.3: set topology — "app" restores built-ins; "user" persists [rootRelays]. */
+    /** 30.4 §3.1: set topology — "app" restores built-ins; "user" persists [rootRelays]. */
     fun nostrRelayUpdate(
         mode: String,
         enabled: Boolean,
         rootRelays: List<String>,
         relayPool: List<String> = emptyList(),
+        replacePool: Boolean = false,
     ): NostrRelayOptions {
-        val payload = JSONObject()
-            .put("roots", JSONArray(rootRelays))
-            .put("pool", JSONArray(relayPool))
-            .toString()
+        val rootsJson = serializeRelayListJson(rootRelays)
+        val poolJson = serializeRelayListJson(relayPool)
         return NostrRelayOptions.parse(
-            reqStr("nativeNostrRelayUpdate", nativeNostrRelayUpdate(mode, enabled, payload, payload)),
+            reqStr(
+                "nativeNostrRelayUpdate",
+                nativeNostrRelayUpdate(mode, enabled, rootsJson, poolJson, replacePool),
+            ),
         )
     }
 
@@ -779,25 +787,14 @@ class SbAndroidCore(dataDir: String) {
         reqStr("nativeCatalogList", nativeCatalogList(kind, skip))
 
     /** Follow-up2 audit §5 P1.1: one row per logical TITLE (Library cards). */
-    fun catalogTitles(kind: String, skip: Long = 0L): List<SbCatalogTitle> {
-        val arr = JSONArray(reqStr("nativeCatalogTitles", nativeCatalogTitles(kind, skip)))
-        return (0 until arr.length()).map { i ->
-            val o = arr.getJSONObject(i)
-            SbCatalogTitle(
-                titleId = o.optString("title_id"),
-                kind = o.optString("kind"),
-                primaryTitle = o.optString("primary_title"),
-                year = o.optInt("year", 0).takeIf { !o.isNull("year") && o.optInt("year", 0) > 0 },
-                posterUrl = o.optString("poster_url").takeIf { !o.isNull("poster_url") },
-                releaseCount = o.optLong("release_count", 1L),
-                publisherCount = o.optLong("publisher_count", 1L),
-                episodeCount = o.optLong("episode_count", 0L),
-                totalSize = o.optLong("total_size", 0L),
-                bestResolution = o.optString("best_resolution").takeIf { !o.isNull("best_resolution") },
-                isHdr = o.optBoolean("is_hdr", false),
-            )
-        }
-    }
+    fun catalogTitles(kind: String, skip: Long = 0L): List<SbCatalogTitle> =
+        SbCatalogTitle.parseList(reqStr("nativeCatalogTitles", nativeCatalogTitles(kind, skip)))
+
+    /** 30.4 §6.3/§6.4: paged, kind-aware title browse & search with real aggregates. */
+    fun catalogTitlesPage(kind: String, skip: Long = 0L, query: String = ""): SbCatalogTitlePage =
+        SbCatalogTitlePage.parse(
+            reqStr("nativeCatalogTitlesPage", nativeCatalogTitlesPage(kind, skip, query)),
+        )
     fun catalogSearch(q: String): String = reqStr("nativeCatalogSearch", nativeCatalogSearch(q))
     fun titleDetail(titleId: String): String = reqStr("nativeTitleDetail", nativeTitleDetail(titleId))
     fun streamUrl(kind: String, id: String): String =
@@ -818,3 +815,4 @@ class SbAndroidCore(dataDir: String) {
         }
     }
 }
+

@@ -160,12 +160,19 @@ fun SbTypedSettingsEditor(
                     ) { Text("Remove saved token", color = MaterialTheme.colorScheme.error) }
                 }
             }
+            var revealToken by remember { mutableStateOf(false) }
             OutlinedTextField(
                 value = lanToken,
                 onValueChange = { lanToken = it },
                 label = { Text("lan_token (replacement — leave empty to keep saved)") },
                 singleLine = true,
-                visualTransformation = if (revealSensitive) VisualTransformation.None else PasswordVisualTransformation(),
+                visualTransformation = if (revealToken) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    TextButton(
+                        onClick = { revealToken = !revealToken },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text(if (revealToken) "Hide" else "Show") }
+                },
                 modifier = Modifier.fillMaxWidth().testTag("sb_cfg_lan_token"),
             )
             OutlinedButton(
@@ -342,3 +349,4 @@ fun SbTypedSettingsEditor(
         }
     }
 }
+

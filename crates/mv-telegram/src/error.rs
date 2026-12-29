@@ -120,3 +120,4 @@ mod tests {
         assert!(!map_rpc_error("CHANNEL_PRIVATE").is_retriable());
     }
 }
+

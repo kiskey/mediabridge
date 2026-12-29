@@ -229,44 +229,171 @@ fn revision_seq() -> u64 {
     TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Follow-up2 30.3: a Nostr relay URL must be `ws://`/`wss://` with a
-/// non-empty host and no whitespace. Used by BOTH apps' relay-update APIs so
-/// the entire application lifecycle only ever sees valid relay structures.
-pub(crate) fn validate_relay_url(url: &str) -> Result<(), String> {
-    let u = url.trim();
+/// Strict Nostr relay URL parser & normalizer (no new crate dependencies).
+/// Rules:
+/// - Scheme must be `wss` (or `ws` strictly for loopback: `localhost`,
+///   `127.0.0.1`, `[::1]`).
+/// - Rejects whitespace, control chars, userinfo (`@`), query (`?`),
+///   fragment (`#`), malformed IPv6 brackets, invalid ports (`1..=65535`),
+///   and non-hostname strings.
+/// - Normalizes scheme & host to lowercase, strips default port (`:443` for
+///   `wss`, `:80` for `ws`), and strips trailing `/`.
+pub(crate) fn normalize_relay_url(raw: &str) -> Result<String, String> {
+    let u = raw.trim();
     if u.is_empty() {
         return Err("empty relay URL".into());
     }
-    if u.chars().any(|c| c.is_whitespace()) {
-        return Err(format!("whitespace in relay URL '{u}'"));
+    if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("whitespace or control char in relay URL '{u}'"));
     }
-    let (scheme, rest) = u
-        .strip_prefix("wss://")
-        .map(|r| ("wss", r))
-        .or_else(|| u.strip_prefix("ws://").map(|r| ("ws", r)))
-        .ok_or_else(|| format!("relay '{u}' must start with wss:// (or ws:// for testing)"))?;
-    let host = rest.split('/').next().unwrap_or("");
-    if host.is_empty() {
+    let (scheme, rest) = if let Some((s, r)) = u.split_once("://") {
+        let low = s.to_ascii_lowercase();
+        match low.as_str() {
+            "wss" | "ws" => (low, r),
+            _ => return Err(format!("relay '{u}' must use wss:// (or ws:// for localhost only)")),
+        }
+    } else {
+        return Err(format!("relay '{u}' must start with wss:// (or ws:// for localhost only)"));
+    };
+    if rest.contains('?') {
+        return Err(format!("relay '{u}' must not include a query string"));
+    }
+    if rest.contains('#') {
+        return Err(format!("relay '{u}' must not include a fragment"));
+    }
+    let (authority, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
         return Err(format!("relay '{u}' has no host"));
     }
-    if !host.contains('.') && host != "localhost" && !host.contains(':') {
-        return Err(format!("relay host '{host}' in '{u}' does not look like a hostname"));
+    if authority.contains('@') {
+        return Err(format!("relay '{u}' must not include userinfo"));
     }
-    let _ = scheme;
-    Ok(())
+
+    let (host_norm, port_opt, is_loopback) = if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or_else(|| format!("relay '{u}' has unclosed IPv6 bracket"))?;
+        let inner = &authority[1..close];
+        if inner.is_empty() || !inner.contains(':') {
+            return Err(format!("relay '{u}' has invalid IPv6 host"));
+        }
+        if !inner
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return Err(format!("relay '{u}' has invalid IPv6 character"));
+        }
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("relay '{u}' has malformed IPv6 address"));
+        }
+        let after = &authority[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(pstr) = after.strip_prefix(':') {
+            Some(parse_port(pstr, u)?)
+        } else {
+            return Err(format!("relay '{u}' has unexpected characters after IPv6 host"));
+        };
+        let addr = inner.parse::<std::net::Ipv6Addr>().unwrap();
+        let canonical = format!("[{}]", addr);
+        (canonical, port, addr.is_loopback())
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(format!("relay '{u}' has malformed brackets"));
+        }
+        let (host_raw, port) = if let Some((h, pstr)) = authority.rsplit_once(':') {
+            if h.contains(':') {
+                return Err(format!("relay '{u}' IPv6 literal must be enclosed in []"));
+            }
+            (h, Some(parse_port(pstr, u)?))
+        } else {
+            (authority, None)
+        };
+        let h_low = host_raw.to_ascii_lowercase();
+        if h_low.is_empty() {
+            return Err(format!("relay '{u}' has no host"));
+        }
+        if h_low.starts_with('.') || h_low.ends_with('.') || h_low.contains("..") {
+            return Err(format!("relay host '{h_low}' in '{u}' is malformed"));
+        }
+        for label in h_low.split('.') {
+            if label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err(format!("relay host '{h_low}' in '{u}' has invalid label"));
+            }
+        }
+        let ipv4 = h_low.parse::<std::net::Ipv4Addr>().ok();
+        let is_lb = h_low == "localhost" || ipv4.map(|ip| ip.is_loopback()).unwrap_or(false);
+        if ipv4.is_none() && !h_low.contains('.') && h_low != "localhost" {
+            return Err(format!("relay host '{h_low}' in '{u}' does not look like a hostname"));
+        }
+        (h_low, port, is_lb)
+    };
+
+    if scheme == "ws" && !is_loopback {
+        return Err(format!(
+            "insecure ws:// relay '{u}' is only allowed for loopback hosts (use wss://)"
+        ));
+    }
+
+    let default_port = if scheme == "wss" { 443 } else { 80 };
+    let port_suffix = match port_opt {
+        Some(p) if p != default_port => format!(":{p}"),
+        _ => String::new(),
+    };
+    let path_norm = path_raw.trim_end_matches('/');
+    Ok(format!("{scheme}://{host_norm}{port_suffix}{path_norm}"))
+}
+
+fn parse_port(pstr: &str, url: &str) -> Result<u16, String> {
+    if pstr.is_empty() || !pstr.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("relay '{url}' has invalid port '{pstr}'"));
+    }
+    let p: u16 = pstr
+        .parse()
+        .map_err(|_| format!("relay '{url}' port '{pstr}' out of range (1..=65535)"))?;
+    if p == 0 {
+        return Err(format!("relay '{url}' port must be between 1 and 65535"));
+    }
+    Ok(p)
+}
+
+pub(crate) fn validate_relay_url(url: &str) -> Result<(), String> {
+    normalize_relay_url(url).map(|_| ())
+}
+
+/// Validates, normalizes, and deduplicates a list of relay URLs.
+/// Rejects duplicates that collapse to the same normalized URL (e.g.
+/// `WSS://Relay.IO/` and `wss://relay.io:443`).
+pub(crate) fn validate_and_normalize_relay_list(
+    list: &[String],
+    what: &str,
+) -> Result<Vec<String>, String> {
+    if list.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(list.len());
+    let mut out = Vec::with_capacity(list.len());
+    for r in list {
+        let norm = normalize_relay_url(r).map_err(|e| format!("{what}: {e}"))?;
+        if !seen.insert(norm.clone()) {
+            return Err(format!("{what}: duplicate relay URL '{norm}'"));
+        }
+        out.push(norm);
+    }
+    Ok(out)
 }
 
 pub(crate) fn validate_relay_list(list: &[String], what: &str) -> Result<(), String> {
-    if list.is_empty() {
-        return Ok(());
-    }
-    for r in list {
-        validate_relay_url(r).map_err(|e| format!("{what}: {e}"))?;
-    }
-    if list.len() != list.iter().collect::<std::collections::HashSet<_>>().len() {
-        return Err(format!("{what}: duplicate relay URLs"));
-    }
-    Ok(())
+    validate_and_normalize_relay_list(list, what).map(|_| ())
 }
 
 #[cfg(test)]
@@ -311,13 +438,32 @@ mod tests {
 
     #[test]
     fn relay_url_validation_rejects_garbage() {
+        assert_eq!(normalize_relay_url("WSS://Relay.Damus.IO:443/").unwrap(), "wss://relay.damus.io");
+        assert_eq!(normalize_relay_url("ws://127.0.0.1:7000/").unwrap(), "ws://127.0.0.1:7000");
+        assert_eq!(normalize_relay_url("ws://LOCALHOST:80/").unwrap(), "ws://localhost");
+        assert_eq!(normalize_relay_url("ws://[::1]:8080/nostr/").unwrap(), "ws://[::1]:8080/nostr");
         assert!(validate_relay_url("wss://relay.damus.io").is_ok());
         assert!(validate_relay_url("ws://127.0.0.1:7000").is_ok());
+        assert!(validate_relay_url("ws://relay.damus.io").is_err(), "non-loopback ws:// must be rejected");
         assert!(validate_relay_url("https://relay.damus.io").is_err());
         assert!(validate_relay_url("wss://").is_err());
         assert!(validate_relay_url("wss://no spaces").is_err());
         assert!(validate_relay_url("wss://notahost").is_err());
+        assert!(validate_relay_url("wss://user:pass@relay.damus.io").is_err());
+        assert!(validate_relay_url("wss://relay.damus.io?x=1").is_err());
+        assert!(validate_relay_url("wss://relay.damus.io#frag").is_err());
+        assert!(validate_relay_url("wss://relay.damus.io:0").is_err());
+        assert!(validate_relay_url("wss://relay.damus.io:70000").is_err());
+        assert!(validate_relay_url("wss://relay.damus.io:abc").is_err());
+        assert!(validate_relay_url("wss://[::1").is_err());
         assert!(validate_relay_list(&["wss://a.io".into(), "wss://a.io".into()], "roots").is_err());
+        assert!(validate_relay_list(&["WSS://A.IO:443/".into(), "wss://a.io".into()], "roots").is_err());
+        let norm = validate_and_normalize_relay_list(
+            &["WSS://Relay.IO/".into(), "wss://b.io:8443/v1/".into()],
+            "roots",
+        )
+        .unwrap();
+        assert_eq!(norm, vec!["wss://relay.io", "wss://b.io:8443/v1"]);
     }
 
     #[test]
@@ -337,3 +483,4 @@ mod tests {
         assert!(!dir.path().join("config.toml.tmp").exists());
     }
 }
+

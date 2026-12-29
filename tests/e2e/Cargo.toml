@@ -39,3 +39,4 @@ hex.workspace = true
 # gap-coverage suite (M11.4 test pass): counting wrapper around MockTransport
 async-trait = "0.1"
 bytes.workspace = true
+

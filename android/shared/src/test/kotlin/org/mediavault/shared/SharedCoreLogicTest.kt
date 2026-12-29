@@ -161,7 +161,6 @@ class SharedCoreLogicTest {
         assertNotNull(thrown)
         assertEquals("E_TOO_LARGE", thrown!!.code)
     }
-}
     // ---- Review 3.0 §5.3: Telegram credential-state vocabulary ----
 
     @Test
@@ -203,3 +202,5 @@ class SharedCoreLogicTest {
         assertEquals(140L, snap.catalogTitles)
         assertTrue(snap.serveRunning)
     }
+}
+

@@ -777,7 +777,7 @@ fun SettingsScreen(
 
             if (editingRaw) {
                 InfoBanner(
-                    "Secrets shown as "${'$'}{ConfigSecretCodec.REDACTED_PLACEHOLDER}" are preserved untouched unless you explicitly replace them. They are saved in app-private configuration and masked in this editor — this is redaction, not encryption at rest.",
+                    "Secrets shown as \"${ConfigSecretCodec.REDACTED_PLACEHOLDER}\" are preserved untouched unless you explicitly replace them. They are saved in app-private configuration and masked in this editor — this is redaction, not encryption at rest.",
                     BannerTone.Info,
                 )
                 OutlinedTextField(
@@ -834,46 +834,69 @@ fun SbNostrDirectoryScreen(core: SbAndroidCore) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<MvException?>(null) }
 
-    // ---- Follow-up2 30.3: relay topology selection (app vs user) ----
+    // ---- Follow-up2 30.3 / 30.4: relay topology selection (app vs user) ----
     var relayOpts by remember { mutableStateOf<org.mediavault.shared.NostrRelayOptions?>(null) }
     var relayMode by remember { mutableStateOf("app") }
     var relayEnabled by remember { mutableStateOf(true) }
     var includeRoots by remember { mutableStateOf(setOf<String>()) }
     var userRootsText by remember { mutableStateOf("") }
-    var relayBusy by remember { mutableStateOf(false) }
+    var relayUiState by remember { mutableStateOf("loading") } // loading | loaded | failed | saving | saved
+    var relayError by remember { mutableStateOf<String?>(null) }
     var relayMsg by remember { mutableStateOf<String?>(null) }
+    val relayBusy = relayUiState == "saving"
+
+    fun applyRelayOptions(o: org.mediavault.shared.NostrRelayOptions) {
+        relayOpts = o
+        relayMode = o.mode
+        relayEnabled = o.enabled
+        val part = partitionRelays(o.userRootRelays, o.appRootRelays)
+        includeRoots = part.selectedAppRelays
+        userRootsText = part.customRelays.joinToString("\n")
+    }
 
     fun loadRelayOptions() = scope.launch(Dispatchers.IO) {
-        runCatching { ffi { core.nostrRelayOptions() } }.onSuccess { o ->
+        withContext(Dispatchers.Main) { relayUiState = "loading"; relayError = null }
+        try {
+            val o = ffi { core.nostrRelayOptions() }
             withContext(Dispatchers.Main) {
-                relayOpts = o
-                relayMode = o.mode
-                relayEnabled = o.enabled
-                includeRoots = o.userRootRelays.toSet().ifEmpty { o.appRootRelays.toSet() }
-                userRootsText = o.userRootRelays.joinToString("\n")
+                applyRelayOptions(o)
+                relayUiState = "loaded"
+            }
+        } catch (e: MvException) {
+            withContext(Dispatchers.Main) {
+                relayUiState = "failed"
+                relayError = e.detail
             }
         }
     }
 
     fun saveRelays() {
         val roots = if (relayMode == "user") {
-            val typed = userRootsText.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
-            (includeRoots + typed).toList()
+            mergeRelaySelections(includeRoots, userRootsText)
         } else {
             emptyList()
         }
-        relayBusy = true
+        relayUiState = "saving"
+        relayError = null
         error = null
         scope.launch(Dispatchers.IO) {
             try {
-                val o = ffi { core.nostrRelayUpdate(relayMode, relayEnabled, roots) }
+                val o = ffi { core.nostrRelayUpdate(relayMode, relayEnabled, roots, emptyList(), false) }
                 withContext(Dispatchers.Main) {
-                    relayBusy = false
-                    relayOpts = o
-                    relayMsg = "Nostr relays saved (${o.mode}-provided topology)."
+                    applyRelayOptions(o)
+                    relayUiState = "saved"
+                    relayMsg = "Nostr relays saved (${o.mode}-provided topology). Applies to the next discovery operation."
                 }
             } catch (e: MvException) {
-                withContext(Dispatchers.Main) { relayBusy = false; error = e }
+                withContext(Dispatchers.Main) {
+                    relayUiState = "failed"
+                    relayError = e.detail
+                    error = e
+                }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    if (relayUiState == "saving") relayUiState = "loaded"
+                }
             }
         }
     }
@@ -932,33 +955,52 @@ fun SbNostrDirectoryScreen(core: SbAndroidCore) {
             }
         }
 
-        relayOpts?.let { o ->
-            Card(Modifier.fillMaxWidth().testTag("sb_nostr_relay_card")) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Nostr relays", style = MaterialTheme.typography.titleMedium)
+        Card(Modifier.fillMaxWidth().testTag("sb_nostr_relay_card")) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Nostr relays", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    val (stateLabel, stateColor) = when (relayUiState) {
+                        "loading" -> "Loading" to MvColors.StatusBusy
+                        "saving" -> "Saving" to MvColors.StatusBusy
+                        "saved" -> "Saved" to MvColors.StatusOk
+                        "failed" -> "Failed" to MvColors.StatusFail
+                        else -> "Loaded" to MvColors.StatusNeutral
+                    }
+                    StatusChip(stateLabel, stateColor)
+                }
+                if (relayUiState == "loading" || relayUiState == "saving") {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                relayError?.let {
+                    InfoBanner("Relay settings error: $it", BannerTone.Warn)
+                }
+                relayOpts?.let { o ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             if (relayMode == "app") "Application-provided root relays"
-                            else "User-provided root relays (validated by Rust)",
+                            else "User-provided root relays (validated & normalized by Rust)",
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f),
                         )
                         Switch(
                             checked = relayEnabled,
-                            onCheckedChange = { relayEnabled = it },
+                            enabled = !relayBusy,
+                            onCheckedChange = { relayEnabled = it; if (relayUiState == "saved") relayUiState = "loaded" },
                             modifier = Modifier.testTag("sb_nostr_enabled_switch"),
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = relayMode == "app",
-                            onClick = { relayMode = "app" },
+                            enabled = !relayBusy,
+                            onClick = { relayMode = "app"; if (relayUiState == "saved") relayUiState = "loaded" },
                             label = { Text("Application-provided") },
                             modifier = Modifier.heightIn(min = 48.dp),
                         )
                         FilterChip(
                             selected = relayMode == "user",
-                            onClick = { relayMode = "user" },
+                            enabled = !relayBusy,
+                            onClick = { relayMode = "user"; if (relayUiState == "saved") relayUiState = "loaded" },
                             label = { Text("User-provided") },
                             modifier = Modifier.heightIn(min = 48.dp),
                         )
@@ -977,6 +1019,7 @@ fun SbNostrDirectoryScreen(core: SbAndroidCore) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Checkbox(
                                     checked = r in includeRoots,
+                                    enabled = !relayBusy,
                                     onCheckedChange = { on -> includeRoots = if (on) includeRoots + r else includeRoots - r },
                                 )
                                 Text(r, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
@@ -984,16 +1027,17 @@ fun SbNostrDirectoryScreen(core: SbAndroidCore) {
                         }
                         OutlinedTextField(
                             value = userRootsText,
+                            enabled = !relayBusy,
                             onValueChange = { userRootsText = it },
                             label = { Text("Your root relays (wss://…)") },
                             modifier = Modifier.fillMaxWidth().testTag("sb_nostr_user_roots"),
                         )
-                        Text(
-                            "Rust validates every URL (wss:// + host, no duplicates) and keeps this structure for the whole lifecycle.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
+                    Text(
+                        "Changes apply to the next discovery operation. URLs are strictly validated (wss://, ws:// loopback only, no duplicates).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Button(
                         enabled = !relayBusy,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("sb_nostr_save_relays"),
@@ -1025,3 +1069,4 @@ fun SbNostrDirectoryScreen(core: SbAndroidCore) {
         )
     }
 }
+

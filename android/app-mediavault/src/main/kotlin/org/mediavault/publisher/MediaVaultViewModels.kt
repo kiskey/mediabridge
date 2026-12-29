@@ -42,16 +42,43 @@ data class MvLibraryUiState(
     val error: MvException? = null,
 )
 
+internal fun statusFilterForLabel(filter: String): String = when (filter) {
+    "Draft / Staged" -> "staged"
+    "Publishing" -> "publishing"
+    "Published" -> "active"
+    "Needs attention" -> "failed"
+    "Withdrawn" -> "withdrawn"
+    else -> ""
+}
+
+internal fun shouldApplyPageResult(
+    expectedGen: Long,
+    currentGen: Long,
+    expectedKey: String,
+    currentKey: String,
+): Boolean = expectedGen == currentGen && expectedKey == currentKey
+
 class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
     private val _state = MutableStateFlow(MvLibraryUiState())
     val state: StateFlow<MvLibraryUiState> = _state.asStateFlow()
+
+    private var searchJob: kotlinx.coroutines.Job? = null
+    private var refreshJob: kotlinx.coroutines.Job? = null
+    private var loadMoreJob: kotlinx.coroutines.Job? = null
+    private var requestGen: Long = 0L
+
+    private fun currentRequestKey(snap: MvLibraryUiState = _state.value): String =
+        "${snap.filter}|${snap.query.trim()}"
 
     init {
         refresh()
     }
 
     fun setFilter(filter: String) {
-        _state.update { it.copy(filter = filter) }
+        if (_state.value.filter == filter) return
+        searchJob?.cancel()
+        loadMoreJob?.cancel()
+        _state.update { it.copy(filter = filter, loadingMore = false) }
         refresh()
     }
 
@@ -59,6 +86,8 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
     fun setQuery(query: String) {
         _state.update { it.copy(query = query) }
         searchJob?.cancel()
+        loadMoreJob?.cancel()
+        refreshJob?.cancel()
         searchJob = viewModelScope.launch(Dispatchers.IO) {
             kotlinx.coroutines.delay(300)
             if (isActive) refresh()
@@ -67,23 +96,39 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
 
     fun loadMore() {
         val snap = _state.value
-        if (snap.loadingMore || !snap.hasMore) return
-        viewModelScope.launch(Dispatchers.IO) {
+        if (snap.loadingMore || snap.loading || !snap.hasMore) return
+        val expectedGen = requestGen
+        val expectedKey = currentRequestKey(snap)
+        val statusParam = statusFilterForLabel(snap.filter)
+        val queryParam = snap.query
+        val offset = snap.releases.size.toLong()
+        loadMoreJob?.cancel()
+        loadMoreJob = viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(loadingMore = true) }
             try {
                 val page = ffi {
-                    core.libraryListPage(snap.query, statusFilterFor(snap.filter), snap.releases.size.toLong(), PAGE_LIMIT)
+                    core.libraryListPage(queryParam, statusParam, offset, PAGE_LIMIT)
                 }
-                _state.update {
-                    it.copy(
-                        releases = it.releases + page.rows,
+                if (!shouldApplyPageResult(expectedGen, requestGen, expectedKey, currentRequestKey())) {
+                    return@launch
+                }
+                _state.update { cur ->
+                    val seen = cur.releases.map { r -> r.optString("release_id") }.toSet()
+                    val merged = cur.releases + page.rows.filter { r ->
+                        val id = r.optString("release_id")
+                        id.isBlank() || id !in seen
+                    }
+                    cur.copy(
+                        releases = merged,
                         hasMore = page.hasMore,
                         totalMatching = page.totalMatching,
                         loadingMore = false,
                     )
                 }
             } catch (e: MvException) {
-                _state.update { it.copy(loadingMore = false, error = e) }
+                if (shouldApplyPageResult(expectedGen, requestGen, expectedKey, currentRequestKey())) {
+                    _state.update { it.copy(loadingMore = false, error = e) }
+                }
             }
         }
     }
@@ -92,35 +137,35 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
         _state.update { it.copy(infoLine = null, error = null) }
     }
 
-    private var searchJob: kotlinx.coroutines.Job? = null
-
-    private fun statusFilterFor(filter: String): String = when (filter) {
-        "Draft / Staged" -> "staged"
-        "Publishing" -> "publishing"
-        "Published" -> "published"
-        "Needs attention" -> "failed"
-        "Withdrawn" -> "withdrawn"
-        else -> ""
-    }
-
     private companion object {
         const val PAGE_LIMIT = 100L
     }
 
     fun refresh() {
-        viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(loading = true, error = null) }
+        val snap = _state.value
+        val expectedGen = ++requestGen
+        val expectedKey = currentRequestKey(snap)
+        val statusParam = statusFilterForLabel(snap.filter)
+        val queryParam = snap.query
+        loadMoreJob?.cancel()
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(loading = true, loadingMore = false, error = null) }
             try {
-                val snap = _state.value
-                // Follow-up2 audit §6 P1.1: server-side filter+page query.
                 val page = ffi {
-                    core.libraryListPage(snap.query, statusFilterFor(snap.filter), 0L, PAGE_LIMIT)
+                    core.libraryListPage(queryParam, statusParam, 0L, PAGE_LIMIT)
+                }
+                if (!shouldApplyPageResult(expectedGen, requestGen, expectedKey, currentRequestKey())) {
+                    return@launch
                 }
                 val st = JSONObject(ffi { core.catalogStatus() })
                 val hasId = runCatching { core.identityExists() }.getOrDefault(false)
                 val tgAuth = runCatching { JSONObject(core.tgStatus()).optBoolean("authorized", false) }.getOrDefault(false)
                 val chArr = runCatching { JSONArray(core.channelList()) }.getOrNull()
                 val chs = if (chArr != null) (0 until chArr.length()).map { chArr.getJSONObject(it) } else emptyList()
+                if (!shouldApplyPageResult(expectedGen, requestGen, expectedKey, currentRequestKey())) {
+                    return@launch
+                }
                 _state.update {
                     it.copy(
                         releases = page.rows,
@@ -136,7 +181,9 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
                     )
                 }
             } catch (e: MvException) {
-                _state.update { it.copy(loading = false, error = e) }
+                if (shouldApplyPageResult(expectedGen, requestGen, expectedKey, currentRequestKey())) {
+                    _state.update { it.copy(loading = false, error = e) }
+                }
             }
         }
     }
@@ -171,6 +218,7 @@ data class ReleaseJobGroup(
     val pendingCount: Int,
     val maxNextPart: Long,
     val releaseStatus: String = "",
+    val lastError: String? = null,
 )
 
 data class JobsUiState(
@@ -193,39 +241,20 @@ class JobsViewModel(private val core: MvAndroidCore) : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(loading = true, error = null) }
             try {
-                val arr = JSONArray(ffi { core.jobList() })
-                val rows = (0 until arr.length()).map { arr.getJSONObject(it) }
-                val releasesById = runCatching {
-                    val libs = JSONArray(core.libraryList())
-                    (0 until libs.length()).associate { i ->
-                        val o = libs.getJSONObject(i)
-                        o.optString("release_id") to (o.optString("title") to o.optString("status"))
-                    }
-                }.getOrDefault(emptyMap())
-
-                val grouped = rows.groupBy { it.optString("release_id") }.map { (rid, items) ->
-                    val verified = items.count { it.optString("state") == "verified" }
-                    val uploading = items.count {
-                        val s = it.optString("state")
-                        s == "uploading_parts" || s == "uploading"
-                    }
-                    val failed = items.count {
-                        val s = it.optString("state")
-                        s == "failed" || s == "error" || s == "paused"
-                    }
-                    val pending = items.count { it.optString("state") == "pending" }
-                    val meta = releasesById[rid]
+                val summaries = ffi { core.jobGroupsSummary() }
+                val grouped = summaries.map { s ->
                     ReleaseJobGroup(
-                        releaseId = rid,
-                        title = meta?.first?.takeIf { it.isNotBlank() } ?: rid,
-                        rows = items,
-                        verifiedCount = verified,
-                        totalCount = items.size,
-                        uploadingCount = uploading,
-                        failedCount = failed,
-                        pendingCount = pending,
-                        maxNextPart = items.maxOfOrNull { it.optLong("next_part", 0L) } ?: 0L,
-                        releaseStatus = meta?.second.orEmpty(),
+                        releaseId = s.releaseId,
+                        title = s.title.ifBlank { s.releaseId },
+                        rows = emptyList(),
+                        verifiedCount = s.verifiedRows,
+                        totalCount = s.totalRows,
+                        uploadingCount = s.runningRows,
+                        failedCount = s.failedRows,
+                        pendingCount = s.pendingRows,
+                        maxNextPart = 0L,
+                        releaseStatus = s.releaseStatus,
+                        lastError = s.lastError,
                     )
                 }
 
@@ -395,3 +424,4 @@ object SafBatchScanner {
         return PreflightScanResult(valid, skipped)
     }
 }
+

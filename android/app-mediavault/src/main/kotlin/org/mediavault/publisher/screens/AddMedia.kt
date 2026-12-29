@@ -362,7 +362,7 @@ fun AddMediaScreen(
                 }
             }
 
-            Text("Review metadata", style = MaterialTheme.typography.titleMedium)
+            Text("1. Identity", style = MaterialTheme.typography.titleMedium)
 
             // Kind selector
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -468,26 +468,58 @@ fun AddMediaScreen(
                 ) { Text("Enrich with AI") }
             }
 
-            if (form.aiExtras.isNotEmpty()) {
+            if (form.aiExtras.isNotEmpty() || !form.aiRawJson.isNullOrBlank()) {
                 var aiDetailsOpen by remember { mutableStateOf(false) }
+                var aiRawOpen by remember { mutableStateOf(false) }
+                val evidenceRows = remember(form.aiRawJson) { MetaReviewHelper.buildAiEvidenceRows(form.aiRawJson) }
+                Text("4. AI evidence (read-only)", style = MaterialTheme.typography.titleMedium)
                 TextButton(
                     onClick = { aiDetailsOpen = !aiDetailsOpen },
                     modifier = Modifier.heightIn(min = 48.dp).testTag("ai_full_details_toggle"),
                 ) {
                     Text(
-                        if (aiDetailsOpen) "Hide full AI enrichment"
-                        else "Full AI enrichment (${form.aiExtras.size} more field(s))",
+                        if (aiDetailsOpen) "Hide AI details (${form.aiExtras.size} rows)"
+                        else "AI details (${form.aiExtras.size} rows)",
                     )
                 }
                 if (aiDetailsOpen) {
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            // Follow-up2 30.3: every normalized AI field the form
-                            // has no dedicated editor for — nothing the model
-                            // returned is hidden. The frozen mv.ai-meta JSON is
-                            // also persisted in the manifest's ai_enrichment.
-                            form.aiExtras.forEach { line ->
-                                Text(line, style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "Read-only normalized AI output. Editing the fields above sets publisher_confirmed provenance without altering this snapshot.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (evidenceRows.isNotEmpty()) {
+                                evidenceRows.forEach { er ->
+                                    Text(
+                                        "${er.section} · ${er.label}: ${er.value}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            } else {
+                                form.aiExtras.forEach { line ->
+                                    Text(line, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            if (!form.aiRawJson.isNullOrBlank()) {
+                                TextButton(
+                                    onClick = { aiRawOpen = !aiRawOpen },
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("ai_raw_json_toggle"),
+                                ) { Text(if (aiRawOpen) "Hide raw normalized JSON" else "View raw normalized JSON") }
+                                if (aiRawOpen) {
+                                    Surface(
+                                        shape = MaterialTheme.shapes.small,
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                    ) {
+                                        Text(
+                                            form.aiRawJson.orEmpty(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -498,7 +530,7 @@ fun AddMediaScreen(
             }
 
             if (showMoreMeta) {
-                Text("Identification", style = MaterialTheme.typography.titleSmall)
+                Text("2. Release", style = MaterialTheme.typography.titleSmall)
                 MetaFieldRow(
                     label = "IMDb ID (e.g. tt1234567)",
                     field = form.imdbId,
@@ -508,7 +540,7 @@ fun AddMediaScreen(
                     onReset = { form = form.copy(imdbId = baselineForm.imdbId) },
                 )
 
-                Text("Video technical tags", style = MaterialTheme.typography.titleSmall)
+                Text("3. Tracks — video technical tags", style = MaterialTheme.typography.titleSmall)
                 MetaFieldRow(
                     label = "Resolution (2160p, 1080p, 720p…)",
                     field = form.resolution,
@@ -601,6 +633,13 @@ fun AddMediaScreen(
                 }
             }
 
+            Card(Modifier.fillMaxWidth().testTag("stage_summary_card")) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Submission summary", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(MetaReviewHelper.buildStageSummary(form), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     enabled = !busy,
@@ -611,9 +650,10 @@ fun AddMediaScreen(
                         busyStage = "Encrypting and sealing staged objects…"
                         error = null
                         val metaJson = MetaReviewHelper.toExtractedMetaJson(form)
+                        val reviewedAiJson = form.aiRawJson
                         scope.launch(Dispatchers.IO) {
                             try {
-                                val raw = ffi { core.stageAdd(path, metaJson) }
+                                val raw = ffi { core.stageAdd(path, metaJson, reviewedAiJson) }
                                 val dto = JSONObject(raw)
                                 withContext(Dispatchers.Main) {
                                     busy = false
@@ -635,9 +675,10 @@ fun AddMediaScreen(
                         busyStage = "Encrypting and sealing offline…"
                         error = null
                         val metaJson = MetaReviewHelper.toExtractedMetaJson(form)
+                        val reviewedAiJson = form.aiRawJson
                         scope.launch(Dispatchers.IO) {
                             try {
-                                ffi { core.stageAdd(path, metaJson) }
+                                ffi { core.stageAdd(path, metaJson, reviewedAiJson) }
                                 withContext(Dispatchers.Main) { busy = false; busyStage = ""; onStaged() }
                             } catch (e: MvException) {
                                 withContext(Dispatchers.Main) { busy = false; busyStage = ""; error = e }
@@ -732,3 +773,4 @@ private fun MetaFieldRow(
         }
     }
 }
+

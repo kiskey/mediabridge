@@ -1,4 +1,3 @@
-
 pluginManagement {
     repositories {
         google()
@@ -16,3 +15,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "mediavault-android"
 include(":shared", ":app-mediavault", ":app-streambridge")
+

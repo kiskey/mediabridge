@@ -46,3 +46,4 @@ for abi in arm64-v8a armeabi-v7a x86_64; do
 done
 
 echo "Done: libmv_android.so copied to both app-mediavault and app-streambridge jniLibs."
+

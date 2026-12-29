@@ -67,3 +67,4 @@ inline fun <T> ffi(block: () -> T): T = try {
     val msg = escapeJsonString(e.message ?: e.toString())
     throw MvException("""{"domain":"mv","code":"E_RUNTIME","kind":"runtime","detail":$msg,"retriable":false}""")
 }
+

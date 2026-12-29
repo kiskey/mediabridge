@@ -589,11 +589,22 @@ pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeStageAdd<'lo
     cls: JObject<'local>,
     path: JString<'local>,
     metadata_json: JString<'local>,
+    reviewed_ai_json: JString<'local>,
 ) -> jstring {
     let p = to_rs(&mut env, &path);
     let m = to_rs(&mut env, &metadata_json);
+    let a = to_rs(&mut env, &reviewed_ai_json);
     let m_opt = if m.is_empty() { None } else { Some(m.as_str()) };
-    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.stage_add(&p, m_opt))
+    let a_opt = if a.is_empty() { None } else { Some(a.as_str()) };
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.stage_add(&p, m_opt, a_opt))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobGroupsSummary<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.job_groups_summary())
 }
 
 #[no_mangle]
@@ -1359,6 +1370,22 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCatalogTitle
     sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.catalog_titles(&k, skip.max(0) as usize))
 }
 
+/// 30.4 audit: paged, kind-aware title catalog query with search + total_matching.
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCatalogTitlesPage<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    kind: JString<'local>,
+    skip: jlong,
+    query: JString<'local>,
+) -> jstring {
+    let k = to_rs(&mut env, &kind);
+    let q = to_rs(&mut env, &query);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| {
+        core.catalog_titles_page(&k, skip.max(0) as usize, &q)
+    })
+}
+
 /// Follow-up2 audit §6 P1.1: paged/filtered MediaVault Library query.
 #[no_mangle]
 pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeLibraryListPage<'local>(
@@ -1394,14 +1421,17 @@ pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeNostrRelayUp
     enabled: jboolean,
     root_relays: JString<'local>,
     relay_pool: JString<'local>,
+    replace_pool: jboolean,
 ) -> jstring {
     let m = to_rs(&mut env, &mode);
     let roots = to_rs(&mut env, &root_relays);
     let pool = to_rs(&mut env, &relay_pool);
-    let root_list: Vec<String> = serde_json::from_str(&roots).unwrap_or_default();
-    let pool_list: Vec<String> = serde_json::from_str(&pool).unwrap_or_default();
     mv_call!(&mut env, cls, |core: &MediaVaultCore| {
-        core.nostr_relay_update(&m, enabled != 0, &root_list, &pool_list)
+        let root_list: Vec<String> = serde_json::from_str(&roots)
+            .map_err(|e| FfiError::usage("E_JSON", format!("invalid root_relays JSON array: {e}")))?;
+        let pool_list: Vec<String> = serde_json::from_str(&pool)
+            .map_err(|e| FfiError::usage("E_JSON", format!("invalid relay_pool JSON array: {e}")))?;
+        core.nostr_relay_update(&m, enabled != 0, &root_list, &pool_list, replace_pool != 0)
     })
 }
 
@@ -1421,13 +1451,17 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeNostrRelayUp
     enabled: jboolean,
     root_relays: JString<'local>,
     relay_pool: JString<'local>,
+    replace_pool: jboolean,
 ) -> jstring {
     let m = to_rs(&mut env, &mode);
     let roots = to_rs(&mut env, &root_relays);
     let pool = to_rs(&mut env, &relay_pool);
-    let root_list: Vec<String> = serde_json::from_str(&roots).unwrap_or_default();
-    let pool_list: Vec<String> = serde_json::from_str(&pool).unwrap_or_default();
     sb_call!(&mut env, cls, |core: &StreamBridgeCore| {
-        core.nostr_relay_update(&m, enabled != 0, &root_list, &pool_list)
+        let root_list: Vec<String> = serde_json::from_str(&roots)
+            .map_err(|e| FfiError::usage("E_JSON", format!("invalid root_relays JSON array: {e}")))?;
+        let pool_list: Vec<String> = serde_json::from_str(&pool)
+            .map_err(|e| FfiError::usage("E_JSON", format!("invalid relay_pool JSON array: {e}")))?;
+        core.nostr_relay_update(&m, enabled != 0, &root_list, &pool_list, replace_pool != 0)
     })
 }
+

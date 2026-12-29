@@ -411,3 +411,4 @@ fn catalog_salt_b64(b: &Bootstrap) -> Result<[u8; 16]> {
     let b = mv_protocol::unb64(&b.catalog.catalog_salt).ok_or_else(|| anyhow!("salt b64"))?;
     b.try_into().map_err(|_| anyhow!("salt len"))
 }
+

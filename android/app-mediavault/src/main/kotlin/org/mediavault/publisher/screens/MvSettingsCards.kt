@@ -210,7 +210,6 @@ fun MvTypedSettingsSection(
                             onValidationError(err)
                             return@Button
                         }
-                        var updated = config
                         // §6.1: typed patch — Rust validates and writes atomically.
                         val patch = org.json.JSONObject()
                         patch.put("publish.record_size_mib", recordMib.toLongOrNull() ?: 1L)
@@ -256,7 +255,6 @@ fun MvTypedSettingsSection(
                 OutlinedButton(
                     enabled = !busy,
                     onClick = {
-                        var updated = config
                         val patch = org.json.JSONObject()
                         patch.put("nostr.enabled", nostrEnabled)
                         patch.put("directory.enabled", dirEnabled)
@@ -379,7 +377,6 @@ fun MvTypedSettingsSection(
                             onValidationError("Enter both an OpenRouter model ID (e.g. openrouter/free) and API key before saving.")
                             return@OutlinedButton
                         }
-                        var updated = config
                         val patch = org.json.JSONObject()
                         patch.put("ai.enabled", aiEnabled)
                         patch.put("ai.provider", "openrouter")
@@ -440,3 +437,4 @@ fun MvTypedSettingsSection(
         }
     }
 }
+

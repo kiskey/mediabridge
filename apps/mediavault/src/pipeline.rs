@@ -124,7 +124,17 @@ fn prepare_release(
     source: &Path,
     metadata_json: Option<&Path>,
 ) -> Result<Prepared> {
-    let mut p = prepare_release_prefix(cfg, data_dir, source, metadata_json)?;
+    prepare_release_with_ai(cfg, data_dir, source, metadata_json, None)
+}
+
+fn prepare_release_with_ai(
+    cfg: &Config,
+    data_dir: &Path,
+    source: &Path,
+    metadata_json: Option<&Path>,
+    reviewed_ai: Option<&mv_meta::ai::AiMeta>,
+) -> Result<Prepared> {
+    let mut p = prepare_release_prefix_with_ai(cfg, data_dir, source, metadata_json, reviewed_ai)?;
     // v3.7 (BUG-1 fix, SRD §9.4.1a): object cutting must ALSO respect the
     // Telegram hard limit of TELEGRAM_UPLOAD_MAX_FILEPARTS parts per upload
     // session. An object with encrypted_size E uploaded with part size P
@@ -162,6 +172,16 @@ fn prepare_release_prefix(
     source: &Path,
     metadata_json: Option<&Path>,
 ) -> Result<Prepared> {
+    prepare_release_prefix_with_ai(cfg, data_dir, source, metadata_json, None)
+}
+
+fn prepare_release_prefix_with_ai(
+    cfg: &Config,
+    data_dir: &Path,
+    source: &Path,
+    metadata_json: Option<&Path>,
+    reviewed_ai: Option<&mv_meta::ai::AiMeta>,
+) -> Result<Prepared> {
     use rand::RngCore;
     // 1. resolve + hash
     let (file_size, file_hash) = file_sha256(source)?;
@@ -174,10 +194,15 @@ fn prepare_release_prefix(
         apply_manual(&mut meta, manual);
     }
     // 2b. v3.2 §11.4: optional AI enrichment from the FILE NAME (off unless
-    // configured). Cache hit = zero network calls. Failure NEVER blocks.
+    // configured). When the caller passes `reviewed_ai`, persist that exact
+    // reviewed snapshot and skip re-calling the AI provider (30.4 audit).
+    // Cache hit = zero network calls. Failure NEVER blocks.
     let mut ai_meta: Option<mv_meta::ai::AiMeta> = None;
     let mut ai_applied: Vec<String> = Vec::new();
-    if cfg.ai.enabled {
+    if let Some(reviewed) = reviewed_ai {
+        ai_applied = mv_meta::ai::apply_to_extracted(&mut meta, reviewed, cfg.ai.mode == "override");
+        ai_meta = Some(reviewed.clone());
+    } else if cfg.ai.enabled {
         let name = source.file_name().and_then(|x| x.to_str()).unwrap_or("").to_string();
         let folder = source
             .parent()
@@ -243,8 +268,21 @@ pub fn stage_path(
     metadata_json: Option<&Path>,
     confirm_parsed: bool,
 ) -> Result<StagedJob> {
+    stage_path_with_ai(cfg, data_dir, conn, source, metadata_json, confirm_parsed, None)
+}
+
+/// Offline `add` preserving an explicit reviewed AI metadata snapshot when supplied.
+pub fn stage_path_with_ai(
+    cfg: &Config,
+    data_dir: &Path,
+    conn: &Connection,
+    source: &Path,
+    metadata_json: Option<&Path>,
+    confirm_parsed: bool,
+    reviewed_ai: Option<&mv_meta::ai::AiMeta>,
+) -> Result<StagedJob> {
     let _ = confirm_parsed; // --yes marks parsed fields publisher_confirmed
-    let p = prepare_release(cfg, data_dir, source, metadata_json)?;
+    let p = prepare_release_with_ai(cfg, data_dir, source, metadata_json, reviewed_ai)?;
     // v3.6 (MV-101): enforce the staging quota AFTER staging (fail visibly,
     // keep the artifacts — the operator decides what `staging clean` removes).
     let quota = cfg.publish.staging_quota_gib.saturating_mul(1024 * 1024 * 1024);
@@ -2280,3 +2318,4 @@ mod staging_tests {
         assert_eq!(dir_size(&tmp.path().join("missing")), 0);
     }
 }
+

@@ -556,3 +556,4 @@ mod tests {
         assert!(m["resources"][1]["idPrefixes"][0] == "mv");
     }
 }
+

@@ -107,3 +107,4 @@ pub type FfiResult<T> = Result<T, FfiError>;
 pub fn map_anyhow<T>(r: anyhow::Result<T>) -> FfiResult<T> {
     r.map_err(FfiError::from)
 }
+

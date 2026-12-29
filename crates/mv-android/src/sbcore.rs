@@ -963,15 +963,17 @@ impl StreamBridgeCore {
         })
     }
 
-    /// Follow-up2 30.3: mode "app" restores built-in root relays; mode "user"
-    /// persists validated user root relays. Shards keep coming from the
-    /// fabric shard index (§8.7.4) unless pinned via the expert raw editor.
+    /// Follow-up2 30.3 / 30.4: mode "app" restores built-in root relays; mode
+    /// "user" persists validated & normalized user root relays. Shards keep
+    /// coming from the fabric shard index (§8.7.4) unless pinned via the
+    /// expert raw editor.
     pub fn nostr_relay_update(
         &self,
         mode: &str,
         enabled: bool,
         root_relays: &[String],
         _relay_pool: &[String],
+        _replace_pool: bool,
     ) -> FfiResult<NostrRelayOptionsDto> {
         let mut cfg = self.cfg()?;
         match mode {
@@ -983,9 +985,10 @@ impl StreamBridgeCore {
                         "user mode needs at least one root relay (wss://…)",
                     ));
                 }
-                crate::settings_contract::validate_relay_list(root_relays, "root relays")
-                    .map_err(|e| FfiError::usage("E_RELAYS", e))?;
-                cfg.nostr.root_relays = root_relays.to_vec();
+                let norm_roots =
+                    crate::settings_contract::validate_and_normalize_relay_list(root_relays, "root relays")
+                        .map_err(|e| FfiError::usage("E_RELAYS", e))?;
+                cfg.nostr.root_relays = norm_roots;
             }
             other => {
                 return Err(FfiError::usage(
@@ -1474,28 +1477,91 @@ impl StreamBridgeCore {
         Ok(rows)
     }
 
-    /// Follow-up2 audit §5 P1.1/P1.2: title-centric Library page. One row per
-    /// distinct active title with aggregate counts; posters hydrated in ONE
-    /// batched manifest_cache lookup for the page (no N+1 FFI/SQLite).
-    /// Deterministic order + stable tie-breaker (P1.5):
-    /// `primary_title COLLATE NOCASE, year, title_id`.
+    /// Follow-up2 audit §5 P1.1/P1.2 / 30.4: title-centric Library page.
+    /// Delegates to `catalog_titles_page` with an empty search query.
     pub fn catalog_titles(&self, kind: &str, skip: usize) -> FfiResult<Vec<CatalogTitleDto>> {
+        Ok(self.catalog_titles_page(kind, skip, "")?.rows)
+    }
+
+    /// 30.4 audit: paged, kind-aware title catalog query with:
+    /// - parameterized `LOWER(...) LIKE ?` search filtering when `query` is non-empty
+    /// - real `is_hdr` aggregate
+    /// - distinct `(season, episode)` count
+    /// - resolution rank ordering (4320/8k -> 2160/4k/uhd -> 1440/2k -> 1080/fhd -> 720/hd -> 576 -> 480/sd -> 360)
+    /// - deterministic canonical `primary_title` / `year` selection (instead of lexical `MAX`)
+    /// - bounded poster hydration (`ROW_NUMBER() OVER (PARTITION BY ce.title_id ...)=1`)
+    /// - accurate `has_more` and `total_matching`.
+    pub fn catalog_titles_page(
+        &self,
+        kind: &str,
+        skip: usize,
+        query: &str,
+    ) -> FfiResult<CatalogTitlePageDto> {
         let conn = self.conn()?;
-        let mut st = conn.prepare(
-            "SELECT title_id, MAX(primary_title), MAX(year), COUNT(*), \
-                    COUNT(DISTINCT publisher_id), \
-                    SUM(CASE WHEN season IS NOT NULL AND episode IS NOT NULL THEN 1 ELSE 0 END), \
-                    SUM(size), \
-                    (SELECT resolution FROM catalog_entry c2 \
-                     WHERE c2.title_id = catalog_entry.title_id AND c2.status='active' \
-                       AND c2.resolution IS NOT NULL \
-                     ORDER BY c2.size DESC LIMIT 1) \
-             FROM catalog_entry \
-             WHERE status='active' AND kind=?1 \
-             GROUP BY title_id \
-             ORDER BY MAX(primary_title) COLLATE NOCASE, MAX(year), title_id \
-             LIMIT 100 OFFSET ?2",
-        )?;
+        let page_limit: usize = 100;
+        let q_trim = query.trim().to_lowercase();
+        let has_query = !q_trim.is_empty();
+        let q_like = format!("%{q_trim}%");
+
+        let total_matching: i64 = if has_query {
+            conn.query_row(
+                "SELECT COUNT(DISTINCT title_id) FROM catalog_entry \
+                 WHERE status='active' AND kind=?1 AND LOWER(COALESCE(primary_title, '')) LIKE ?2",
+                rusqlite::params![kind, q_like],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(DISTINCT title_id) FROM catalog_entry \
+                 WHERE status='active' AND kind=?1",
+                rusqlite::params![kind],
+                |r| r.get(0),
+            )?
+        };
+
+        let filter_clause = if has_query {
+            "AND title_id IN (SELECT title_id FROM catalog_entry WHERE status='active' AND kind=?1 AND LOWER(COALESCE(primary_title, '')) LIKE ?4)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT \
+                ce.title_id, \
+                (SELECT c0.primary_title FROM catalog_entry c0 \
+                 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 \
+                 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1), \
+                (SELECT c1.year FROM catalog_entry c1 \
+                 WHERE c1.title_id = ce.title_id AND c1.status='active' AND c1.kind=?1 AND c1.year IS NOT NULL \
+                 ORDER BY c1.season IS NOT NULL, c1.season, c1.episode, c1.release_id LIMIT 1), \
+                COUNT(*), \
+                COUNT(DISTINCT ce.publisher_id), \
+                COUNT(DISTINCT CASE WHEN ce.season IS NOT NULL AND ce.episode IS NOT NULL \
+                      THEN ce.season || ':' || ce.episode END), \
+                COALESCE(SUM(ce.size), 0), \
+                COALESCE((SELECT c2.resolution FROM catalog_entry c2 \
+                 WHERE c2.title_id = ce.title_id AND c2.status='active' AND c2.kind=?1 \
+                   AND c2.resolution IS NOT NULL AND TRIM(c2.resolution) != '' \
+                 ORDER BY CASE \
+                     WHEN LOWER(c2.resolution) LIKE '%4320%' OR LOWER(c2.resolution) LIKE '%8k%' THEN 80 \
+                     WHEN LOWER(c2.resolution) LIKE '%2160%' OR LOWER(c2.resolution) LIKE '%4k%' OR LOWER(c2.resolution) LIKE '%uhd%' THEN 70 \
+                     WHEN LOWER(c2.resolution) LIKE '%1440%' OR LOWER(c2.resolution) LIKE '%2k%' THEN 60 \
+                     WHEN LOWER(c2.resolution) LIKE '%1080%' OR LOWER(c2.resolution) LIKE '%fhd%' THEN 50 \
+                     WHEN LOWER(c2.resolution) LIKE '%720%' OR LOWER(c2.resolution) LIKE '%hd%' THEN 40 \
+                     WHEN LOWER(c2.resolution) LIKE '%576%' THEN 30 \
+                     WHEN LOWER(c2.resolution) LIKE '%480%' OR LOWER(c2.resolution) LIKE '%sd%' THEN 20 \
+                     WHEN LOWER(c2.resolution) LIKE '%360%' THEN 10 \
+                     ELSE 0 END DESC, c2.size DESC, c2.release_id ASC LIMIT 1), ''), \
+                MAX(CASE WHEN ce.hdr IS NOT NULL AND TRIM(ce.hdr) != '' THEN 1 ELSE 0 END) \
+             FROM catalog_entry ce \
+             WHERE ce.status='active' AND ce.kind=?1 {filter_clause} \
+             GROUP BY ce.title_id \
+             ORDER BY \
+                (SELECT c0.primary_title FROM catalog_entry c0 \
+                 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 \
+                 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, \
+                ce.title_id \
+             LIMIT ?2 OFFSET ?3"
+        );
         struct Agg {
             title_id: String,
             primary_title: String,
@@ -1505,35 +1571,49 @@ impl StreamBridgeCore {
             episode_count: u64,
             total_size: u64,
             best_res: String,
+            is_hdr: bool,
         }
-        let mut aggs: Vec<Agg> = st
-            .query_map(rusqlite::params![kind, skip as i64], |r| {
-                Ok(Agg {
-                    title_id: r.get(0)?,
-                    primary_title: r.get(1)?,
-                    year: r.get(2)?,
-                    release_count: r.get::<_, i64>(3)? as u64,
-                    publisher_count: r.get::<_, i64>(4)? as u64,
-                    episode_count: r.get::<_, i64>(5)? as u64,
-                    total_size: r.get::<_, i64>(6)? as u64,
-                    best_res: r.get(7)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut st = conn.prepare(&sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(Agg {
+                title_id: r.get(0)?,
+                primary_title: r.get(1)?,
+                year: r.get(2)?,
+                release_count: r.get::<_, i64>(3)?.max(0) as u64,
+                publisher_count: r.get::<_, i64>(4)?.max(0) as u64,
+                episode_count: r.get::<_, i64>(5)?.max(0) as u64,
+                total_size: r.get::<_, i64>(6)?.max(0) as u64,
+                best_res: r.get(7)?,
+                is_hdr: r.get::<_, i64>(8)? != 0,
+            })
+        };
+        let mut aggs: Vec<Agg> = if has_query {
+            st.query_map(
+                rusqlite::params![kind, page_limit as i64, skip as i64, q_like],
+                map_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            st.query_map(
+                rusqlite::params![kind, page_limit as i64, skip as i64],
+                map_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        };
 
-        // Batched poster hydration for the whole page (one query over the
-        // distinct manifest hashes, then in-memory parse).
+        // Bounded poster hydration: at most ONE manifest envelope per title_id.
         let title_ids: Vec<String> = aggs.iter().map(|a| a.title_id.clone()).collect();
         let mut posters: std::collections::HashMap<String, String> = Default::default();
         if !title_ids.is_empty() {
-            // Pick one manifest per title (latest fetched), then parse.
-            // rusqlite has no named IN expansion — build the placeholder list.
             let placeholders = title_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             let mut expanded = conn.prepare(&format!(
-                "SELECT ce.title_id, mc.envelope FROM manifest_cache mc \
-                 JOIN catalog_entry ce ON ce.manifest_hash = mc.manifest_hash \
-                 WHERE ce.status='active' AND ce.title_id IN ({placeholders}) \
-                 ORDER BY mc.fetched_at DESC",
+                "SELECT title_id, envelope FROM ( \
+                    SELECT ce.title_id, mc.envelope, \
+                           ROW_NUMBER() OVER (PARTITION BY ce.title_id ORDER BY mc.fetched_at DESC) AS rn \
+                    FROM manifest_cache mc \
+                    JOIN catalog_entry ce ON ce.manifest_hash = mc.manifest_hash \
+                    WHERE ce.status='active' AND ce.title_id IN ({placeholders}) \
+                 ) WHERE rn = 1",
             ))?;
             let params: Vec<&dyn rusqlite::ToSql> =
                 title_ids.iter().map(|t| t as &dyn rusqlite::ToSql).collect();
@@ -1543,9 +1623,6 @@ impl StreamBridgeCore {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             for (tid, envelope) in rows {
-                if posters.contains_key(&tid) {
-                    continue; // first (latest) envelope per title wins
-                }
                 if let Ok(m) = serde_json::from_slice::<Manifest>(&envelope) {
                     if let Some(p) = m.title.poster_url {
                         posters.insert(tid, p);
@@ -1553,11 +1630,11 @@ impl StreamBridgeCore {
                 }
             }
         }
-        Ok(aggs
+        let rows: Vec<CatalogTitleDto> = aggs
             .drain(..)
             .map(|a| CatalogTitleDto {
                 poster_url: posters.remove(&a.title_id),
-                is_hdr: false,
+                is_hdr: a.is_hdr,
                 title_id: a.title_id,
                 kind: kind.to_string(),
                 primary_title: a.primary_title,
@@ -1568,7 +1645,15 @@ impl StreamBridgeCore {
                 total_size: a.total_size,
                 best_resolution: (!a.best_res.is_empty()).then_some(a.best_res),
             })
-            .collect())
+            .collect();
+        let total = total_matching.max(0) as usize;
+        let has_more = skip.saturating_add(rows.len()) < total;
+        Ok(CatalogTitlePageDto {
+            rows,
+            skip,
+            has_more,
+            total_matching: total,
+        })
     }
 
     pub fn catalog_search(&self, q: &str) -> FfiResult<Vec<CatalogRowDto>> {
@@ -1656,36 +1741,58 @@ impl StreamBridgeCore {
         let mut episodes = Vec::new();
         if kind == "series" {
             let mut st = conn.prepare(
-                "SELECT release_id, season, episode FROM catalog_entry \
+                "SELECT release_id, publisher_id, season, episode, resolution, codec, hdr, size \
+                 FROM catalog_entry \
                  WHERE title_id=?1 AND status='active' AND season IS NOT NULL \
-                 ORDER BY season, episode",
+                 ORDER BY season, episode, size DESC, release_id",
             )?;
             let rows = st
                 .query_map([title_id], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, String>(1)?,
                         r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?.max(0) as u64,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            for (rid, s, e) in rows {
-                let ep_title = conn
-                    .query_row(
-                        "SELECT envelope FROM manifest_cache WHERE release_id=?1 ORDER BY fetched_at DESC LIMIT 1",
-                        [&rid],
-                        |r| r.get::<_, Vec<u8>>(0),
-                    )
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
-                    .and_then(|m| m.series.and_then(|sc| sc.episode_title));
-                episodes.push(EpisodeDto {
+            let mut grouped: std::collections::BTreeMap<(i64, i64), EpisodeDto> =
+                std::collections::BTreeMap::new();
+            for (rid, pub_id, s, e, res, codec, hdr, size) in rows {
+                let s_num = s.unwrap_or(0);
+                let e_num = e.unwrap_or(0);
+                let entry = grouped.entry((s_num, e_num)).or_insert_with(|| {
+                    let ep_title = conn
+                        .query_row(
+                            "SELECT envelope FROM manifest_cache WHERE release_id=?1 ORDER BY fetched_at DESC LIMIT 1",
+                            [&rid],
+                            |r| r.get::<_, Vec<u8>>(0),
+                        )
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
+                        .and_then(|m| m.series.and_then(|sc| sc.episode_title));
+                    EpisodeDto {
+                        season: s_num,
+                        episode: e_num,
+                        title: ep_title,
+                        release_id: rid.clone(),
+                        copies: Vec::new(),
+                    }
+                });
+                entry.copies.push(EpisodeCopyDto {
                     release_id: rid,
-                    season: s.unwrap_or(0),
-                    episode: e.unwrap_or(0),
-                    title: ep_title,
+                    publisher_id: pub_id,
+                    resolution: res.filter(|v| !v.trim().is_empty()),
+                    codec: codec.filter(|v| !v.trim().is_empty()),
+                    hdr: hdr.filter(|v| !v.trim().is_empty()),
+                    size,
                 });
             }
+            episodes = grouped.into_values().collect();
         }
         let streams = self.streams_for_title(title_id, &kind)?;
         Ok(TitleDetail {
@@ -2097,3 +2204,4 @@ fn dir_size(dir: &Path) -> u64 {
     }
     total
 }
+

@@ -287,3 +287,4 @@ mod tests {
         assert_eq!(r.objects[0].encrypted_size, 16); // tag-only record
     }
 }
+

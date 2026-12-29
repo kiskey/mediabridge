@@ -66,3 +66,4 @@ pub struct UploadedDocument {
     pub file_reference_b64: String,
     pub size: u64,
 }
+

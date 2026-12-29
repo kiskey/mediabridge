@@ -410,7 +410,7 @@ tmdb/tvdb: digits). 4) languages as BCP 47 (en, ta, hi). 5) years 1890..{CURRENT
     )
 }
 
-fn user_message(name: &str, folder: Option<&str>, extra_context: &str) -> String {
+fn user_message(name: &str, folder: Option<&str>, extra_context: &str, hints: &str) -> String {
     let mut m = format!("file name: {name}");
     if let Some(f) = folder {
         if !f.trim().is_empty() {
@@ -418,7 +418,10 @@ fn user_message(name: &str, folder: Option<&str>, extra_context: &str) -> String
         }
     }
     if !extra_context.trim().is_empty() {
-        m.push_str(&format!("\npublisher hints: {}", extra_context.trim()));
+        m.push_str(&format!("\npublisher context: {}", extra_context.trim()));
+    }
+    if !hints.trim().is_empty() {
+        m.push_str(&format!("\npublisher hints: {}", hints.trim()));
     }
     m
 }
@@ -458,7 +461,7 @@ pub async fn extract(
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": system_prompt()},
-            {"role": "user", "content": user_message(name, folder, &cfg.extra_context)}
+            {"role": "user", "content": user_message(name, folder, &cfg.extra_context, hints)}
         ]
     });
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
@@ -755,4 +758,14 @@ mod tests {
         assert_eq!(v["a"], 1);
         assert!(extract_json("no json").is_none());
     }
+
+    #[test]
+    fn user_message_includes_extra_context_and_hints() {
+        let msg = user_message("Movie.2024.mkv", Some("Films"), "global ctx", r#"{"primary_title":"Movie"}"#);
+        assert!(msg.contains("file name: Movie.2024.mkv"));
+        assert!(msg.contains("parent folder: Films"));
+        assert!(msg.contains("publisher context: global ctx"));
+        assert!(msg.contains("publisher hints: {\"primary_title\":\"Movie\"}"));
+    }
 }
+

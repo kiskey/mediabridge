@@ -2,11 +2,15 @@ package org.mediavault.consumer.screens
 
 import android.app.Activity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items as listItems
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
@@ -25,6 +29,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import org.mediavault.consumer.DiscoveryCoordinator
+import org.mediavault.consumer.SbLibrarySort
 import org.mediavault.consumer.SbLibraryViewModel
 import org.mediavault.core.SbAndroidCore
 import org.mediavault.shared.*
@@ -52,6 +57,7 @@ fun LibraryScreen(
     // (catalogRevision) — new entries appear without leaving the screen.
     val discovery by DiscoveryCoordinator.state.collectAsStateWithLifecycle()
     var selectedWideTitleId by remember { mutableStateOf<String?>(null) }
+    var listMode by remember { mutableStateOf(false) }
 
     LaunchedEffect(core) {
         DiscoveryCoordinator.hydrate(prefs)
@@ -59,8 +65,9 @@ fun LibraryScreen(
         viewModel.reloadLocal(core, append = false)
     }
 
-    LaunchedEffect(discovery.catalogRevision) {
+    LaunchedEffect(discovery.catalogRevision, discovery.active) {
         if (discovery.catalogRevision > 0) {
+            if (discovery.active) delay(800)
             viewModel.reloadLocal(core, append = false)
         }
     }
@@ -79,7 +86,10 @@ fun LibraryScreen(
             viewModel.reloadLocal(core, append = false)
             return@LaunchedEffect
         }
-        if (q.length < 2) return@LaunchedEffect
+        if (q.length < 2) {
+            viewModel.reloadLocal(core, append = false)
+            return@LaunchedEffect
+        }
         delay(300)
         viewModel.reloadLocal(core, append = false)
     }
@@ -179,7 +189,10 @@ fun LibraryScreen(
                 }
 
                 Row(
-                    Modifier.padding(horizontal = 16.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FilterChip(
@@ -194,6 +207,35 @@ fun LibraryScreen(
                         label = { Text("Series") },
                         modifier = Modifier.heightIn(min = 48.dp).testTag("library_tab_series"),
                     )
+                    FilterChip(
+                        selected = !listMode,
+                        onClick = { listMode = false },
+                        label = { Text("Grid") },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("library_view_grid"),
+                    )
+                    FilterChip(
+                        selected = listMode,
+                        onClick = { listMode = true },
+                        label = { Text("List") },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("library_view_list"),
+                    )
+                }
+
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SbLibrarySort.entries.forEach { sortOption ->
+                        FilterChip(
+                            selected = state.sort == sortOption,
+                            onClick = { viewModel.setSort(sortOption) },
+                            label = { Text("Sort: ${sortOption.label}") },
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("library_sort_${sortOption.name.lowercase()}"),
+                        )
+                    }
                 }
 
                 if (state.searchOpen) {
@@ -201,6 +243,9 @@ fun LibraryScreen(
                         value = state.searchQuery,
                         onValueChange = { viewModel.updateSearchQuery(it) },
                         label = { Text("Search local catalog") },
+                        supportingText = if (state.searchTooShort) {
+                            { Text("Enter at least 2 characters") }
+                        } else null,
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -209,7 +254,7 @@ fun LibraryScreen(
                     )
                 }
 
-                if (state.loading || discovery.active) {
+                if (state.loading && !discovery.active) {
                     LinearProgressIndicator(
                         Modifier
                             .fillMaxWidth()
@@ -241,159 +286,233 @@ fun LibraryScreen(
                     }
                 }
 
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 156.dp),
-                    contentPadding = PaddingValues(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    if (state.loading && state.titles.isEmpty()) {
-                        items(count = 6, key = { "skeleton_$it" }) {
-                            Card(Modifier.fillMaxWidth()) {
-                                Column {
-                                    Box(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .height(100.dp)
-                                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                                    )
-                                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Box(
-                                            Modifier
-                                                .fillMaxWidth(0.75f)
-                                                .height(14.dp)
-                                                .background(MaterialTheme.colorScheme.surfaceVariant),
-                                        )
-                                        Box(
-                                            Modifier
-                                                .fillMaxWidth(0.45f)
-                                                .height(10.dp)
-                                                .background(MaterialTheme.colorScheme.surfaceVariant),
-                                        )
-                                    }
-                                }
+                if (listMode) {
+                    LazyColumn(
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        listItems(
+                            state.titles,
+                            key = { it.titleId },
+                            contentType = { "title_row" },
+                        ) { t ->
+                            val titleId = t.titleId
+                            val title = t.primaryTitle.ifBlank { titleId }
+                            val meta = listOfNotNull(
+                                t.year?.toString(),
+                                t.bestResolution?.takeIf { it.isNotBlank() },
+                                if (t.isHdr) "HDR" else null,
+                            ).joinToString(" • ")
+                            val counts = buildString {
+                                if (t.kind == "series") append("${t.episodeCount} episode(s) • ")
+                                append("from ${t.publisherCount} publisher(s)")
+                                if (t.releaseCount > 1) append(" • ${t.releaseCount} copy(s)")
+                                if (t.totalSize > 0L) append(" • ${formatBytes(t.totalSize)}")
                             }
-                        }
-                    }
-
-                    // Follow-up2 audit §5 P1.4: stable unique keys (title_id)
-                    // and explicit contentType — no index-based keys.
-                    items(
-                        state.titles,
-                        key = { it.titleId },
-                        contentType = { "title" },
-                    ) { t ->
-                        val titleId = t.titleId
-                        val title = t.primaryTitle.ifBlank { titleId }
-                        val posterUrl = t.posterUrl
-                        val initial = title.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
-                        Card(
-                            onClick = {
-                                if (isWideTwoPane) {
-                                    selectedWideTitleId = titleId
-                                } else {
-                                    onOpenTitle(titleId)
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth().testTag("title_card_$titleId"),
-                        ) {
-                            Column {
-                                if (posterUrl != null) {
-                                    AsyncImage(
-                                        model = posterUrl,
-                                        contentDescription = "$title poster",
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxWidth().height(120.dp),
-                                    )
-                                } else {
-                                    Box(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .height(92.dp)
-                                            .background(MaterialTheme.colorScheme.secondaryContainer),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            initial,
-                                            style = MaterialTheme.typography.headlineLarge,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        )
-                                    }
-                                }
-                                Column(Modifier.padding(12.dp)) {
-                                    Text(
-                                        title,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    // Audit §5: title-level metadata — year +
-                                    // representative quality + availability line.
-                                    val meta = listOfNotNull(
-                                        t.year?.toString(),
-                                        t.bestResolution?.takeIf { it.isNotBlank() },
-                                        if (t.isHdr) "HDR" else null,
-                                    ).joinToString(" • ")
-                                    if (meta.isNotEmpty()) {
-                                        Text(meta, style = tabularBodySmall())
-                                    }
-                                    Text(
-                                        buildString {
-                                            append(
-                                                if (t.kind == "series") {
-                                                    "${'$'}{t.episodeCount} episode(s) • "
-                                                } else {
-                                                    ""
-                                                },
-                                            )
-                                            append("from ${'$'}{t.publisherCount} publisher(s)")
-                                            if (t.releaseCount > 1) append(" • ${'$'}{t.releaseCount} copy(s)")
-                                        },
-                                        style = tabularBodySmall(),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    if (t.totalSize > 0L) {
-                                        Text(formatBytes(t.totalSize), style = tabularBodySmall())
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (state.hasMore && !state.searchOpen) {
-                        item(key = "load_more", span = { GridItemSpan(maxLineSpan) }) {
-                            OutlinedButton(
-                                enabled = !state.loading,
-                                onClick = { viewModel.reloadLocal(core, append = true) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .testTag("library_load_more_button"),
+                            Card(
+                                onClick = {
+                                    if (isWideTwoPane) selectedWideTitleId = titleId else onOpenTitle(titleId)
+                                },
+                                modifier = Modifier.fillMaxWidth().testTag("title_card_$titleId"),
                             ) {
-                                Text("Load more")
+                                Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (t.posterUrl != null) {
+                                        AsyncImage(
+                                            model = t.posterUrl,
+                                            contentDescription = "$title poster",
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.width(56.dp).aspectRatio(2f / 3f),
+                                        )
+                                    } else {
+                                        Box(
+                                            Modifier
+                                                .width(56.dp)
+                                                .aspectRatio(2f / 3f)
+                                                .background(MaterialTheme.colorScheme.secondaryContainer),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                title.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            )
+                                        }
+                                    }
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        if (meta.isNotEmpty()) Text(meta, style = tabularBodySmall())
+                                        Text(counts, style = tabularBodySmall(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                        }
+                        if (state.hasMore) {
+                            item(key = "load_more_list") {
+                                OutlinedButton(
+                                    enabled = !state.loading,
+                                    onClick = { viewModel.reloadLocal(core, append = true) },
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("library_load_more_button"),
+                                ) { Text("Load more (${state.titles.size} of ${state.totalMatching})") }
                             }
                         }
                     }
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 156.dp),
+                        contentPadding = PaddingValues(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (state.loading && state.titles.isEmpty()) {
+                            items(count = 6, key = { "skeleton_$it" }) {
+                                Card(Modifier.fillMaxWidth()) {
+                                    Column {
+                                        Box(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .aspectRatio(2f / 3f)
+                                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                                        )
+                                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Box(
+                                                Modifier
+                                                    .fillMaxWidth(0.75f)
+                                                    .height(14.dp)
+                                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                                            )
+                                            Box(
+                                                Modifier
+                                                    .fillMaxWidth(0.45f)
+                                                    .height(10.dp)
+                                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
-                    if (!state.loading && state.titles.isEmpty()) {
-                        item(key = "empty_library", span = { GridItemSpan(maxLineSpan) }) {
-                            when {
-                                state.searchOpen && state.searchQuery.isNotBlank() -> EmptyState(
-                                    text = "No matches for \"${state.searchQuery.trim()}\".",
-                                    actionText = "Clear search",
-                                    onAction = { viewModel.toggleSearch(core) },
-                                )
-                                state.publisherCount == 0 -> EmptyState(
-                                    text = "No publishers added yet. Import a publisher in Discover to see their catalog.",
-                                    actionText = "Open Discover",
-                                    onAction = onOpenDiscover,
-                                )
-                                else -> EmptyState(
-                                    text = "No titles synced yet — run Check for updates.",
-                                    actionText = "Check for updates",
-                                    onAction = { viewModel.checkForUpdates(core, prefs) },
-                                )
+                        items(
+                            state.titles,
+                            key = { it.titleId },
+                            contentType = { "title" },
+                        ) { t ->
+                            val titleId = t.titleId
+                            val title = t.primaryTitle.ifBlank { titleId }
+                            val posterUrl = t.posterUrl
+                            val initial = title.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+                            Card(
+                                onClick = {
+                                    if (isWideTwoPane) {
+                                        selectedWideTitleId = titleId
+                                    } else {
+                                        onOpenTitle(titleId)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth().testTag("title_card_$titleId"),
+                            ) {
+                                Column {
+                                    if (posterUrl != null) {
+                                        AsyncImage(
+                                            model = posterUrl,
+                                            contentDescription = "$title poster",
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f),
+                                        )
+                                    } else {
+                                        Box(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .aspectRatio(2f / 3f)
+                                                .background(MaterialTheme.colorScheme.secondaryContainer),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                initial,
+                                                style = MaterialTheme.typography.headlineLarge,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            )
+                                        }
+                                    }
+                                    Column(Modifier.padding(12.dp)) {
+                                        Text(
+                                            title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        val meta = listOfNotNull(
+                                            t.year?.toString(),
+                                            t.bestResolution?.takeIf { it.isNotBlank() },
+                                            if (t.isHdr) "HDR" else null,
+                                        ).joinToString(" • ")
+                                        if (meta.isNotEmpty()) {
+                                            Text(meta, style = tabularBodySmall())
+                                        }
+                                        Text(
+                                            buildString {
+                                                append(
+                                                    if (t.kind == "series") {
+                                                        "${t.episodeCount} episode(s) • "
+                                                    } else {
+                                                        ""
+                                                    },
+                                                )
+                                                append("from ${t.publisherCount} publisher(s)")
+                                                if (t.releaseCount > 1) append(" • ${t.releaseCount} copy(s)")
+                                            },
+                                            style = tabularBodySmall(),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        if (t.totalSize > 0L) {
+                                            Text(formatBytes(t.totalSize), style = tabularBodySmall())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (state.hasMore) {
+                            item(key = "load_more", span = { GridItemSpan(maxLineSpan) }) {
+                                OutlinedButton(
+                                    enabled = !state.loading,
+                                    onClick = { viewModel.reloadLocal(core, append = true) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("library_load_more_button"),
+                                ) {
+                                    Text("Load more (${state.titles.size} of ${state.totalMatching})")
+                                }
+                            }
+                        }
+
+                        if (!state.loading && state.titles.isEmpty()) {
+                            item(key = "empty_library", span = { GridItemSpan(maxLineSpan) }) {
+                                when {
+                                    state.searchTooShort -> EmptyState(
+                                        text = "Enter at least 2 characters to search your local catalog.",
+                                        actionText = "Clear search",
+                                        onAction = { viewModel.toggleSearch(core) },
+                                    )
+                                    state.searchOpen && state.searchQuery.isNotBlank() -> EmptyState(
+                                        text = "No matches for \"${state.searchQuery.trim()}\".",
+                                        actionText = "Clear search",
+                                        onAction = { viewModel.toggleSearch(core) },
+                                    )
+                                    state.publisherCount == 0 -> EmptyState(
+                                        text = "No publishers added yet. Import a publisher in Discover to see their catalog.",
+                                        actionText = "Open Discover",
+                                        onAction = onOpenDiscover,
+                                    )
+                                    else -> EmptyState(
+                                        text = "No titles synced yet — run Check for updates.",
+                                        actionText = "Check for updates",
+                                        onAction = { viewModel.checkForUpdates(core, prefs) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -413,3 +532,4 @@ fun LibraryScreen(
         }
     }
 }
+

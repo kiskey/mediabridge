@@ -109,3 +109,4 @@ pub trait NostrTransport: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<Vec<NostrEvent>, NostrError>;
 }
+

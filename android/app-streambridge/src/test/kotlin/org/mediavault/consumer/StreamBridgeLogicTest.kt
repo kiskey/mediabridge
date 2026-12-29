@@ -80,4 +80,95 @@ class StreamBridgeLogicTest {
         assertEquals("447911123456", StreamBridgeHelper.normalizePhoneNumber("44 7911 123456"))
         assertEquals("", StreamBridgeHelper.normalizePhoneNumber("-"))
     }
+
+    @Test
+    fun appendTitlesPageDeduplicatesAndPreservesOrder() {
+        fun title(id: String, name: String, year: Int? = null, res: String? = null, hdr: Boolean = false, size: Long = 0L) =
+            org.mediavault.shared.SbCatalogTitle(
+                titleId = id,
+                kind = "movie",
+                primaryTitle = name,
+                year = year,
+                posterUrl = null,
+                releaseCount = 1L,
+                publisherCount = 1L,
+                episodeCount = 0L,
+                totalSize = size,
+                bestResolution = res,
+                isHdr = hdr,
+            )
+
+        val page1 = listOf(title("t1", "Alpha"), title("t2", "Beta"))
+        val page2 = listOf(title("t2", "Beta Duplicate"), title("t3", "Gamma"))
+        val merged = appendTitlesPage(page1, page2)
+        assertEquals(listOf("t1", "t2", "t3"), merged.map { it.titleId })
+        assertEquals("Beta", merged[1].primaryTitle)
+        assertEquals(listOf("t1", "t2"), appendTitlesPage(emptyList(), listOf(title("t1", "A"), title("t1", "A2"), title("t2", "B"))).map { it.titleId })
+    }
+
+    @Test
+    fun resolutionRankAndSortCatalogTitlesOrderCorrectly() {
+        assertTrue(resolutionRank("4320p") > resolutionRank("2160p"))
+        assertTrue(resolutionRank("4K UHD") == resolutionRank("2160p"))
+        assertTrue(resolutionRank("1080p") > resolutionRank("720p"))
+        assertTrue(resolutionRank("480p") > resolutionRank("360p"))
+        assertEquals(0, resolutionRank(null))
+
+        val a = org.mediavault.shared.SbCatalogTitle("a", "movie", "Zulu", 2020, null, 1, 1, 0, 100L, "1080p", false)
+        val b = org.mediavault.shared.SbCatalogTitle("b", "movie", "Alpha", 2024, null, 1, 1, 0, 500L, "2160p", true)
+        val c = org.mediavault.shared.SbCatalogTitle("c", "movie", "Bravo", 2024, null, 1, 1, 0, 300L, "2160p", false)
+
+        assertEquals(listOf("b", "c", "a"), sortCatalogTitles(listOf(a, b, c), SbLibrarySort.TITLE).map { it.titleId })
+        assertEquals(listOf("b", "c", "a"), sortCatalogTitles(listOf(a, b, c), SbLibrarySort.YEAR).map { it.titleId })
+        assertEquals(listOf("b", "c", "a"), sortCatalogTitles(listOf(a, c, b), SbLibrarySort.QUALITY).map { it.titleId })
+        assertEquals(listOf("b", "c", "a"), sortCatalogTitles(listOf(a, c, b), SbLibrarySort.SIZE).map { it.titleId })
+    }
+
+    @Test
+    fun groupEpisodesJsonSupportsNestedCopiesAndFlatFallbackInAscendingOrder() {
+        val nested = org.json.JSONArray(
+            """
+            [
+              {
+                "season": 2,
+                "episode": 1,
+                "title": "Return",
+                "release_id": "r_s2e1_a",
+                "copies": [
+                  {"release_id": "r_s2e1_a", "publisher_id": "pub1", "resolution": "2160p", "codec": "hevc", "hdr": "hdr10", "size": 2000},
+                  {"release_id": "r_s2e1_b", "publisher_id": "pub2", "resolution": "1080p", "codec": "h264", "hdr": null, "size": 1000},
+                  {"release_id": "r_s2e1_a", "publisher_id": "pub1", "resolution": "2160p", "codec": "hevc", "hdr": "hdr10", "size": 2000}
+                ]
+              },
+              {
+                "season": 1,
+                "episode": 2,
+                "title": "Second",
+                "release_id": "r_s1e2"
+              }
+            ]
+            """.trimIndent(),
+        )
+        val groupedNested = org.mediavault.consumer.screens.groupEpisodesJson(nested)
+        assertEquals(listOf(1 to 2, 2 to 1), groupedNested.map { it.season to it.episode })
+        assertEquals(2, groupedNested[1].copies.size)
+        assertEquals(listOf("r_s2e1_a", "r_s2e1_b"), groupedNested[1].copies.map { it.releaseId })
+        assertEquals("2160p", groupedNested[1].copies[0].resolution)
+
+        val flat = org.json.JSONArray(
+            """
+            [
+              {"season": 1, "episode": 1, "title": "Episode 1", "release_id": "r1", "publisher_id": "p1", "resolution": "720p", "size": 500},
+              {"season": 1, "episode": 1, "title": "Pilot", "release_id": "r2", "publisher_id": "p2", "resolution": "1080p", "size": 900},
+              {"season": 1, "episode": 1, "title": "Pilot", "release_id": "r1", "publisher_id": "p1", "resolution": "720p", "size": 500}
+            ]
+            """.trimIndent(),
+        )
+        val groupedFlat = org.mediavault.consumer.screens.groupEpisodesJson(flat)
+        assertEquals(1, groupedFlat.size)
+        assertEquals("Pilot", groupedFlat[0].title)
+        assertEquals(2, groupedFlat[0].copies.size)
+        assertEquals(listOf("r1", "r2"), groupedFlat[0].copies.map { it.releaseId })
+    }
 }
+

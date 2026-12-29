@@ -233,6 +233,22 @@ pub struct LibraryPageDto {
     pub total_matching: usize,
 }
 
+/// 30.4 audit: server-aggregated upload job summary per release with joined
+/// title/status metadata so JobsViewModel needs a single FFI call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobGroupSummaryDto {
+    pub release_id: String,
+    pub title: String,
+    pub release_status: String,
+    pub total_rows: usize,
+    pub verified_rows: usize,
+    pub running_rows: usize,
+    pub failed_rows: usize,
+    pub pending_rows: usize,
+    pub last_error: Option<String>,
+    pub updated_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseRow {
     pub release_id: String,
@@ -472,6 +488,16 @@ pub struct CatalogTitleDto {
     pub is_hdr: bool,
 }
 
+/// 30.4 audit: paged + kind-aware title catalog response carrying real
+/// pagination metadata (`has_more` and `total_matching`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogTitlePageDto {
+    pub rows: Vec<CatalogTitleDto>,
+    pub skip: usize,
+    pub has_more: bool,
+    pub total_matching: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamDto {
     pub name: String,
@@ -481,11 +507,23 @@ pub struct StreamDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodeCopyDto {
+    pub release_id: String,
+    pub publisher_id: String,
+    pub resolution: Option<String>,
+    pub codec: Option<String>,
+    pub hdr: Option<String>,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeDto {
     pub season: i64,
     pub episode: i64,
     pub title: Option<String>,
     pub release_id: String,
+    #[serde(default)]
+    pub copies: Vec<EpisodeCopyDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -574,3 +612,4 @@ impl From<mv_engine::RangeStatsSnapshot> for TelemetryDto {
         }
     }
 }
+

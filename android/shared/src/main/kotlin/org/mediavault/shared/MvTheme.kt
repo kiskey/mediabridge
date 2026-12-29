@@ -94,3 +94,4 @@ enum class ChipStatus(val text: String) {
     PENDING("pending"), UPLOADING("uploading"), VERIFIED("verified"),
     PAUSED("paused"), ERROR("error"),
 }
+

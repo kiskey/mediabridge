@@ -813,3 +813,4 @@ async fn verify_release_cmd(cfg: &Config, data_dir: &std::path::Path, release_id
     }
     Ok(())
 }
+

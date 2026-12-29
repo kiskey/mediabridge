@@ -139,4 +139,62 @@ class MetaReviewHelperTest {
             )
         )
     }
+
+    @Test
+    fun mergeAiMetaCapturesVideoCodecHdrSourceAcrossMultipleTracksAndRetainsRawJson() {
+        val aiJson = """
+            {
+              "kind": "movie",
+              "title": {"primary_title": "Multi Track Film", "original_title": "Film Original", "year": 2025},
+              "release": {
+                "video": [
+                  {"resolution": "2160p", "codec": "hevc", "hdr": "dolby_vision", "source": "remux", "width": 3840, "height": 2160, "frame_rate": 23.976},
+                  {"resolution": "1080p", "codec": "av1", "hdr": "hdr10", "source": "webdl"}
+                ],
+                "audio": [{"codec": "truehd", "channels": "7.1", "atmos": true, "lang_bcp47": "en"}],
+                "subtitles": [{"format": "pgs", "forced": true, "lang_bcp47": "en"}]
+              },
+              "confidence": {"title": 0.96}
+            }
+        """.trimIndent()
+
+        val result = MetaReviewHelper.mergeAiMeta(EditableMetaForm(), aiJson, overrideConfirmed = true)
+        assertEquals(aiJson, result.form.aiRawJson)
+        val v1 = result.form.aiExtras.first { it.startsWith("video track 1:") }
+        assertTrue(v1.contains("hevc"))
+        assertTrue(v1.contains("dolby_vision"))
+        assertTrue(v1.contains("remux"))
+        assertTrue(v1.contains("3840×2160"))
+
+        val v2 = result.form.aiExtras.first { it.startsWith("video track 2:") }
+        assertTrue(v2.contains("av1"))
+        assertTrue(v2.contains("hdr10"))
+        assertTrue(v2.contains("webdl"))
+
+        val evidence = MetaReviewHelper.buildAiEvidenceRows(result.form.aiRawJson)
+        assertTrue(evidence.any { it.section == "Identity" && it.label == "Original title" && it.value == "Film Original" })
+        assertTrue(evidence.any { it.section == "Tracks" && it.label == "Video 1" && it.value.contains("dolby_vision") })
+        assertTrue(evidence.any { it.section == "Tracks" && it.label == "Video 2" && it.value.contains("av1") })
+        assertTrue(evidence.any { it.section == "Confidence" && it.label == "title" })
+
+        val summary = MetaReviewHelper.buildStageSummary(result.form)
+        assertTrue(summary.contains("Multi Track Film (2025)"))
+        assertTrue(summary.contains("2160p"))
+        assertTrue(summary.contains("AI snapshot attached"))
+    }
+
+    @Test
+    fun statusFilterAliasAndPageRaceGuardWork() {
+        assertEquals("active", statusFilterForLabel("Published"))
+        assertEquals("failed", statusFilterForLabel("Needs attention"))
+        assertEquals("staged", statusFilterForLabel("Draft / Staged"))
+        assertEquals("publishing", statusFilterForLabel("Publishing"))
+        assertEquals("withdrawn", statusFilterForLabel("Withdrawn"))
+        assertEquals("", statusFilterForLabel("All"))
+
+        assertTrue(shouldApplyPageResult(expectedGen = 3L, currentGen = 3L, expectedKey = "Published|dune", currentKey = "Published|dune"))
+        assertFalse(shouldApplyPageResult(expectedGen = 2L, currentGen = 3L, expectedKey = "Published|dune", currentKey = "Published|dune"))
+        assertFalse(shouldApplyPageResult(expectedGen = 3L, currentGen = 3L, expectedKey = "Published|du", currentKey = "Published|dune"))
+    }
 }
+

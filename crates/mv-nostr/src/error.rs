@@ -66,3 +66,4 @@ pub struct FabricReject {
     pub relay: String,
     pub reason: RejectReason,
 }
+

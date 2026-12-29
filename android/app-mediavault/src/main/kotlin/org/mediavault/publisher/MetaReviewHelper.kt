@@ -57,6 +57,12 @@ data class AiMergeResult(
     val warnings: List<String>,
 )
 
+data class AiEvidenceRow(
+    val section: String,
+    val label: String,
+    val value: String,
+)
+
 object MetaReviewHelper {
     const val PROVENANCE_UNKNOWN = "unknown"
     const val PROVENANCE_FILENAME = "filename"
@@ -292,8 +298,11 @@ object MetaReviewHelper {
                 for (i in 0 until vids.length()) {
                     val v = vids.optJSONObject(i) ?: continue
                     val parts = mutableListOf<String>()
+                    v.optString("codec").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
                     v.optString("profile").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
                     v.optString("resolution").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
+                    v.optString("hdr").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
+                    v.optString("source").takeIf { it.isNotBlank() && it != "null" }?.let { parts.add(it) }
                     if (v.optInt("width", 0) > 0 && v.optInt("height", 0) > 0) parts.add("${v.optInt("width")}×${v.optInt("height")}")
                     if (v.has("frame_rate") && !v.isNull("frame_rate")) parts.add("${v.optDouble("frame_rate")} fps")
                     if (parts.isNotEmpty()) extras.add("video track ${i + 1}: ${parts.joinToString(" · ")}")
@@ -429,4 +438,93 @@ object MetaReviewHelper {
         if (st == "active" || st == "published") return true
         return jobs.isNotEmpty() && jobs.all { it.optString("state") == "verified" }
     }
+
+    /** Compact read-only summary shown before offline staging / publishing. */
+    fun buildStageSummary(form: EditableMetaForm): String {
+        val parts = mutableListOf<String>()
+        val title = form.primaryTitle.value.trim().ifBlank { "Untitled" }
+        val yearSuffix = form.year.value.trim().takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""
+        parts += "${form.kind.value.replaceFirstChar { it.uppercase() }}: $title$yearSuffix"
+        if (form.kind.value != "movie") {
+            val s = form.season.value.trim()
+            val e = form.episode.value.trim()
+            if (s.isNotEmpty() || e.isNotEmpty()) parts += "S${s.ifEmpty { "?" }}E${e.ifEmpty { "?" }}"
+        }
+        listOf(form.resolution.value, form.codec.value, form.hdr.value, form.source.value)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .takeIf { it.isNotEmpty() }
+            ?.let { parts += it.joinToString(" · ") }
+        if (form.audioLangs.value.isNotBlank()) parts += "Audio: ${form.audioLangs.value.trim()}"
+        if (form.subtitleLangs.value.isNotBlank()) parts += "Subs: ${form.subtitleLangs.value.trim()}"
+        if (!form.aiRawJson.isNullOrBlank()) parts += "AI snapshot attached"
+        return parts.joinToString(" • ")
+    }
+
+    /** Structured read-only rows for the AI evidence panel. */
+    fun buildAiEvidenceRows(aiRawJson: String?): List<AiEvidenceRow> {
+        val raw = aiRawJson?.trim().orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        val ai = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
+        val rows = mutableListOf<AiEvidenceRow>()
+        ai.optString("kind").takeIf { it.isNotBlank() && it != "null" }?.let {
+            rows += AiEvidenceRow("Identity", "Kind", it)
+        }
+        ai.optJSONObject("title")?.let { t ->
+            t.optString("primary_title").takeIf { it.isNotBlank() && it != "null" }?.let {
+                rows += AiEvidenceRow("Identity", "Primary title", it)
+            }
+            t.optString("original_title").takeIf { it.isNotBlank() && it != "null" }?.let {
+                rows += AiEvidenceRow("Identity", "Original title", it)
+            }
+            if (t.has("year") && !t.isNull("year")) rows += AiEvidenceRow("Identity", "Year", t.optLong("year").toString())
+            if (t.has("end_year") && !t.isNull("end_year")) rows += AiEvidenceRow("Identity", "End year", t.optLong("end_year").toString())
+        }
+        ai.optJSONObject("release")?.let { r ->
+            r.optJSONArray("video")?.let { vids ->
+                for (i in 0 until vids.length()) {
+                    val v = vids.optJSONObject(i) ?: continue
+                    val desc = listOfNotNull(
+                        v.optString("codec").takeIf { it.isNotBlank() && it != "null" },
+                        v.optString("profile").takeIf { it.isNotBlank() && it != "null" },
+                        v.optString("resolution").takeIf { it.isNotBlank() && it != "null" },
+                        v.optString("hdr").takeIf { it.isNotBlank() && it != "null" },
+                        v.optString("source").takeIf { it.isNotBlank() && it != "null" },
+                    ).joinToString(" · ")
+                    if (desc.isNotEmpty()) rows += AiEvidenceRow("Tracks", "Video ${i + 1}", desc)
+                }
+            }
+            r.optJSONArray("audio")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val a = arr.optJSONObject(i) ?: continue
+                    val desc = listOfNotNull(
+                        a.optString("codec").takeIf { it.isNotBlank() && it != "null" },
+                        a.optString("channels").takeIf { it.isNotBlank() && it != "null" },
+                        "Atmos".takeIf { a.optBoolean("atmos", false) },
+                        a.optString("lang_bcp47").takeIf { it.isNotBlank() && it != "null" },
+                    ).joinToString(" · ")
+                    if (desc.isNotEmpty()) rows += AiEvidenceRow("Tracks", "Audio ${i + 1}", desc)
+                }
+            }
+            r.optJSONArray("subtitles")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optJSONObject(i) ?: continue
+                    val desc = listOfNotNull(
+                        s.optString("format").takeIf { it.isNotBlank() && it != "null" },
+                        "forced".takeIf { s.optBoolean("forced", false) },
+                        s.optString("lang_bcp47").takeIf { it.isNotBlank() && it != "null" },
+                    ).joinToString(" · ")
+                    if (desc.isNotEmpty()) rows += AiEvidenceRow("Tracks", "Subtitle ${i + 1}", desc)
+                }
+            }
+        }
+        ai.optJSONObject("confidence")?.let { c ->
+            c.keys().forEach { k ->
+                val v = c.optDouble(k, -1.0)
+                if (v >= 0.0) rows += AiEvidenceRow("Confidence", k, "%.2f".format(v))
+            }
+        }
+        return rows
+    }
 }
+

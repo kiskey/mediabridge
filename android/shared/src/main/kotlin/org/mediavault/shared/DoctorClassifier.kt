@@ -36,3 +36,4 @@ object DoctorClassifier {
         return CheckSeverity.FAIL
     }
 }
+

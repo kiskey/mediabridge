@@ -1,4 +1,3 @@
-
 //! mv-android core-layer tests: the offline paths (init, config, identity,
 //! metadata, staging, jobs, doctor, catalog queries, cache) against real
 //! tempdir data dirs. Network paths (live transports) are covered by the
@@ -89,7 +88,7 @@ fn mv_stage_add_offline_publish_flow() {
 
     // stage_add without a session must succeed (offline steps 1-5)
     let meta = core.meta_parse("The.Wolves.2023.1080p.WEB-DL.x264.mkv").unwrap();
-    let job = core.stage_add(&src_path, Some(&meta)).unwrap();
+    let job = core.stage_add(&src_path, Some(&meta), None).unwrap();
     assert!(job.release_id.starts_with("rl_"));
     assert_eq!(job.file_size, 2 * 1024 * 1024);
     assert!(job.encrypted_size > job.file_size); // AEAD expansion
@@ -762,27 +761,164 @@ fn nostr_relay_options_app_and_user_modes() {
     assert!(o.user_root_relays.is_empty());
     // User mode: validated list persists and is reflected.
     let o = core
-        .nostr_relay_update("user", true, &["wss://my.relay.example".into()], &[])
+        .nostr_relay_update("user", true, &["WSS://My.Relay.Example:443/".into()], &[], false)
         .unwrap();
     assert_eq!(o.mode, "user");
     assert_eq!(o.user_root_relays, vec!["wss://my.relay.example".to_string()]);
     // Bad URL rejected with an actionable code, config untouched.
-    let err = core.nostr_relay_update("user", true, &["not-a-relay".into()], &[]).unwrap_err();
+    let err = core.nostr_relay_update("user", true, &["not-a-relay".into()], &[], false).unwrap_err();
     assert_eq!(err.code, "E_RELAYS");
     assert_eq!(core.nostr_relay_options().unwrap().user_root_relays.len(), 1);
-    // Empty user list rejected.
-    let err = core.nostr_relay_update("user", true, &[], &[]).unwrap_err();
+    // Insecure non-loopback ws:// rejected.
+    let err = core.nostr_relay_update("user", true, &["ws://my.relay.example".into()], &[], false).unwrap_err();
     assert_eq!(err.code, "E_RELAYS");
+    // Empty user list rejected.
+    let err = core.nostr_relay_update("user", true, &[], &[], false).unwrap_err();
+    assert_eq!(err.code, "E_RELAYS");
+    // Explicit pool replace + clear (replace_pool = true with empty pool).
+    let o = core
+        .nostr_relay_update(
+            "user",
+            true,
+            &["wss://my.relay.example".into()],
+            &["wss://pool.one.example".into()],
+            true,
+        )
+        .unwrap();
+    assert_eq!(o.user_relay_pool, vec!["wss://pool.one.example".to_string()]);
+    let o = core
+        .nostr_relay_update("user", true, &["wss://my.relay.example".into()], &[], true)
+        .unwrap();
+    assert!(o.user_relay_pool.is_empty(), "replace_pool=true must allow clearing pool");
     // Back to app mode: user lists cleared, built-ins restored.
-    let o = core.nostr_relay_update("app", true, &[], &[]).unwrap();
+    let o = core.nostr_relay_update("app", true, &[], &[], false).unwrap();
     assert_eq!(o.mode, "app");
     assert!(o.user_root_relays.is_empty());
     // StreamBridge: same contract (root-only).
     let dir2 = tmpdir("sbrelays");
     let sb = StreamBridgeCore::init(dir2.to_str().unwrap()).unwrap();
-    let o = sb.nostr_relay_update("user", true, &["wss://sb.relay.example".into()], &[]).unwrap();
+    let o = sb.nostr_relay_update("user", true, &["wss://sb.relay.example".into()], &[], false).unwrap();
     assert_eq!(o.mode, "user");
     assert_eq!(o.user_root_relays.len(), 1);
-    let _ = sb.nostr_relay_update("app", true, &[], &[]).unwrap();
+    let _ = sb.nostr_relay_update("app", true, &[], &[], false).unwrap();
     assert_eq!(sb.nostr_relay_options().unwrap().mode, "app");
 }
+
+#[test]
+fn mv_library_list_page_aliases_published_to_active() {
+    let dir = tmpdir("mv-alias");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let conn = mv_store::open(&dir.join("mediavault.db")).unwrap();
+    conn.execute(
+        "INSERT INTO title(title_id, primary_title, kind) VALUES ('tt_a', 'Active Film', 'movie')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO release(release_id, title_id, label, original_filename, file_size, encrypted_size, \
+         record_size, record_count, file_sha256, status, nonce_prefix, dek_envelope) \
+         VALUES ('rl_a', 'tt_a', 'Active Film', 'a.mkv', 1000, 1024, 512, 1, ?1, 'active', X'000000000000000000000000', '{}')",
+        rusqlite::params![format!("{:064x}", 1)],
+    )
+    .unwrap();
+    drop(conn);
+    let page = core.library_list_page("", "published", 0, 50).unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].release_id, "rl_a");
+}
+
+#[test]
+fn mv_channel_add_discovered_disambiguates_colliding_labels() {
+    let dir = tmpdir("mv-ch-dup");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let c1 = core.channel_add_discovered("storage", 1001, Some("Shared Name"), None).unwrap();
+    let c2 = core.channel_add_discovered("storage", 2002, Some("Shared Name"), None).unwrap();
+    assert_eq!(c1.label, "Shared Name");
+    assert_eq!(c2.label, "Shared Name (#2002)");
+    assert_ne!(c1.label, c2.label);
+}
+
+#[test]
+fn mv_job_groups_summary_returns_single_query_aggregates() {
+    let dir = tmpdir("mv-jgs");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let conn = mv_store::open(&dir.join("mediavault.db")).unwrap();
+    conn.execute(
+        "INSERT INTO title(title_id, primary_title, kind) VALUES ('tt_j', 'Job Movie', 'movie')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO release(release_id, title_id, label, original_filename, file_size, encrypted_size, \
+         record_size, record_count, file_sha256, status, nonce_prefix, dek_envelope) \
+         VALUES ('rl_j', 'tt_j', 'Job Movie', 'j.mkv', 2000, 2048, 512, 2, ?1, 'publishing', X'000000000000000000000000', '{}')",
+        rusqlite::params![format!("{:064x}", 2)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO upload_job(release_id, object_id, replica_index, channel_label, state, error, updated_at) \
+         VALUES ('rl_j', 'rl_j_ob_0', 0, 'ch1', 'verified', NULL, '2026-12-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO upload_job(release_id, object_id, replica_index, channel_label, state, error, updated_at) \
+         VALUES ('rl_j', 'rl_j_ob_1', 0, 'ch1', 'failed', 'timeout', '2026-12-01T00:05:00Z')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let groups = core.job_groups_summary().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].release_id, "rl_j");
+    assert_eq!(groups[0].title, "Job Movie");
+    assert_eq!(groups[0].total_rows, 2);
+    assert_eq!(groups[0].verified_rows, 1);
+    assert_eq!(groups[0].failed_rows, 1);
+    assert_eq!(groups[0].last_error.as_deref(), Some("timeout"));
+}
+
+#[test]
+fn sb_catalog_titles_page_ranks_resolution_hdr_distinct_eps_and_groups_detail() {
+    let dir = tmpdir("sb-page-304");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let conn = mv_store::open(&dir.join("streambridge.db")).unwrap();
+    mv_store::migrate(&conn, "streambridge").unwrap();
+    let seed = |tid: &str, rid: &str, pub_id: &str, title: &str, kind: &str, res: &str, hdr: Option<&str>, season: Option<i64>, ep: Option<i64>, size: i64| {
+        conn.execute(
+            "INSERT INTO catalog_entry(title_id, release_id, publisher_id, kind, primary_title, year, \
+             external_ids, search_blob, resolution, codec, hdr, size, season, episode, manifest_hash, status) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 2024, NULL, ?5, ?6, 'hevc', ?7, ?8, ?9, ?10, 'h1', 'active')",
+            rusqlite::params![tid, rid, pub_id, kind, title, res, hdr, size, season, ep],
+        ).unwrap();
+    };
+    // 2160p HDR smaller file MUST beat larger 720p SDR file!
+    seed("tt_m", "rl_720", "pub_1", "Alpha Film", "movie", "720p", None, None, None, 9000);
+    seed("tt_m", "rl_4k", "pub_2", "Alpha Film", "movie", "2160p", Some("HDR10"), None, None, 4000);
+    // Series with 2 publishers offering the SAME S1E1 + 1 copy of S1E2 -> distinct episode_count == 2
+    seed("tt_s", "rl_s1e1_a", "pub_1", "Beta Show", "series", "1080p", None, Some(1), Some(1), 1500);
+    seed("tt_s", "rl_s1e1_b", "pub_2", "Beta Show", "series", "2160p", Some("DV"), Some(1), Some(1), 3000);
+    seed("tt_s", "rl_s1e2_a", "pub_1", "Beta Show", "series", "1080p", None, Some(1), Some(2), 1600);
+    drop(conn);
+
+    let mv_page = core.catalog_titles_page("movie", 0, "alpha").unwrap();
+    assert_eq!(mv_page.total_matching, 1);
+    assert!(!mv_page.has_more);
+    assert_eq!(mv_page.rows[0].best_resolution.as_deref(), Some("2160p"));
+    assert!(mv_page.rows[0].is_hdr);
+
+    // Kind-aware search must not leak series into movie results
+    let miss = core.catalog_titles_page("movie", 0, "beta").unwrap();
+    assert_eq!(miss.total_matching, 0);
+    assert!(miss.rows.is_empty());
+
+    let sr_page = core.catalog_titles_page("series", 0, "").unwrap();
+    assert_eq!(sr_page.rows[0].episode_count, 2, "duplicate publisher copies must not double-count episodes");
+    assert!(sr_page.rows[0].is_hdr);
+
+    let detail = core.title_detail("tt_s").unwrap();
+    assert_eq!(detail.episodes.len(), 2, "episodes must be grouped by unique (season, episode)");
+    assert_eq!(detail.episodes[0].copies.len(), 2, "S1E1 must list both publisher copies");
+    assert_eq!(detail.episodes[1].copies.len(), 1);
+}
+

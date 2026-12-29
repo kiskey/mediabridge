@@ -553,3 +553,4 @@ async fn nostr_reconnect_overlap_covers_outage_window() {
     cancel.cancel();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
 }
+

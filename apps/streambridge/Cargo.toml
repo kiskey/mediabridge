@@ -54,3 +54,4 @@ default = []
 live-telegram = ["mv-telegram/live-telegram"]
 live-nostr = ["mv-nostr/live-nostr"]
 lan = []
+
