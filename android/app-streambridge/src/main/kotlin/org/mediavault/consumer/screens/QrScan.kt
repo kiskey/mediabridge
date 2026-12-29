@@ -86,7 +86,7 @@ class QrScanActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalGetImage::class)
+@androidx.annotation.OptIn(ExperimentalGetImage::class)
 @Composable
 private fun QrCamera(onResult: (String) -> Unit, onCancel: () -> Unit) {
     val context = LocalContext.current

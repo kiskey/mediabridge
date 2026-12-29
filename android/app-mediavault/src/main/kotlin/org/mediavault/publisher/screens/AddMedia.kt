@@ -283,7 +283,7 @@ fun AddMediaScreen(
                     enabled = !busy,
                     modifier = Modifier.heightIn(min = 48.dp).testTag("prepare_only_button"),
                     onClick = {
-                        val path = pickedPath ?: return@Button
+                        val path = pickedPath ?: return@OutlinedButton
                         busy = true
                         error = null
                         scope.launch(Dispatchers.IO) {
