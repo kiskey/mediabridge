@@ -80,6 +80,10 @@ fun tabularLabelSmall(): TextStyle =
     MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
 
 @Composable
+fun tabularLabelMedium(): TextStyle =
+    MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
+
+@Composable
 fun tabularBodyMedium(): TextStyle =
     MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum")
 

@@ -3,6 +3,7 @@ package org.mediavault.publisher
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.shared.ChecklistStep
+import org.mediavault.shared.MvException
 
 /**
  * Pure Kotlin helper for MediaVault's full `mv_meta::ExtractedMeta` model (P1.4),

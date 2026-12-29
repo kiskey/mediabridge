@@ -190,9 +190,12 @@ def main() -> int:
 
     # Check MediaVault & StreamBridge never write invalid provenance "user" or unbounded readBytes()
     bad_prov_re = re.compile(r'provenance["\']?\s*[:,]\s*["\']user["\']')
+    mv_theme_src = (ROOT / "android/shared/src/main/kotlin/org/mediavault/shared/MvTheme.kt").read_text(encoding="utf-8")
+    theme_tabular_funs = set(re.findall(r"fun\s+(tabular\w+)\s*\(", mv_theme_src))
     for kt in list(MV_SRC.rglob("*.kt")) + list(SB_SRC.rglob("*.kt")):
         rel = kt.relative_to(ROOT)
-        for lineno, line in enumerate(kt.read_text(encoding="utf-8").splitlines(), 1):
+        txt = kt.read_text(encoding="utf-8")
+        for lineno, line in enumerate(txt.splitlines(), 1):
             stripped = line.strip()
             if stripped.startswith("//") or stripped.startswith("*") or stripped.startswith("/*"):
                 continue
@@ -200,6 +203,19 @@ def main() -> int:
                 errors.append(f"[META] Invalid provenance 'user' (expected publisher_confirmed) in {rel}:{lineno}")
             if ".readBytes()" in line:
                 errors.append(f"[MEM] Unbounded .readBytes() in {rel}:{lineno}; use readBoundedBytes()")
+            for m in re.finditer(r"\b(tabular\w+)\b", line):
+                if m.group(1) not in theme_tabular_funs:
+                    errors.append(f"[THEME] Unresolved {m.group(1)}() in {rel}:{lineno}")
+        # Verify MvException / ChecklistStep are imported when referenced
+        imports = set(re.findall(r"^\s*import\s+([A-Za-z0-9_.*]+)", txt, re.M))
+        if "org.mediavault.shared.*" not in imports:
+            body = "\n".join(
+                l for l in txt.splitlines()
+                if not l.strip().startswith(("import ", "package ", "//", "*"))
+            )
+            for sym in ("MvException", "ChecklistStep", "ConfigSecretCodec", "DoctorClassifier", "CheckSeverity"):
+                if re.search(rf"\b{sym}\b", body) and f"org.mediavault.shared.{sym}" not in imports:
+                    errors.append(f"[IMPORT] Missing import org.mediavault.shared.{sym} in {rel}")
 
     if errors:
         print("\nSTATIC CHECK FAILED:")
