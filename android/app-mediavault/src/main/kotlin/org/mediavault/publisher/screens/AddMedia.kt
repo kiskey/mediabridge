@@ -429,6 +429,13 @@ fun AddMediaScreen(
                     modifier = Modifier.heightIn(min = 48.dp).testTag("toggle_more_meta"),
                 ) { Text(if (showMoreMeta) "Fewer details" else "More details (Video / Audio / ID)") }
 
+                // audit §2.7: disclose exactly which context the AI preview sends
+                Text(
+                    "AI preview uses the filename only (never folder names or file contents). " +
+                        "If 'Send folder name' is enabled in Settings, the folder is included during staging, not here.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 TextButton(
                     enabled = !busy,
                     modifier = Modifier.heightIn(min = 48.dp).testTag("ai_enrich_button"),
@@ -440,6 +447,11 @@ fun AddMediaScreen(
                         aiConfigActionNote = null
                         scope.launch(Dispatchers.IO) {
                             try {
+                                // audit §2.7: the SAF single-file flow has no parent
+                                // folder available — this preview is FILENAME-ONLY
+                                // by design (disclosed in the UI below). The
+                                // staging path still applies send_folder_name from
+                                // the real folder via the Rust pipeline fallback.
                                 val res = ffi { core.aiExtract(activeName.orEmpty(), "", "") }
                                 withContext(Dispatchers.Main) {
                                     busy = false
@@ -490,17 +502,16 @@ fun AddMediaScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            if (evidenceRows.isNotEmpty()) {
-                                evidenceRows.forEach { er ->
-                                    Text(
-                                        "${er.section} · ${er.label}: ${er.value}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
-                            } else {
-                                form.aiExtras.forEach { line ->
-                                    Text(line, style = MaterialTheme.typography.bodySmall)
-                                }
+                            // audit §2.9: render BOTH the structured evidence and the
+                            // extras lines — never hide one behind the other.
+                            evidenceRows.forEach { er ->
+                                Text(
+                                    "${er.section} · ${er.label}: ${er.value}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            form.aiExtras.forEach { line ->
+                                Text(line, style = MaterialTheme.typography.bodySmall)
                             }
                             if (!form.aiRawJson.isNullOrBlank()) {
                                 TextButton(

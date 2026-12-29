@@ -192,6 +192,15 @@ internal fun appendTitlesPage(
     return out
 }
 
+/** audit §4.2: map the UI sort to the Rust server-side ORDER BY key. */
+internal fun sortWire(sort: SbLibrarySort): String = when (sort) {
+    SbLibrarySort.YEAR -> "year"
+    SbLibrarySort.QUALITY -> "quality"
+    SbLibrarySort.SIZE -> "size"
+    SbLibrarySort.PUBLISHER -> "publisher"
+    else -> "title"
+}
+
 internal fun sortCatalogTitles(
     titles: List<org.mediavault.shared.SbCatalogTitle>,
     sort: SbLibrarySort,
@@ -246,8 +255,13 @@ class SbLibraryViewModel : ViewModel() {
         reloadLocal(core, append = false)
     }
 
-    fun setSort(sort: SbLibrarySort) {
+    fun setSort(core: SbAndroidCore, sort: SbLibrarySort) {
+        // audit §4.2: the sort must be applied by RUST before pagination — a
+        // Kotlin-side sort of the loaded subset cannot be globally correct.
+        // Keep the local re-sort as an instant preview; the reload re-queries
+        // with the sort parameter for the authoritative global order.
         _uiState.update { it.copy(sort = sort, titles = sortCatalogTitles(it.titles, sort)) }
+        reloadLocal(core, append = false)
     }
 
     fun toggleSearch(core: SbAndroidCore) {
@@ -316,12 +330,12 @@ class SbLibraryViewModel : ViewModel() {
         reloadJob = viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(loading = true, searchTooShort = false, error = null) }
             try {
-                val page = ffi { core.catalogTitlesPage(kindAtRequest, targetSkip, q) }
+                val page = ffi { core.catalogTitlesPage(kindAtRequest, targetSkip, q, sortWire(sortAtRequest)) }
                 if (gen == reloadGen) {
                     _uiState.update { cur ->
                         val merged = if (append) appendTitlesPage(cur.titles, page.rows) else page.rows
                         cur.copy(
-                            titles = sortCatalogTitles(merged, sortAtRequest),
+                            titles = merged,
                             skip = (targetSkip + page.rows.size.toLong()),
                             hasMore = page.hasMore,
                             totalMatching = page.totalMatching,

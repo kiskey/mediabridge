@@ -231,7 +231,7 @@ fun LibraryScreen(
                     SbLibrarySort.entries.forEach { sortOption ->
                         FilterChip(
                             selected = state.sort == sortOption,
-                            onClick = { viewModel.setSort(sortOption) },
+                            onClick = { viewModel.setSort(core, sortOption) },
                             label = { Text("Sort: ${sortOption.label}") },
                             modifier = Modifier.heightIn(min = 48.dp).testTag("library_sort_${sortOption.name.lowercase()}"),
                         )
@@ -308,7 +308,7 @@ fun LibraryScreen(
                                 if (t.kind == "series") append("${t.episodeCount} episode(s) • ")
                                 append("from ${t.publisherCount} publisher(s)")
                                 if (t.releaseCount > 1) append(" • ${t.releaseCount} copy(s)")
-                                if (t.totalSize > 0L) append(" • ${formatBytes(t.totalSize)}")
+                                if (t.totalSize > 0L) append(" • ${formatBytes(t.totalSize)} combined")
                             }
                             Card(
                                 onClick = {
@@ -467,7 +467,13 @@ fun LibraryScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                         if (t.totalSize > 0L) {
-                                            Text(formatBytes(t.totalSize), style = tabularBodySmall())
+                                            // audit §4.7: label the aggregate so a
+                                            // multi-copy title's storage is not read
+                                            // as a single media file's size.
+                                            Text(
+                                                "Combined copy storage: ${formatBytes(t.totalSize)}",
+                                                style = tabularBodySmall(),
+                                            )
                                         }
                                     }
                                 }

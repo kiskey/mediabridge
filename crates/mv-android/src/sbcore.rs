@@ -1500,7 +1500,7 @@ impl StreamBridgeCore {
     /// Follow-up2 audit §5 P1.1/P1.2 / 30.4: title-centric Library page.
     /// Delegates to `catalog_titles_page` with an empty search query.
     pub fn catalog_titles(&self, kind: &str, skip: usize) -> FfiResult<Vec<CatalogTitleDto>> {
-        Ok(self.catalog_titles_page(kind, skip, "")?.rows)
+        Ok(self.catalog_titles_page(kind, skip, "", "title")?.rows)
     }
 
     /// 30.4 audit: paged, kind-aware title catalog query with:
@@ -1516,14 +1516,60 @@ impl StreamBridgeCore {
         kind: &str,
         skip: usize,
         query: &str,
+        sort: &str,
     ) -> FfiResult<CatalogTitlePageDto> {
         let conn = self.conn()?;
         let page_limit: usize = 100;
         let q_trim = query.trim().to_lowercase();
         let has_query = !q_trim.is_empty();
         let q_like = format!("%{q_trim}%");
+        // audit §4.3: search must use the FTS index (aliases/filenames/ids),
+        // not only title substrings — resolve matching title_ids first, then
+        // aggregate them with the SAME title-level query/counts.
+        let mut fts_title_ids: Vec<String> = Vec::new();
+        if has_query {
+            match mv_store::search(&conn, &SearchQuery::Text(q_trim.clone()), 500, 0) {
+                Ok(rows) => {
+                    for r in rows {
+                        if r.kind == kind && !fts_title_ids.contains(&r.title_id) {
+                            fts_title_ids.push(r.title_id.clone());
+                        }
+                    }
+                }
+                Err(_) => { /* FTS unavailable → fall back to substring filter */ }
+            }
+        }
+        let fts_active = has_query && !fts_title_ids.is_empty();
+        let _ = q_like; // retained fallback filter below when FTS yields nothing
 
-        let total_matching: i64 = if has_query {
+        // audit §4.2: the selected sort must be applied by RUST in SQL BEFORE
+        // pagination — Kotlin-side sorting of a loaded subset cannot be
+        // globally correct. Deterministic tie-breaker: title_id.
+        let order_clause = match sort.trim().to_lowercase().as_str() {
+            "year" => "ORDER BY (SELECT c1.year FROM catalog_entry c1 WHERE c1.title_id = ce.title_id AND c1.status='active' AND c1.kind=?1 AND c1.year IS NOT NULL ORDER BY c1.season IS NOT NULL, c1.season, c1.episode, c1.release_id LIMIT 1) DESC,                        (SELECT c0.primary_title FROM catalog_entry c0 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, ce.title_id".to_string(),
+            "quality" => "ORDER BY MAX(CASE WHEN ce.hdr IS NOT NULL AND TRIM(ce.hdr) != '' THEN 1 ELSE 0 END) DESC,                        COALESCE((SELECT c2.resolution FROM catalog_entry c2 WHERE c2.title_id = ce.title_id AND c2.status='active' AND c2.kind=?1 AND c2.resolution IS NOT NULL AND TRIM(c2.resolution) != '' ORDER BY CASE WHEN LOWER(c2.resolution) LIKE '%4320%' OR LOWER(c2.resolution) LIKE '%8k%' THEN 80 WHEN LOWER(c2.resolution) LIKE '%2160%' OR LOWER(c2.resolution) LIKE '%4k%' OR LOWER(c2.resolution) LIKE '%uhd%' THEN 70 WHEN LOWER(c2.resolution) LIKE '%1440%' OR LOWER(c2.resolution) LIKE '%2k%' THEN 60 WHEN LOWER(c2.resolution) LIKE '%1080%' OR LOWER(c2.resolution) LIKE '%fhd%' THEN 50 WHEN LOWER(c2.resolution) LIKE '%720%' OR LOWER(c2.resolution) LIKE '%hd%' THEN 40 ELSE 0 END DESC, c2.size DESC LIMIT 1), '') DESC,                        (SELECT c0.primary_title FROM catalog_entry c0 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, ce.title_id".to_string(),
+            "size" => "ORDER BY COALESCE(SUM(ce.size), 0) DESC,                        (SELECT c0.primary_title FROM catalog_entry c0 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, ce.title_id".to_string(),
+            "publisher" => "ORDER BY COUNT(DISTINCT ce.publisher_id) DESC,                        (SELECT c0.primary_title FROM catalog_entry c0 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, ce.title_id".to_string(),
+            _ => format!(
+                "ORDER BY (SELECT c0.primary_title FROM catalog_entry c0 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, ce.title_id"
+            ),
+        };
+
+        let total_matching: i64 = if fts_active {
+            // authoritative FTS-resolved count
+            let placeholders = fts_title_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            conn.query_row(
+                &format!(
+                    "SELECT COUNT(DISTINCT title_id) FROM catalog_entry \
+                     WHERE status='active' AND kind=?1 AND title_id IN ({placeholders})"
+                ),
+                rusqlite::params_from_iter(
+                    std::iter::once(&kind as &dyn rusqlite::ToSql)
+                        .chain(fts_title_ids.iter().map(|t| t as &dyn rusqlite::ToSql)),
+                ),
+                |r| r.get(0),
+            )?
+        } else if has_query {
             conn.query_row(
                 "SELECT COUNT(DISTINCT title_id) FROM catalog_entry \
                  WHERE status='active' AND kind=?1 AND LOWER(COALESCE(primary_title, '')) LIKE ?2",
@@ -1539,10 +1585,21 @@ impl StreamBridgeCore {
             )?
         };
 
-        let filter_clause = if has_query {
-            "AND title_id IN (SELECT title_id FROM catalog_entry WHERE status='active' AND kind=?1 AND LOWER(COALESCE(primary_title, '')) LIKE ?4)"
+        let (filter_clause, filter_params): (String, Vec<String>) = if fts_active {
+            // explicit ?N (N starts at 4 — ?1 kind, ?2 limit, ?3 offset): SQLite
+            // numbered params bind by number, so anonymous `?` in the WHERE
+            // text would collide with LIMIT ?2 OFFSET ?3.
+            let placeholders = fts_title_ids
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("?{}", i + 4))
+                .collect::<Vec<_>>()
+                .join(",");
+            (format!("AND ce.title_id IN ({placeholders})"), fts_title_ids.clone())
+        } else if has_query {
+            ("AND title_id IN (SELECT title_id FROM catalog_entry WHERE status='active' AND kind=?1 AND LOWER(COALESCE(primary_title, '')) LIKE ?4)".to_string(), Vec::new())
         } else {
-            ""
+            (String::new(), Vec::new())
         };
         let sql = format!(
             "SELECT \
@@ -1575,11 +1632,7 @@ impl StreamBridgeCore {
              FROM catalog_entry ce \
              WHERE ce.status='active' AND ce.kind=?1 {filter_clause} \
              GROUP BY ce.title_id \
-             ORDER BY \
-                (SELECT c0.primary_title FROM catalog_entry c0 \
-                 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 \
-                 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, \
-                ce.title_id \
+             {order_clause} \
              LIMIT ?2 OFFSET ?3"
         );
         struct Agg {
@@ -1607,21 +1660,25 @@ impl StreamBridgeCore {
                 is_hdr: r.get::<_, i64>(8)? != 0,
             })
         };
-        let mut aggs: Vec<Agg> = if has_query {
-            st.query_map(
-                rusqlite::params![kind, page_limit as i64, skip as i64, q_like],
-                map_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?
-        } else {
-            st.query_map(
-                rusqlite::params![kind, page_limit as i64, skip as i64],
-                map_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?
-        };
+        // parameter order: kind (?1), limit (?2), offset (?3), then the search
+        // filter (?4 = LIKE fallback or the FTS title-id list)
+        let limit_i = page_limit as i64;
+        let skip_i = skip as i64;
+        let mut dyn_params: Vec<&dyn rusqlite::ToSql> = vec![&kind, &limit_i, &skip_i];
+        if fts_active {
+            for t in &fts_title_ids {
+                dyn_params.push(t);
+            }
+        } else if has_query {
+            dyn_params.push(&q_like);
+        }
+        let mut aggs: Vec<Agg> = st
+            .query_map(dyn_params.as_slice(), map_row)?
+            .collect::<Result<Vec<_>, _>>()?;
 
-        // Bounded poster hydration: at most ONE manifest envelope per title_id.
+        // Bounded poster hydration (audit §6.2): keep up to 3 envelopes per
+        // title and pick the FIRST one that actually carries a poster — the
+        // newest envelope alone may lack artwork an older one has.
         let title_ids: Vec<String> = aggs.iter().map(|a| a.title_id.clone()).collect();
         let mut posters: std::collections::HashMap<String, String> = Default::default();
         if !title_ids.is_empty() {
@@ -1633,7 +1690,7 @@ impl StreamBridgeCore {
                     FROM manifest_cache mc \
                     JOIN catalog_entry ce ON ce.manifest_hash = mc.manifest_hash \
                     WHERE ce.status='active' AND ce.title_id IN ({placeholders}) \
-                 ) WHERE rn = 1",
+                 ) WHERE rn <= 3",
             ))?;
             let params: Vec<&dyn rusqlite::ToSql> =
                 title_ids.iter().map(|t| t as &dyn rusqlite::ToSql).collect();
@@ -1643,6 +1700,9 @@ impl StreamBridgeCore {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             for (tid, envelope) in rows {
+                if posters.contains_key(&tid) {
+                    continue;
+                }
                 if let Ok(m) = serde_json::from_slice::<Manifest>(&envelope) {
                     if let Some(p) = m.title.poster_url {
                         posters.insert(tid, p);

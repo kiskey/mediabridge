@@ -1559,7 +1559,18 @@ pub fn ai_extract_cached(
     folder: &str,
     hints: &str,
 ) -> Result<Option<mv_meta::ai::AiMeta>> {
-    let key = mv_meta::ai::cache_key(name, folder, &cfg.ai.model, hints);
+    // audit §2.6: effective-request cache key (provider/route/context/folder
+    // only when transmitted)
+    let key = mv_meta::ai::cache_key(
+        name,
+        folder,
+        &cfg.ai.model,
+        hints,
+        &cfg.ai.provider,
+        &cfg.ai.base_url,
+        &cfg.ai.extra_context,
+        cfg.ai.send_folder_name,
+    );
     let conn = mv_store::open(&data_dir.join("mediavault.db"))?;
     if cfg.ai.cache_days > 0 {
         if let Ok(json) = conn.query_row(

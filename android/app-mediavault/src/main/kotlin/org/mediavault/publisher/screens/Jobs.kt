@@ -470,7 +470,17 @@ fun JobDetailScreen(
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("job_cancel_retry_button"),
                         onClick = {
                             scope.launch(Dispatchers.IO) {
-                                runCatching { ffi { core.jobRetry(releaseId) } }
+                                // audit §3.6: a FAILED reset is a hard stop — never
+                                // start the service with unchanged failed/paused rows.
+                                val reset = runCatching { ffi { core.jobRetry(releaseId) } }
+                                if (reset.isFailure) {
+                                    withContext(Dispatchers.Main) {
+                                        error = (reset.exceptionOrNull() as? MvException) ?: MvException(
+                                            """{"domain":"mv","code":"E_RETRY","kind":"runtime","detail":"Resetting the failed objects failed — the service was NOT started.","retriable":true}"""
+                                        )
+                                    }
+                                    return@launch
+                                }
                                 triggerServiceStart()
                             }
                         },

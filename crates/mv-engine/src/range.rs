@@ -349,11 +349,31 @@ impl RangeSource {
             // subscribed follower ALWAYS receives the message.
             // v3.8 §T: one duplicate download suppressed.
             self.stats.coalesced_followers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return match rx.recv().await {
-                Ok(shared) => shared.as_ref().clone(),
-                Err(_) => {
-                    // Lagged/closed (cannot happen with one send per fetch,
-                    // but never fail a viewer for it): retry once as leader.
+            // 30.6 ROOT-CAUSE FIX (Android "downloaded 1 MB / served 0 B /
+            // Source error after minutes of nothing"): if the LEADER future is
+            // dropped before completing (client disconnect → axum drops the
+            // body stream → the engine's buffered fetch futures die at their
+            // await points), its deregistration never runs. The stale
+            // `inflight` entry holds the broadcast SENDER, so the channel
+            // NEVER closes and every later fetch of this record became a
+            // follower waiting on a message that can never arrive — the record
+            // was poisoned until process restart, and the player hung forever.
+            // A follower therefore waits only up to the leader's own worst
+            // case (download timeout + slack); on expiry it removes the dead
+            // entry and retries as a REAL leader.
+            let follower_wait = std::time::Duration::from_secs(
+                (self.cfg.download.timeout_seconds as u64 + 5).max(10),
+            );
+            return match tokio::time::timeout(follower_wait, rx.recv()).await {
+                Ok(Ok(shared)) => shared.as_ref().clone(),
+                _ => {
+                    // closed (leader sent+dropped) OR stale (leader died):
+                    // drop the entry — a live newer leader re-inserts its own —
+                    // then re-admit (this call becomes leader or follower of a
+                    // live generation).
+                    let mut m = self.inflight.lock().await;
+                    m.remove(&index);
+                    drop(m);
                     Box::pin(self.fetch_record(index, cancel)).await
                 }
             };
@@ -557,6 +577,7 @@ impl RangeSource {
         let workers = self.cfg.download.workers.clamp(1, 8);
         let this = self;
         let this_ewma = std::sync::Arc::clone(&this);
+        let this_stats = std::sync::Arc::clone(&this.stats);
         Box::pin(
             futures::stream::iter(i0..=i1)
                 .map(move |i| {
@@ -579,6 +600,13 @@ impl RangeSource {
                     } else {
                         pt.slice(lo..hi)
                     };
+                    // 30.6: bytes actually handed to the player — the
+                    // STREAMING path must count too (the diagnostics bundle
+                    // reported served=0 for stream playbacks because only the
+                    // buffered path ever incremented this counter).
+                    this_stats
+                        .bytes_served
+                        .fetch_add(slice.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     // throughput diagnostics: same EWMA as the buffered path,
                     // updated once when the last record is yielded
                     if k as u64 == i1 - i0 && total > 0 {

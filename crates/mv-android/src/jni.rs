@@ -1365,10 +1365,15 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCatalogTitle
     cls: JObject<'local>,
     kind: JString<'local>,
     skip: jlong,
+    sort: JString<'local>,
 ) -> jstring {
     let k = to_rs(&mut env, &kind);
-    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.catalog_titles(&k, skip.max(0) as usize))
+    let so = to_rs(&mut env, &sort);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| {
+        core.catalog_titles_page(&k, skip.max(0) as usize, "", &so).map(|p| p.rows)
+    })
 }
+
 
 /// 30.4 audit: paged, kind-aware title catalog query with search + total_matching.
 #[no_mangle]
@@ -1378,11 +1383,13 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCatalogTitle
     kind: JString<'local>,
     skip: jlong,
     query: JString<'local>,
+    sort: JString<'local>,
 ) -> jstring {
     let k = to_rs(&mut env, &kind);
     let q = to_rs(&mut env, &query);
+    let so = to_rs(&mut env, &sort);
     sb_call!(&mut env, cls, |core: &StreamBridgeCore| {
-        core.catalog_titles_page(&k, skip.max(0) as usize, &q)
+        core.catalog_titles_page(&k, skip.max(0) as usize, &q, &so)
     })
 }
 

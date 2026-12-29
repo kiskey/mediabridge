@@ -369,15 +369,38 @@ pub fn normalize(raw: &serde_json::Value) -> AiMeta {
 }
 
 /// Cache key (§11.4.4): sha256(name ‖ folder ‖ model ‖ prompt_version ‖ hints).
-pub fn cache_key(name: &str, folder: &str, model: &str, hints: &str) -> String {
+/// audit §2.6: the cache key must reflect the EFFECTIVE request: provider,
+/// normalized base URL, model, prompt/schema version, filename, the folder
+/// ONLY when it is actually transmitted, extra context and the response
+/// format version. The API key is deliberately NOT part of the key.
+pub fn cache_key(
+    name: &str,
+    folder: &str,
+    model: &str,
+    hints: &str,
+    provider: &str,
+    base_url: &str,
+    extra_context: &str,
+    send_folder_name: bool,
+) -> String {
     let mut h = Sha256::new();
     h.update(name.as_bytes());
     h.update([0u8]);
-    h.update(folder.as_bytes());
+    if send_folder_name {
+        h.update(folder.as_bytes());
+    }
     h.update([0u8]);
     h.update(model.as_bytes());
     h.update([0u8]);
+    h.update(provider.as_bytes());
+    h.update([0u8]);
+    h.update(base_url.trim_end_matches('/').to_lowercase().as_bytes());
+    h.update([0u8]);
+    h.update(extra_context.as_bytes());
+    h.update([0u8]);
     h.update(PROMPT_VERSION.to_string().as_bytes());
+    h.update([0u8]);
+    h.update(b"respformat=json_object-v1");
     h.update([0u8]);
     h.update(hints.as_bytes());
     hex(&h.finalize())
@@ -449,16 +472,20 @@ pub async fn extract(
         return Ok(None);
     }
     if cfg.api_key.is_empty() {
-        return Err("ai.api_key missing".into());
+        return Err("E_AI_NO_KEY: ai.api_key missing".into());
     }
     if cfg.model.is_empty() {
-        return Err("ai.model missing (any OpenRouter model id; free tiers end in \":free\")".into());
+        return Err("E_AI_NO_MODEL: ai.model missing (any OpenRouter model id; free tiers end in \":free\")".into());
     }
+    // Follow-up2 30.7 audit §2.2: ask the router for a route that SUPPORTS our
+    // parameters (json_object response format) instead of silently routing to
+    // an endpoint that may ignore them.
     let body = serde_json::json!({
         "model": cfg.model,
         "temperature": 0,
-        "max_tokens": 1024,
+        "max_tokens": 2048,
         "response_format": {"type": "json_object"},
+        "provider": {"require_parameters": true},
         "messages": [
             {"role": "system", "content": system_prompt()},
             {"role": "user", "content": user_message(name, folder, &cfg.extra_context, hints)}
@@ -471,6 +498,7 @@ pub async fn extract(
         .map_err(|e| format!("http client: {e}"))?;
     let mut last_err = String::new();
     for attempt in 0..=cfg.max_retries {
+        // fresh request per attempt (audit §2.4)
         let resp = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", cfg.api_key))
@@ -480,68 +508,181 @@ pub async fn extract(
         match resp {
             Ok(r) => {
                 let status = r.status().as_u16();
-                let bytes = r.bytes().await.map_err(|e| format!("body read: {e}"))?;
-                if bytes.len() > 256 * 1024 {
-                    return Err("response exceeds 256 KiB cap".into());
-                }
+                let retry_after = r
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                // audit §2.4: read the body with a STREAMING size cap instead of
+                // buffering the whole body before checking the limit; a body
+                // read/decode failure is TRANSIENT and must be retried (the old
+                // code returned "body read: …" immediately, bypassing retries).
+                let bytes = match read_body_capped(r, 256 * 1024).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        last_err = format!("E_AI_BODY_READ: {e}");
+                        tokio::time::sleep(backoff(attempt, retry_after)).await;
+                        continue;
+                    }
+                };
                 if status >= 500 || status == 429 {
                     last_err = format!("status {status}");
-                    tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                    tokio::time::sleep(backoff(attempt, retry_after)).await;
                     continue;
                 }
                 if !(200..300).contains(&status) {
                     // client error: never retry
                     return Err(format!("openrouter status {status}: {}", String::from_utf8_lossy(&bytes).chars().take(200).collect::<String>()));
                 }
-                let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("response json: {e}"))?;
-                let content = doc
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .and_then(|c| c.get("message"))
+                // audit §2.3: parse the FULL response envelope — OpenRouter can
+                // return HTTP 200 with a top-level `error`, a per-choice `error`,
+                // or `finish_reason: "error"/"length"` instead of content.
+                let doc: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("E_AI_JSON_INVALID: response json: {e}"))?;
+                if let Some(err) = doc.get("error").filter(|e| !e.is_null()) {
+                    return Err(format!(
+                        "E_AI_PROVIDER_GENERATION: {}",
+                        provider_error_text(err)
+                    ));
+                }
+                let choice = doc.get("choices").and_then(|c| c.get(0));
+                if choice.is_none() {
+                    return Err(format!(
+                        "E_AI_PROVIDER_GENERATION: no choices in response; {}",
+                        provider_error_text(&doc)
+                    ));
+                }
+                let choice = choice.unwrap();
+                if let Some(err) = choice.get("error").filter(|e| !e.is_null()) {
+                    return Err(format!(
+                        "E_AI_PROVIDER_GENERATION: {}",
+                        provider_error_text(err)
+                    ));
+                }
+                let finish = choice.get("finish_reason").and_then(|f| f.as_str()).unwrap_or("");
+                if finish == "error" {
+                    return Err("E_AI_PROVIDER_GENERATION: finish_reason=error".into());
+                }
+                let truncated = finish == "length";
+                let content = choice
+                    .get("message")
                     .and_then(|m| m.get("content"))
                     .and_then(|c| c.as_str())
                     .unwrap_or("");
-                let raw = extract_json(content).ok_or_else(|| "no JSON object in model output".to_string())?;
+                if content.trim().is_empty() {
+                    return Err(if truncated {
+                        "E_AI_TRUNCATED: finish_reason=length and no content — raise the token budget or use a structured-output model".into()
+                    } else {
+                        "E_AI_EMPTY_CONTENT: choice content empty/null".into()
+                    });
+                }
+                let raw = match extract_json(content) {
+                    Some(v) => v,
+                    None => {
+                        return Err(if truncated {
+                            "E_AI_TRUNCATED: finish_reason=length; partial JSON — raise the token budget".into()
+                        } else {
+                            "E_AI_JSON_INVALID: no JSON object in model output (prose/fence/malformed)".into()
+                        })
+                    }
+                };
                 let meta = normalize(&raw);
                 if meta.title.primary_title.is_none()
                     && meta.release.video.is_empty()
                     && meta.release.audio.is_empty()
                     && meta.title.external_ids.is_empty()
                 {
-                    return Err("model output contained no usable metadata".into());
+                    return Err("E_AI_SCHEMA_INVALID: model output contained no usable metadata".into());
                 }
                 return Ok(Some(meta));
             }
             Err(e) => {
                 last_err = format!("{e}");
-                tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                tokio::time::sleep(backoff(attempt, None)).await;
             }
         }
     }
     Err(format!("openrouter request failed after retries: {last_err}"))
 }
 
-/// Review 3.0 §7.3: cheap provider connection test (`Ai ConfigTest` parity).
-/// Validates required configuration, then performs ONE authenticated request
-/// against `{base_url}/models` (no metadata generation, no retries beyond the
-/// configured request timeout).
+/// audit §2.4: stream the response body with a hard size cap (never allocate
+/// the whole body before checking the limit). Body read/decode errors surface
+/// as retriable failures.
+async fn read_body_capped(
+    resp: reqwest::Response,
+    cap: usize,
+) -> Result<bytes::Bytes, String> {
+    use futures_util::StreamExt;
+    let mut stream = resp.bytes_stream();
+    let mut out = bytes::BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("body read: {e}"))?;
+        if out.len() + chunk.len() > cap {
+            return Err("response exceeds 256 KiB cap".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out.freeze())
+}
+
+/// capped exponential backoff with jitter; honors Retry-After (seconds) when
+/// the provider sent one (audit §2.4/§9.8).
+fn backoff(attempt: u32, retry_after: Option<u64>) -> std::time::Duration {
+    let base = std::time::Duration::from_millis(500u64.saturating_mul(attempt as u64 + 1));
+    let d = retry_after
+        .map(|s| std::time::Duration::from_secs(s.min(60)))
+        .unwrap_or(base);
+    let jitter = std::time::Duration::from_millis(
+        (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_millis() as u64)
+            .unwrap_or(0))
+            % 250,
+    );
+    d + jitter
+}
+
+/// Render a provider error object (string or {code,message}) without leaking
+/// secrets — code + message only.
+fn provider_error_text(err: &serde_json::Value) -> String {
+    if let Some(s) = err.as_str() {
+        return s.chars().take(200).collect();
+    }
+    let code = err.get("code").and_then(|c| c.as_i64()).map(|c| c.to_string()).unwrap_or_default();
+    let msg = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("unknown provider error");
+    if code.is_empty() {
+        msg.chars().take(200).collect()
+    } else {
+        format!("code {code}: {}", msg.chars().take(200).collect::<String>())
+    }
+}
+
+/// audit §2.1: REAL provider probe — key/auth check against /models, then a
+/// low-token completion with the configured model in the SAME request shape
+/// as enrichment (json_object + require_parameters). A green /models alone
+/// proves nothing about "Enrich with AI". Returns a human-readable OK detail
+/// or a typed error (E_AI_*).
 pub async fn config_test(cfg: &AiConfig) -> Result<String, String> {
     if !cfg.enabled {
-        return Err("ai metadata is disabled (enable it in Settings → Metadata)".into());
+        return Err("E_AI_DISABLED: ai metadata is disabled (enable it in Settings → Metadata)".into());
     }
     if cfg.api_key.is_empty() {
-        return Err("ai.api_key missing".into());
+        return Err("E_AI_NO_KEY: ai.api_key missing".into());
     }
     if cfg.model.is_empty() {
-        return Err("ai.model missing".into());
+        return Err("E_AI_NO_MODEL: ai.model missing".into());
     }
-    let url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(cfg.request_timeout_seconds.min(30)))
+        .timeout(std::time::Duration::from_secs(cfg.request_timeout_seconds.min(60)))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
+    // 1) authentication / key reachability
+    let models_url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
     let resp = client
-        .get(&url)
+        .get(&models_url)
         .header("Authorization", format!("Bearer {}", cfg.api_key))
         .send()
         .await
@@ -555,12 +696,74 @@ pub async fn config_test(cfg: &AiConfig) -> Result<String, String> {
             .chars()
             .take(160)
             .collect::<String>();
-        return Err(format!("provider returned status {status}: {body}"));
+        return Err(format!("key check failed: provider returned status {status}: {body}"));
     }
-    Ok(format!("connected to {} (model {})", cfg.provider, cfg.model))
+    // 2) completion probe (low token budget, same request shape as enrich)
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "temperature": 0,
+        "max_tokens": 256,
+        "response_format": {"type": "json_object"},
+        "provider": {"require_parameters": true},
+        "messages": [
+            {"role": "system", "content": system_prompt()},
+            {"role": "user", "content": user_message("Movie.2024.1080p.WEB-DL.x264-GROUP.mkv", None, "", "")}
+        ]
+    });
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", cfg.api_key))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("completion request failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let bytes = read_body_capped(resp, 256 * 1024).await?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "completion check failed: provider returned status {status}: {}",
+            String::from_utf8_lossy(&bytes).chars().take(160).collect::<String>()
+        ));
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("E_AI_JSON_INVALID: completion response json: {e}"))?;
+    if let Some(err) = doc.get("error").filter(|e| !e.is_null()) {
+        return Err(format!("E_AI_PROVIDER_GENERATION: {}", provider_error_text(err)));
+    }
+    let choice = doc.get("choices").and_then(|c| c.get(0)).ok_or_else(|| {
+        format!("E_AI_PROVIDER_GENERATION: no choices; {}", provider_error_text(&doc))
+    })?;
+    if let Some(err) = choice.get("error").filter(|e| !e.is_null()) {
+        return Err(format!("E_AI_PROVIDER_GENERATION: {}", provider_error_text(err)));
+    }
+    let finish = choice.get("finish_reason").and_then(|f| f.as_str()).unwrap_or("");
+    let content = choice
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+    if content.trim().is_empty() {
+        return Err(if finish == "length" {
+            "E_AI_TRUNCATED: probe hit the token limit before any JSON".into()
+        } else {
+            "E_AI_EMPTY_CONTENT: probe returned no content".into()
+        });
+    }
+    let parsed = extract_json(content)
+        .ok_or_else(|| format!("E_AI_JSON_INVALID: probe output was not JSON (finish_reason={finish})"))?;
+    let meta = normalize(&parsed);
+    if meta.schema != AI_META_SCHEMA {
+        return Err("E_AI_SCHEMA_INVALID: probe output did not normalize into mv.ai-meta".into());
+    }
+    Ok(format!(
+        "key OK + completion OK on {} — JSON structured output supported (finish_reason={})",
+        cfg.model,
+        if finish.is_empty() { "stop" } else { finish }
+    ))
 }
 
-/// Fill gaps in the deterministic parse from the AI result (§11.4.4).
+/// Fill gaps in the deterministic parse/// Fill gaps in the deterministic parse from the AI result (§11.4.4).
 /// `override_mode` replaces parser values (publisher_confirmed still wins).
 /// Returns the fields that were applied (provenance list for audit).
 pub fn apply_to_extracted(
@@ -742,14 +945,23 @@ mod tests {
     }
 
     #[test]
-    fn cache_key_is_stable_and_input_sensitive() {
-        let k1 = cache_key("a.mkv", "Movies", "m1", "");
-        let k2 = cache_key("a.mkv", "Movies", "m1", "");
-        let k3 = cache_key("b.mkv", "Movies", "m1", "");
-        let k4 = cache_key("a.mkv", "Movies", "m2", "");
+    fn cache_key_reflects_effective_request() {
+        let k1 = cache_key("a.mkv", "Movies", "m1", "", "openrouter", "https://openrouter.ai/api/v1", "", true);
+        let k2 = cache_key("a.mkv", "Movies", "m1", "", "openrouter", "https://openrouter.ai/api/v1", "", true);
         assert_eq!(k1, k2);
+        let k3 = cache_key("b.mkv", "Movies", "m1", "", "openrouter", "https://openrouter.ai/api/v1", "", true);
         assert_ne!(k1, k3);
+        let k4 = cache_key("a.mkv", "Movies", "m2", "", "openrouter", "https://openrouter.ai/api/v1", "", true);
         assert_ne!(k1, k4);
+        let k_url = cache_key("a.mkv", "Movies", "m1", "", "openrouter", "https://other.api/v1", "", true);
+        assert_ne!(k1, k_url, "base_url change → cache miss");
+        let k_ctx = cache_key("a.mkv", "Movies", "m1", "", "openrouter", "https://openrouter.ai/api/v1", "extra", true);
+        assert_ne!(k1, k_ctx, "extra_context change → cache miss");
+        let nf1 = cache_key("a.mkv", "Movies", "m1", "", "openrouter", "https://openrouter.ai/api/v1", "", false);
+        let nf2 = cache_key("a.mkv", "OtherFolder", "m1", "", "openrouter", "https://openrouter.ai/api/v1", "", false);
+        assert_eq!(nf1, nf2, "folder is not part of the key when send_folder_name=false");
+        let sf = cache_key("a.mkv", "Movies", "m1", "", "openrouter", "https://openrouter.ai/api/v1", "", true);
+        assert_ne!(nf1, sf, "folder IS part of the key when transmitted");
     }
 
     #[test]

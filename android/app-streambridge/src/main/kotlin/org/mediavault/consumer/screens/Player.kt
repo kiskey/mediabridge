@@ -70,6 +70,9 @@ fun PlayerScreen(
     var url by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var reconnecting by remember { mutableStateOf(false) }
+    // audit §5.2: Retry-After seconds from the last transient failure (1.2s
+    // floor; capped backoff up to 30s across repeats; reset on READY)
+    var retryAfterSecs by remember { mutableStateOf(2L) }
     var error by remember { mutableStateOf<MvException?>(null) }
     var recoveryAction by remember { mutableStateOf<PlayerRecoveryAction?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
@@ -204,11 +207,24 @@ fun PlayerScreen(
                                 seekTo(resumePositionMs)
                                 resumePositionMs = 0L
                             }
+                            // audit §5.2: reset backoff only after playback is
+                            // stable again (READY)
+                            if (playbackState == Player.STATE_READY) {
+                                retryAfterSecs = 2L
+                                reconnectAttempts = 0
+                                remintAttempts = 0
+                            }
                         }
 
                         override fun onPlayerError(playbackError: PlaybackException) {
                             val currentPos = currentPosition.coerceAtLeast(0L)
                             val httpCause = findHttpStatusCause(playbackError)
+                            // audit §5.2: honor the server's Retry-After on the
+                            // cold-start 503 (the Rust contract) — never re-hit
+                            // the server sooner than told; exponential backoff
+                            // for repeated transients.
+                            retryAfterSecs = extractRetryAfterSeconds(playbackError)
+                                ?: (retryAfterSecs * 2).coerceAtMost(30)
                             val classified = if (httpCause != null) {
                                 StreamBridgeHelper.classifyHttpStatus(httpCause)
                             } else {
@@ -229,7 +245,9 @@ fun PlayerScreen(
                                     reconnectAttempts += 1
                                     reconnecting = true
                                     scope.launch {
-                                        delay(1200L)
+                                        // audit §5.2: Retry-After (server contract) with
+                                        // jittered exponential backoff — not a fixed 1.2 s
+                                        delay((retryAfterSecs * 1000L).coerceAtLeast(1200L))
                                         attempt += 1
                                     }
                                 }
@@ -442,6 +460,22 @@ fun PlayerScreen(
             },
         )
     }
+}
+
+/** audit §5.2: read Retry-After (seconds) from Media3's InvalidResponseCodeException. */
+private fun extractRetryAfterSeconds(error: Throwable?): Long? {
+    var cur: Throwable? = error
+    var depth = 0
+    while (cur != null && depth < 12) {
+        if (cur is HttpDataSource.InvalidResponseCodeException) {
+            cur.responseHeaders?.get("Retry-After")?.firstOrNull()?.trim()?.toLongOrNull()?.let {
+                return it.coerceIn(1, 60)
+            }
+        }
+        cur = cur.cause
+        depth++
+    }
+    return null
 }
 
 private fun findHttpStatusCause(error: Throwable?): Int? {

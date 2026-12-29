@@ -290,6 +290,9 @@ pub async fn media_handler(core: Arc<dyn ServerCore>, method: Method, path_token
     {
         Ok(v) => v,
         Err(_elapsed) => {
+            // audit §5.4: cancelling here is REQUIRED — the dropped stream
+            // alone does not reliably abort workers that are mid-await.
+            cancel.cancel();
             tracing::warn!(
                 "media cold-start deadline exceeded at {start}+{length} (governor cooldown or slow first record)"
             );
@@ -302,8 +305,10 @@ pub async fn media_handler(core: Arc<dyn ServerCore>, method: Method, path_token
     let body = match first {
         // zero-length range (empty release): empty body, nothing to stream
         None => Body::empty(),
-        // cold-start failure before any byte was sent: clean 502
+        // cold-start failure before any byte was sent: clean 502 (audit §5.4:
+        // cancel the engine/Telegram workers explicitly)
         Some(Err(e)) => {
+            cancel.cancel();
             tracing::warn!("media read failed at {start}+{length}: {e}");
             return StatusCode::BAD_GATEWAY.into_response();
         }

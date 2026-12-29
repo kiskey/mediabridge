@@ -2080,6 +2080,8 @@ dependencies = [
 name = "mv-meta"
 version = "3.0.0"
 dependencies = [
+ "bytes",
+ "futures-util",
  "proptest",
  "reqwest",
  "serde",

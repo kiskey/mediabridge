@@ -1489,9 +1489,9 @@ impl MediaVaultCore {
                 COALESCE(r.status, 'staged'), \
                 COUNT(*), \
                 SUM(CASE WHEN n.state = 'verified' THEN 1 ELSE 0 END), \
-                SUM(CASE WHEN n.state IN ('uploading', 'running', 'in_progress') THEN 1 ELSE 0 END), \
-                SUM(CASE WHEN n.state IN ('failed', 'error') THEN 1 ELSE 0 END), \
-                SUM(CASE WHEN n.state NOT IN ('verified', 'uploading', 'running', 'in_progress', 'failed', 'error') THEN 1 ELSE 0 END), \
+                SUM(CASE WHEN n.state IN ('uploading', 'uploading_parts', 'running', 'in_progress') THEN 1 ELSE 0 END), \
+                SUM(CASE WHEN n.state IN ('failed', 'error', 'paused') THEN 1 ELSE 0 END), \
+                SUM(CASE WHEN n.state NOT IN ('verified', 'uploading', 'uploading_parts', 'running', 'in_progress', 'failed', 'error', 'paused') THEN 1 ELSE 0 END), \
                 MAX(CASE WHEN n.error IS NOT NULL AND n.error != '' THEN n.error ELSE NULL END), \
                 MAX(n.updated_at) \
              FROM normalized n \

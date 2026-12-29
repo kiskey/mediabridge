@@ -585,8 +585,8 @@ class SbAndroidCore(dataDir: String) {
     external fun nativeServeStatus(): String?
     external fun nativeStremioTest(): String?
     external fun nativeCatalogList(kind: String, skip: Long): String?
-    external fun nativeCatalogTitles(kind: String, skip: Long): String?
-    external fun nativeCatalogTitlesPage(kind: String, skip: Long, query: String): String?
+    external fun nativeCatalogTitles(kind: String, skip: Long, sort: String): String?
+    external fun nativeCatalogTitlesPage(kind: String, skip: Long, query: String, sort: String): String?
     external fun nativeCatalogSearch(q: String): String?
     external fun nativeTitleDetail(titleId: String): String?
     external fun nativeStreamUrl(kind: String, id: String): String?
@@ -787,13 +787,14 @@ class SbAndroidCore(dataDir: String) {
         reqStr("nativeCatalogList", nativeCatalogList(kind, skip))
 
     /** Follow-up2 audit §5 P1.1: one row per logical TITLE (Library cards). */
-    fun catalogTitles(kind: String, skip: Long = 0L): List<SbCatalogTitle> =
-        SbCatalogTitle.parseList(reqStr("nativeCatalogTitles", nativeCatalogTitles(kind, skip)))
+    /** audit §4.2: sort applied SERVER-SIDE (title|year|quality|size|publisher). */
+    fun catalogTitles(kind: String, skip: Long = 0L, sort: String = "title"): List<SbCatalogTitle> =
+        SbCatalogTitle.parseList(reqStr("nativeCatalogTitles", nativeCatalogTitles(kind, skip, sort)))
 
     /** 30.4 §6.3/§6.4: paged, kind-aware title browse & search with real aggregates. */
-    fun catalogTitlesPage(kind: String, skip: Long = 0L, query: String = ""): SbCatalogTitlePage =
+    fun catalogTitlesPage(kind: String, skip: Long = 0L, query: String = "", sort: String = "title"): SbCatalogTitlePage =
         SbCatalogTitlePage.parse(
-            reqStr("nativeCatalogTitlesPage", nativeCatalogTitlesPage(kind, skip, query)),
+            reqStr("nativeCatalogTitlesPage", nativeCatalogTitlesPage(kind, skip, query, sort)),
         )
     fun catalogSearch(q: String): String = reqStr("nativeCatalogSearch", nativeCatalogSearch(q))
     fun titleDetail(titleId: String): String = reqStr("nativeTitleDetail", nativeTitleDetail(titleId))

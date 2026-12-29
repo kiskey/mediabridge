@@ -923,18 +923,18 @@ fn sb_catalog_titles_page_ranks_resolution_hdr_distinct_eps_and_groups_detail() 
     seed("tt_s", "rl_s1e2_a", "pub_1", "Beta Show", "series", "1080p", None, Some(1), Some(2), 1600);
     drop(conn);
 
-    let mv_page = core.catalog_titles_page("movie", 0, "alpha").unwrap();
+    let mv_page = core.catalog_titles_page("movie", 0, "alpha", "title").unwrap();
     assert_eq!(mv_page.total_matching, 1);
     assert!(!mv_page.has_more);
     assert_eq!(mv_page.rows[0].best_resolution.as_deref(), Some("2160p"));
     assert!(mv_page.rows[0].is_hdr);
 
     // Kind-aware search must not leak series into movie results
-    let miss = core.catalog_titles_page("movie", 0, "beta").unwrap();
+    let miss = core.catalog_titles_page("movie", 0, "beta", "title").unwrap();
     assert_eq!(miss.total_matching, 0);
     assert!(miss.rows.is_empty());
 
-    let sr_page = core.catalog_titles_page("series", 0, "").unwrap();
+    let sr_page = core.catalog_titles_page("series", 0, "", "title").unwrap();
     assert_eq!(sr_page.rows[0].episode_count, 2, "duplicate publisher copies must not double-count episodes");
     assert!(sr_page.rows[0].is_hdr);
 
