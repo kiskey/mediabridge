@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">MediaVault</string>
-    <string name="onboarding_body">Publish your media to your own Telegram storage. Local encryption. You keep the keys.</string>
-    <string name="empty_library">Your shelf is empty. Add your first file.</string>
-    <string name="empty_channels">No channels yet. Add a public channel or a private invite to store your media.</string>
-    <string name="empty_jobs">No upload jobs.</string>
+    <string name="onboarding_body">Prepare and publish your media to your own Telegram storage. Media is encrypted locally before upload.</string>
+    <string name="empty_library">Your shelf is empty. Add your first file or folder to get started.</string>
+    <string name="empty_channels">No channels configured yet. Add a metadata channel and storage channels.</string>
+    <string name="empty_jobs">No upload jobs yet.</string>
 </resources>

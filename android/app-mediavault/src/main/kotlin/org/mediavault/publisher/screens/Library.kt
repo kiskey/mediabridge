@@ -10,6 +10,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,19 +19,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.core.MvAndroidCore
+import org.mediavault.publisher.MetaReviewHelper
+import org.mediavault.publisher.MvLibraryViewModel
 import org.mediavault.shared.*
 
 /**
- * MV-S6 Library (home): 2-column release grid, local search, status filters
- * matching core `status='active'`, manual "Publish catalog snapshot" (MV-20),
- * backup reminder banner (MV-S2), and Release Detail route (B-16).
+ * MV-S6 Library (home): adaptive grid (P2.9), optional list-detail pane on expanded
+ * widths (>=840dp), live setup checklist banner until complete (P1.10), backup reminder,
+ * and Release Detail view.
  */
 @Composable
 fun LibraryScreen(
@@ -38,164 +43,255 @@ fun LibraryScreen(
     onAddMedia: () -> Unit,
     onOpenRelease: (String) -> Unit,
     onOpenIdentity: () -> Unit,
+    onOpenTelegram: () -> Unit,
+    onOpenChannels: () -> Unit,
+    onOpenJob: (String) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
+    val vm: MvLibraryViewModel = viewModel(factory = MvLibraryViewModel.Factory(core))
+    val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    var releases by remember { mutableStateOf(listOf<JSONObject>()) }
-    var status by remember { mutableStateOf<JSONObject?>(null) }
-    var filter by remember { mutableStateOf("All") }
-    var query by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var infoLine by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<MvException?>(null) }
-    val backedUp = remember {
+    val backedUp = remember(state.hasIdentity, state.loading) {
         context.getSharedPreferences("mv_ui", Activity.MODE_PRIVATE)
             .getBoolean("identity_backed_up", false)
     }
+    var selectedReleaseId by remember { mutableStateOf<String?>(null) }
 
-    fun refresh() = scope.launch(Dispatchers.IO) {
-        try {
-            val arr = JSONArray(ffi { core.libraryList() })
-            val list = (0 until arr.length()).map { arr.getJSONObject(it) }
-            val st = JSONObject(ffi { core.catalogStatus() })
-            withContext(Dispatchers.Main) { releases = list; status = st }
-        } catch (e: MvException) {
-            withContext(Dispatchers.Main) { error = e }
-        }
+    val checklist = remember(
+        state.hasIdentity,
+        backedUp,
+        state.hasTelegram,
+        state.hasMetadataChannel,
+        state.hasStorageChannel,
+        state.hasConfirmedChannel,
+        state.releases.size,
+    ) {
+        MetaReviewHelper.buildSetupChecklist(
+            hasIdentity = state.hasIdentity,
+            backedUp = backedUp,
+            hasTelegram = state.hasTelegram,
+            hasMetadataChannel = state.hasMetadataChannel,
+            hasStorageChannel = state.hasStorageChannel,
+            hasConfirmedChannel = state.hasConfirmedChannel,
+            hasRelease = state.releases.isNotEmpty(),
+            onOpenIdentity = onOpenIdentity,
+            onOpenTelegram = onOpenTelegram,
+            onOpenChannels = onOpenChannels,
+            onOpenAddMedia = onAddMedia,
+        )
     }
+    val incompleteCount = checklist.count { !it.done }
 
-    LaunchedEffect(Unit) { refresh() }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val twoPane = maxWidth >= 840.dp
+        val gridCols = if (twoPane) GridCells.Adaptive(180.dp) else GridCells.Adaptive(160.dp)
 
-    Scaffold(
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = onAddMedia,
-                modifier = Modifier.testTag("add_media_fab"),
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "Add media")
-            }
-        },
-    ) { innerPadding ->
-        Column(Modifier.fillMaxSize().padding(innerPadding)) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Library", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-                status?.let {
-                    Text(
-                        "active ${it.optInt("active")} • staged ${it.optInt("staged")} • withdrawn ${it.optInt("withdrawn")}",
-                        style = MaterialTheme.typography.labelSmall,
-                    )
+        Scaffold(
+            floatingActionButton = {
+                FloatingActionButton(
+                    onClick = onAddMedia,
+                    modifier = Modifier.testTag("add_media_fab"),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "Add media")
                 }
-                IconButton(onClick = onOpenSettings, modifier = Modifier.testTag("library_settings_button")) {
-                    Icon(Icons.Default.Settings, contentDescription = "Settings")
-                }
-            }
-
-            if (!backedUp) {
-                Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    InfoBanner(
-                        text = "Back up your publisher ID so you never lose signing control.",
-                        tone = BannerTone.Warn,
-                        action = onOpenIdentity,
-                        actionText = "Back up",
-                    )
-                }
-            }
-
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                label = { Text("Search releases") },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .testTag("mv_library_search"),
-            )
-
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                listOf("All", "Active", "Staged", "Withdrawn").forEach { f ->
-                    FilterChip(filter == f, { filter = f }, label = { Text(f) })
-                }
-            }
-
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.End,
-            ) {
-                TextButton(
-                    enabled = !busy,
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("publish_snapshot_button"),
-                    onClick = {
-                        busy = true
-                        error = null
-                        scope.launch(Dispatchers.IO) {
-                            try {
-                                val msg = ffi { core.catalogSnapshot() }
-                                withContext(Dispatchers.Main) { busy = false; infoLine = msg }
-                            } catch (e: MvException) {
-                                withContext(Dispatchers.Main) { busy = false; error = e }
+            },
+        ) { innerPadding ->
+            Row(Modifier.fillMaxSize().padding(innerPadding)) {
+                Column(Modifier.weight(1f).fillMaxHeight()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Library", style = MaterialTheme.typography.headlineSmall)
+                            state.status?.let {
+                                Text(
+                                    "active ${it.optInt("active")} • staged ${it.optInt("staged")} • withdrawn ${it.optInt("withdrawn")}",
+                                    style = tabularLabelSmall(),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
-                    },
-                ) { Text("Publish catalog snapshot") }
-            }
+                        IconButton(
+                            onClick = { vm.refresh() },
+                            modifier = Modifier.testTag("mv_library_refresh_button"),
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh library")
+                        }
+                        IconButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier.testTag("library_settings_button"),
+                        ) {
+                            Icon(Icons.Default.Settings, contentDescription = "Settings")
+                        }
+                    }
 
-            infoLine?.let { Box(Modifier.padding(horizontal = 16.dp)) { InfoBanner(it, BannerTone.Ok) } }
-            error?.let { Box(Modifier.padding(horizontal = 16.dp)) { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { refresh() }) } }
+                    if (state.hasIdentity && !backedUp) {
+                        Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                            InfoBanner(
+                                text = "Back up your publisher ID so you never lose signing control.",
+                                tone = BannerTone.Warn,
+                                action = onOpenIdentity,
+                                actionText = "Back up",
+                            )
+                        }
+                    }
 
-            val visible = releases.filter { r ->
-                val st = r.optString("status")
-                val matchesFilter = when (filter) {
-                    "All" -> true
-                    "Active" -> st == "active" || st == "published"
-                    "Staged" -> st == "staged" || st == "publishing"
-                    "Withdrawn" -> st == "withdrawn"
-                    else -> true
-                }
-                val q = query.trim()
-                val matchesQuery = q.isEmpty() ||
-                    r.optString("title").contains(q, ignoreCase = true) ||
-                    r.optString("release_id").contains(q, ignoreCase = true)
-                matchesFilter && matchesQuery
-            }
-
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(16.dp),
-            ) {
-                items(visible) { r ->
-                    val rid = r.optString("release_id")
-                    Card(
-                        modifier = Modifier.padding(6.dp).testTag("release_card_$rid"),
-                        onClick = { onOpenRelease(rid) },
-                    ) {
-                        Column(Modifier.padding(12.dp)) {
-                            Text(r.optString("title"), style = MaterialTheme.typography.titleSmall, maxLines = 2)
-                            Text(formatBytes(r.optLong("file_size")), style = MaterialTheme.typography.bodySmall)
-                            Spacer(Modifier.height(6.dp))
-                            val chip = when (r.optString("status")) {
-                                "active", "published" -> "Published" to MvColors.StatusOk
-                                "publishing" -> "Publishing" to MvColors.StatusBusy
-                                "withdrawn" -> "Withdrawn" to MvColors.StatusFail
-                                else -> "Staged" to MvColors.StatusNeutral
+                    if (incompleteCount > 0 && !state.loading) {
+                        Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                            val nextAction = {
+                                when {
+                                    !state.hasIdentity -> onOpenIdentity()
+                                    !state.hasTelegram -> onOpenTelegram()
+                                    !state.hasStorageChannel || !state.hasMetadataChannel -> onOpenChannels()
+                                    else -> onAddMedia()
+                                }
                             }
-                            StatusChip(chip.first, chip.second)
+                            InfoBanner(
+                                text = "Setup progress: ${checklist.size - incompleteCount} of ${checklist.size} complete.",
+                                tone = BannerTone.Info,
+                                action = nextAction,
+                                actionText = "Next step",
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = state.query,
+                        onValueChange = { vm.setQuery(it) },
+                        label = { Text("Search releases") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .testTag("mv_library_search"),
+                    )
+
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf("All", "Active", "Staged", "Withdrawn").forEach { f ->
+                            FilterChip(
+                                selected = state.filter == f,
+                                onClick = { vm.setFilter(f) },
+                                label = { Text(f) },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            )
+                        }
+                    }
+
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(
+                            enabled = !state.busy,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("publish_snapshot_button"),
+                            onClick = { vm.publishSnapshot() },
+                        ) { Text(if (state.busy) "Publishing snapshot…" else "Publish catalog snapshot") }
+                    }
+
+                    state.infoLine?.let { Box(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) { InfoBanner(it, BannerTone.Ok) } }
+                    state.error?.let {
+                        Box(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
+                            ErrorCard(it.headline, it.detail, it.retriable, onRetry = { vm.refresh() })
+                        }
+                    }
+
+                    val visible = state.releases.filter { r ->
+                        val st = r.optString("status")
+                        val matchesFilter = when (state.filter) {
+                            "All" -> true
+                            "Active" -> st == "active" || st == "published"
+                            "Staged" -> st == "staged" || st == "publishing"
+                            "Withdrawn" -> st == "withdrawn"
+                            else -> true
+                        }
+                        val q = state.query.trim()
+                        val matchesQuery = q.isEmpty() ||
+                            r.optString("title").contains(q, ignoreCase = true) ||
+                            r.optString("release_id").contains(q, ignoreCase = true)
+                        matchesFilter && matchesQuery
+                    }
+
+                    if (state.loading && state.releases.isEmpty()) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            repeat(3) {
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    modifier = Modifier.fillMaxWidth().height(84.dp),
+                                ) {}
+                            }
+                        }
+                    } else {
+                        LazyVerticalGrid(
+                            columns = gridCols,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            items(visible, key = { it.optString("release_id") }) { r ->
+                                val rid = r.optString("release_id")
+                                Card(
+                                    modifier = Modifier.fillMaxWidth().testTag("release_card_$rid"),
+                                    onClick = {
+                                        if (twoPane) selectedReleaseId = rid else onOpenRelease(rid)
+                                    },
+                                ) {
+                                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            r.optString("title").ifBlank { rid },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            formatBytes(r.optLong("file_size")),
+                                            style = tabularBodySmall(),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        val chip = when (r.optString("status")) {
+                                            "active", "published" -> "Published" to MvColors.StatusOk
+                                            "publishing" -> "Publishing" to MvColors.StatusBusy
+                                            "withdrawn" -> "Withdrawn" to MvColors.StatusFail
+                                            else -> "Staged" to MvColors.StatusNeutral
+                                        }
+                                        StatusChip(chip.first, chip.second)
+                                    }
+                                }
+                            }
+                            if (visible.isEmpty()) {
+                                item(span = { GridItemSpan(maxLineSpan) }) {
+                                    EmptyState(
+                                        if (state.query.isNotBlank()) {
+                                            "No releases matching \"${state.query.trim()}\"."
+                                        } else {
+                                            "Your shelf is empty. Add your first file or folder to prepare a release."
+                                        },
+                                        actionText = if (state.query.isNotBlank()) "Clear search" else "Add media",
+                                        onAction = if (state.query.isNotBlank()) ({ vm.setQuery("") }) else onAddMedia,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-                if (visible.isEmpty()) {
-                    item(span = { GridItemSpan(2) }) {
-                        EmptyState("Your shelf is empty. Add your first file.", "Add media", onAddMedia)
+
+                if (twoPane && selectedReleaseId != null) {
+                    VerticalDivider()
+                    Box(Modifier.weight(1f).fillMaxHeight()) {
+                        ReleaseDetailScreen(
+                            core = core,
+                            releaseId = selectedReleaseId!!,
+                            onBack = { selectedReleaseId = null },
+                            onOpenJob = onOpenJob,
+                        )
                     }
                 }
             }
@@ -203,8 +299,7 @@ fun LibraryScreen(
     }
 }
 
-/** B-16: Release Detail screen — shows metadata/size/status and gates withdraw
- *  strictly to active/published releases with double confirmation (P5). */
+/** Release Detail screen with plain-language summary and double-confirmed withdraw. */
 @Composable
 fun ReleaseDetailScreen(
     core: MvAndroidCore,
@@ -215,7 +310,7 @@ fun ReleaseDetailScreen(
     val scope = rememberCoroutineScope()
     var detail by remember { mutableStateOf<JSONObject?>(null) }
     var error by remember { mutableStateOf<MvException?>(null) }
-    var withdrawStep by remember { mutableStateOf(0) } // 0 none, 1 first, 2 second
+    var withdrawStep by remember { mutableIntStateOf(0) }
     var doneLine by remember { mutableStateOf<String?>(null) }
 
     fun load() = scope.launch(Dispatchers.IO) {
@@ -260,12 +355,15 @@ fun ReleaseDetailScreen(
             )
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Release: ${d.optString("release_id")}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                    Text("File size: ${formatBytes(d.optLong("file_size"))}", style = MaterialTheme.typography.bodyMedium)
-                    Text("Encrypted size: ${formatBytes(d.optLong("encrypted_size"))}", style = MaterialTheme.typography.bodyMedium)
-                    Text("Records: ${d.optLong("record_count")} × ${formatBytes(d.optLong("record_size"))}", style = MaterialTheme.typography.bodySmall)
+                    Text("Release ID: ${d.optString("release_id")}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text("File size: ${formatBytes(d.optLong("file_size"))}", style = tabularBodyMedium())
+                    Text("Encrypted size: ${formatBytes(d.optLong("encrypted_size"))}", style = tabularBodyMedium())
+                    Text(
+                        "Sealed segments: ${d.optLong("record_count")} × ${formatBytes(d.optLong("record_size"))}",
+                        style = tabularBodySmall(),
+                    )
                     d.optString("original_filename").takeIf { it.isNotBlank() }?.let {
-                        Text("Source: $it", style = MaterialTheme.typography.bodySmall)
+                        Text("Source file: $it", style = MaterialTheme.typography.bodySmall)
                     }
                     d.optString("published_at").takeIf { it.isNotBlank() }?.let {
                         Text("Published: $it", style = MaterialTheme.typography.bodySmall)
@@ -297,14 +395,14 @@ fun ReleaseDetailScreen(
         ConfirmDialog(
             "Withdraw $title?",
             "Tombstones are final. This tells every follower to stop serving this release.",
-            "Withdraw",
+            "Continue",
             onConfirm = { withdrawStep = 2 },
             onDismiss = { withdrawStep = 0 },
         )
     } else if (withdrawStep == 2) {
         ConfirmDialog(
-            "Are you sure?",
-            "Withdraw $releaseId — this cannot be undone.",
+            "Confirm withdrawal of $releaseId",
+            "Withdrawals cannot be undone. Proceed with publishing a permanent tombstone?",
             "Withdraw now",
             onConfirm = {
                 withdrawStep = 0

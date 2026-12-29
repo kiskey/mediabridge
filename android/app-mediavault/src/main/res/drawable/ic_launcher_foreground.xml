@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shield-vault emblem with centered media play prism -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,23L78,33.5V54.5C78,69.8 67.6,83.2 54,87C40.4,83.2 30,69.8 30,54.5V33.5L54,23Z" />
+    <path
+        android:fillColor="#3F51B5"
+        android:pathData="M46,43.5L65.5,54.5L46,65.5Z" />
+</vector>

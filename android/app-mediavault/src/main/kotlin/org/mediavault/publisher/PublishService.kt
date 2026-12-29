@@ -14,40 +14,363 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import org.mediavault.core.MvAndroidCore
+import org.mediavault.shared.MvException
+import org.mediavault.shared.ffi
+import org.mediavault.shared.formatBytes
+
+enum class PublishPhase(val label: String) {
+    IDLE("Idle"),
+    PREPARING("Preparing upload"),
+    UPLOADING("Uploading"),
+    VERIFYING("Verifying & publishing catalog"),
+    DONE("Published"),
+    PAUSED_TIMEOUT("Paused by Android background time limit"),
+    CANCELLED("Cancelled"),
+    FAILED("Needs attention"),
+}
+
+data class PublishRuntimeState(
+    val activeReleaseId: String? = null,
+    val phase: PublishPhase = PublishPhase.IDLE,
+    val queuedReleaseIds: List<String> = emptyList(),
+    val pausedByTimeout: Boolean = false,
+    val lastCompletedReleaseId: String? = null,
+    val lastCompletedSummary: String? = null,
+    val lastError: MvException? = null,
+    val liveJobSnapshot: JSONObject? = null,
+    val bytesDone: Long = 0L,
+    val bytesTotal: Long = 0L,
+)
 
 /**
- * §K.3: MediaVault runs a foreground service ONLY while a publish job is active
- * (acceptance L2: no idle FGS). Supports live progress updates and completion
- * notification deep-linking to `mediavault://job/{releaseId}` (B-24, B-25).
- * Denial of POST_NOTIFICATIONS degrades silently to in-app progress (X2).
+ * Process-scoped coordinator tracking the service-owned publish job (P0.2 / P0.4).
+ * Screen composables and ViewModels observe [state] instead of launching uploads
+ * in transient UI scopes.
+ */
+object PublishCoordinator {
+    private val _state = MutableStateFlow(PublishRuntimeState())
+    val state: StateFlow<PublishRuntimeState> = _state.asStateFlow()
+
+    internal fun onStarting(releaseId: String) {
+        _state.update {
+            it.copy(
+                activeReleaseId = releaseId,
+                phase = PublishPhase.PREPARING,
+                pausedByTimeout = false,
+                lastError = null,
+            )
+        }
+    }
+
+    internal fun onQueued(releaseId: String) {
+        _state.update { st ->
+            if (st.activeReleaseId == releaseId || releaseId in st.queuedReleaseIds) st
+            else st.copy(queuedReleaseIds = st.queuedReleaseIds + releaseId)
+        }
+    }
+
+    internal fun onSnapshot(snapshot: JSONObject) {
+        val rid = snapshot.optString("release_id")
+        val stats = snapshot.optJSONObject("stats")
+        val enc = snapshot.optLong("encrypted_size", 0L)
+        val done = stats?.optLong("bytes_uploaded", 0L) ?: 0L
+        val jobs = snapshot.optJSONArray("jobs")
+        var allVerified = jobs != null && jobs.length() > 0
+        var anyActive = false
+        if (jobs != null) {
+            for (i in 0 until jobs.length()) {
+                val st = jobs.getJSONObject(i).optString("state")
+                if (st != "verified") allVerified = false
+                if (st == "uploading_parts") anyActive = true
+            }
+        }
+        val nextPhase = when {
+            allVerified -> PublishPhase.VERIFYING
+            anyActive || done > 0L -> PublishPhase.UPLOADING
+            else -> PublishPhase.PREPARING
+        }
+        _state.update { st ->
+            if (st.activeReleaseId != rid) st
+            else st.copy(
+                phase = nextPhase,
+                liveJobSnapshot = snapshot,
+                bytesDone = done,
+                bytesTotal = enc,
+            )
+        }
+    }
+
+    internal fun onDone(releaseId: String, summary: String, snapshot: JSONObject?) {
+        _state.update { st ->
+            st.copy(
+                activeReleaseId = null,
+                phase = PublishPhase.DONE,
+                lastCompletedReleaseId = releaseId,
+                lastCompletedSummary = summary,
+                liveJobSnapshot = snapshot ?: st.liveJobSnapshot,
+                lastError = null,
+                pausedByTimeout = false,
+            )
+        }
+    }
+
+    internal fun onCancelled(releaseId: String, snapshot: JSONObject?) {
+        _state.update { st ->
+            st.copy(
+                activeReleaseId = null,
+                phase = PublishPhase.CANCELLED,
+                queuedReleaseIds = st.queuedReleaseIds.filterNot { it == releaseId },
+                liveJobSnapshot = snapshot ?: st.liveJobSnapshot,
+            )
+        }
+    }
+
+    internal fun onTimeout(releaseId: String?) {
+        _state.update { st ->
+            st.copy(
+                activeReleaseId = null,
+                phase = PublishPhase.PAUSED_TIMEOUT,
+                pausedByTimeout = true,
+                lastCompletedSummary = releaseId?.let { "Paused by Android background time limit — open MediaVault to resume." },
+            )
+        }
+    }
+
+    internal fun onError(e: MvException) {
+        _state.update { st ->
+            st.copy(
+                activeReleaseId = null,
+                phase = PublishPhase.FAILED,
+                lastError = e,
+            )
+        }
+    }
+
+    internal fun popNextQueued(): String? {
+        val next = _state.value.queuedReleaseIds.firstOrNull() ?: return null
+        _state.update { it.copy(queuedReleaseIds = it.queuedReleaseIds.drop(1)) }
+        return next
+    }
+
+    fun clearBanner() {
+        _state.update {
+            it.copy(
+                lastError = null,
+                lastCompletedSummary = null,
+                pausedByTimeout = false,
+            )
+        }
+    }
+}
+
+/**
+ * Foreground service owning MediaVault publish execution (P0.2) and Android 15+
+ * `dataSync` timeout handling (P0.4). Runs strictly on demand when triggered by
+ * explicit user action (no idle FGS).
  */
 class PublishService : Service() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var activeUploadJob: Job? = null
+    private var currentReleaseId: String? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel(this)
-        val release = intent?.getStringExtra(EXTRA_RELEASE) ?: "release"
-        val done = intent?.getLongExtra(EXTRA_BYTES_DONE, -1L) ?: -1L
-        val total = intent?.getLongExtra(EXTRA_BYTES_TOTAL, -1L) ?: -1L
-        val statusText = intent?.getStringExtra(EXTRA_STATUS) ?: "Encrypting and uploading…"
-        val notification = buildNotification(this, release, statusText, done, total, ongoing = true)
-        val started = runCatching {
-            startForeground(NOTIFICATION_ID, notification)
-        }.isSuccess
-        if (!started) {
-            stopSelf()
+        val action = intent?.action ?: ACTION_RECONCILE
+        val releaseId = intent?.getStringExtra(EXTRA_RELEASE)?.takeIf { it.isNotBlank() }
+
+        when (action) {
+            ACTION_START -> {
+                val rid = releaseId ?: run {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                val notif = buildNotification(this, rid, "Preparing encrypted upload…", -1L, -1L, ongoing = true)
+                if (!runCatching { startForeground(NOTIFICATION_ID, notif) }.isSuccess) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                if (activeUploadJob?.isActive == true) {
+                    if (currentReleaseId != rid) {
+                        PublishCoordinator.onQueued(rid)
+                    }
+                    return START_NOT_STICKY
+                }
+                launchUpload(rid, startId)
+            }
+
+            ACTION_CANCEL -> {
+                val target = releaseId ?: currentReleaseId ?: PublishCoordinator.state.value.activeReleaseId
+                serviceScope.launch {
+                    val core = (application as MvApp).awaitCore()
+                    if (core != null && !target.isNullOrBlank()) {
+                        runCatching { ffi { core.jobCancel(target) } }
+                        val snap = runCatching { JSONObject(ffi { core.jobShow(target) }) }.getOrNull()
+                        PublishCoordinator.onCancelled(target, snap)
+                    }
+                    activeUploadJob?.cancel()
+                    stopForegroundCompat()
+                    stopSelf(startId)
+                }
+            }
+
+            ACTION_STOP_IF_IDLE -> {
+                if (activeUploadJob?.isActive != true) {
+                    stopForegroundCompat()
+                    stopSelf(startId)
+                }
+            }
+
+            else -> {
+                // Reconcile state with core if started cleanly without action
+                if (activeUploadJob?.isActive != true) {
+                    stopForegroundCompat()
+                    stopSelf(startId)
+                }
+            }
         }
         return START_NOT_STICKY
+    }
+
+    private fun launchUpload(rid: String, startId: Int) {
+        currentReleaseId = rid
+        PublishCoordinator.onStarting(rid)
+        activeUploadJob = serviceScope.launch {
+            val core = (application as MvApp).awaitCore()
+            if (core == null) {
+                PublishCoordinator.onError(
+                    (application as MvApp).initError ?: MvException(
+                        """{"domain":"mv","code":"E_INIT","kind":"runtime","detail":"Core engine not ready for publish.","retriable":true}"""
+                    )
+                )
+                stopForegroundCompat()
+                stopSelf(startId)
+                return@launch
+            }
+
+            val poller = launch {
+                while (isActive) {
+                    runCatching { JSONObject(core.jobShow(rid)) }.onSuccess { dto ->
+                        PublishCoordinator.onSnapshot(dto)
+                        val stats = dto.optJSONObject("stats")
+                        val totalBytes = dto.optLong("encrypted_size", 0L)
+                        val doneBytes = stats?.optLong("bytes_uploaded", 0L) ?: 0L
+                        val label = if (totalBytes > 0L) {
+                            "${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}"
+                        } else {
+                            "Uploading encrypted records…"
+                        }
+                        notifyProgress(this@PublishService, rid, label, doneBytes, totalBytes)
+                    }
+                    delay(1500L)
+                }
+            }
+
+            try {
+                ffi { core.publishStart(rid) }
+                poller.cancel()
+                val finalSnap = runCatching { JSONObject(ffi { core.jobShow(rid) }) }.getOrNull()
+                val summary = buildCompletionSummary(finalSnap)
+                PublishCoordinator.onDone(rid, summary, finalSnap)
+                postCompleteNotification(this@PublishService, rid, summary)
+            } catch (e: MvException) {
+                poller.cancel()
+                val latest = runCatching { JSONObject(ffi { core.jobShow(rid) }) }.getOrNull()
+                if (e.code == "CANCELLED" || PublishCoordinator.state.value.phase == PublishPhase.CANCELLED) {
+                    PublishCoordinator.onCancelled(rid, latest)
+                } else {
+                    PublishCoordinator.onError(e)
+                }
+            } finally {
+                val nextRid = PublishCoordinator.popNextQueued()
+                if (nextRid != null && PublishCoordinator.state.value.phase != PublishPhase.PAUSED_TIMEOUT) {
+                    launchUpload(nextRid, startId)
+                } else {
+                    currentReleaseId = null
+                    stopForegroundCompat()
+                    stopSelf(startId)
+                }
+            }
+        }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        val rid = currentReleaseId
+        PublishCoordinator.onTimeout(rid)
+        activeUploadJob?.cancel()
+        if (!rid.isNullOrBlank()) {
+            serviceScope.launch {
+                val core = (application as MvApp).core
+                if (core != null) {
+                    runCatching { ffi { core.jobCancel(rid) } }
+                }
+            }
+            postCompleteNotification(
+                this,
+                rid,
+                "Paused by Android background time limit — open MediaVault to resume.",
+            )
+        }
+        stopForegroundCompat()
+        stopSelf(startId)
+    }
+
+    override fun onDestroy() {
+        activeUploadJob?.cancel()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun stopForegroundCompat() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+    }
+
+    private fun buildCompletionSummary(snap: JSONObject?): String {
+        val stats = snap?.optJSONObject("stats")
+        val doneBytes = stats?.optLong("bytes_uploaded", 0L) ?: snap?.optLong("encrypted_size", 0L) ?: 0L
+        return if (doneBytes > 0L) {
+            "Uploaded ${formatBytes(doneBytes)}; catalog snapshot and discovery updated."
+        } else {
+            "Uploaded, verified, and catalog snapshot updated."
+        }
     }
 
     companion object {
         private const val CHANNEL = "publish"
         private const val NOTIFICATION_ID = 11
         private const val COMPLETION_ID = 12
+        const val ACTION_START = "org.mediavault.publisher.action.START_PUBLISH"
+        const val ACTION_CANCEL = "org.mediavault.publisher.action.CANCEL_PUBLISH"
+        const val ACTION_RECONCILE = "org.mediavault.publisher.action.RECONCILE"
+        const val ACTION_STOP_IF_IDLE = "org.mediavault.publisher.action.STOP_IF_IDLE"
         const val EXTRA_RELEASE = "release_id"
-        const val EXTRA_STATUS = "status_text"
-        const val EXTRA_BYTES_DONE = "bytes_done"
-        const val EXTRA_BYTES_TOTAL = "bytes_total"
+
+        fun canNotify(ctx: Context): Boolean =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
 
         private fun ensureChannel(ctx: Context) {
             val channel = NotificationChannel(
@@ -56,12 +379,6 @@ class PublishService : Service() {
                 NotificationManager.IMPORTANCE_LOW,
             )
             ctx.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        }
-
-        private fun canNotify(ctx: Context): Boolean {
-            return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
-                PackageManager.PERMISSION_GRANTED
         }
 
         private fun jobPendingIntent(ctx: Context, releaseId: String): PendingIntent {
@@ -87,7 +404,7 @@ class PublishService : Service() {
         ): Notification {
             val b = NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(if (ongoing) android.R.drawable.stat_sys_upload else android.R.drawable.stat_sys_upload_done)
-                .setContentTitle(if (ongoing) "Publishing $releaseId" else "Publish finished: $releaseId")
+                .setContentTitle(if (ongoing) "Publishing release" else "MediaVault publish update")
                 .setContentText(text)
                 .setContentIntent(jobPendingIntent(ctx, releaseId))
                 .setOngoing(ongoing)
@@ -103,30 +420,41 @@ class PublishService : Service() {
             return b.build()
         }
 
-        fun start(ctx: Context, releaseId: String) {
-            val i = Intent(ctx, PublishService::class.java).putExtra(EXTRA_RELEASE, releaseId)
+        private fun notifyProgress(ctx: Context, releaseId: String, text: String, done: Long, total: Long) {
+            if (!canNotify(ctx)) return
+            ensureChannel(ctx)
+            ctx.getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification(ctx, releaseId, text, done, total, ongoing = true))
+        }
+
+        private fun postCompleteNotification(ctx: Context, releaseId: String, text: String) {
+            if (!canNotify(ctx)) return
+            ensureChannel(ctx)
+            ctx.getSystemService(NotificationManager::class.java)
+                .notify(COMPLETION_ID, buildNotification(ctx, releaseId, text, 0, 0, ongoing = false))
+        }
+
+        fun startPublish(ctx: Context, releaseId: String) {
+            val i = Intent(ctx, PublishService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_RELEASE, releaseId)
             runCatching {
                 ContextCompat.startForegroundService(ctx, i)
             }
         }
 
-        fun updateProgress(ctx: Context, releaseId: String, text: String, done: Long, total: Long) {
-            if (!canNotify(ctx)) return
-            ensureChannel(ctx)
-            val nm = ctx.getSystemService(NotificationManager::class.java)
-            nm.notify(NOTIFICATION_ID, buildNotification(ctx, releaseId, text, done, total, ongoing = true))
+        fun cancelPublish(ctx: Context, releaseId: String) {
+            val i = Intent(ctx, PublishService::class.java)
+                .setAction(ACTION_CANCEL)
+                .putExtra(EXTRA_RELEASE, releaseId)
+            runCatching {
+                ctx.startService(i)
+            }
         }
 
-        fun postComplete(ctx: Context, releaseId: String, text: String) {
-            stop(ctx)
-            if (!canNotify(ctx)) return
-            ensureChannel(ctx)
-            val nm = ctx.getSystemService(NotificationManager::class.java)
-            nm.notify(COMPLETION_ID, buildNotification(ctx, releaseId, text, 0, 0, ongoing = false))
-        }
-
-        fun stop(ctx: Context) {
-            ctx.stopService(Intent(ctx, PublishService::class.java))
+        fun stopIfIdle(ctx: Context) {
+            val i = Intent(ctx, PublishService::class.java).setAction(ACTION_STOP_IF_IDLE)
+            runCatching { ctx.startService(i) }
         }
     }
 }

@@ -1,5 +1,6 @@
 package org.mediavault.consumer.screens
 
+import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -15,32 +16,37 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
+import org.mediavault.consumer.DiscoverViewModel
 import org.mediavault.consumer.R
+import org.mediavault.consumer.StreamBridgeHelper
 import org.mediavault.core.SbAndroidCore
 import org.mediavault.shared.*
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
+import java.text.DateFormat
+import java.util.Date
 
-private const val IMPORT_MAX_BYTES = 1_048_576 // 1 MiB cap per SB-S3 / C1
+private const val IMPORT_MAX_BYTES = 1_048_576 // 1 MiB cap per SB-S3 / P2.13
 private const val IMPORT_TIMEOUT_MS = 15_000
 
 /**
- * SB-S3 Add publisher (paste / QR / file / image-QR / URL sheet, verification
- * offline) and SB-S4 Publishers / Discovery ("Check now" = one merged cycle).
+ * SB-S3 Add publisher (paste / QR / bounded file / image-QR / URL sheet,
+ * restricted-catalog warning, Ed25519 offline verification) and
+ * SB-S4 Publishers / Discovery ("Check now" = one merged cycle with error isolation).
  * Zero channel/membership copy anywhere (§0.2, R1/R2).
  */
 @Composable
 fun ImportScreen(
     core: SbAndroidCore,
     initialPayload: String = "",
-    onDone: () -> Unit,
+    onImported: (displayName: String, publisherId: String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -48,7 +54,8 @@ fun ImportScreen(
     var urlInput by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<MvException?>(null) }
-    var successLine by remember { mutableStateOf<String?>(null) }
+
+    val preview = remember(paste) { StreamBridgeHelper.inspectImportPayload(paste) }
 
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -56,10 +63,11 @@ fun ImportScreen(
                 core = core,
                 scope = scope,
                 bytes = {
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: throw IllegalArgumentException("Could not open selected file.")
+                    context.contentResolver.openInputStream(uri)?.use {
+                        readBoundedBytes(it, IMPORT_MAX_BYTES)
+                    } ?: throw IllegalArgumentException("Could not open selected file.")
                 },
-                onSuccess = { line -> successLine = line; onDone() },
+                onSuccess = onImported,
                 onError = { error = it },
                 setBusy = { busy = it },
             )
@@ -76,7 +84,7 @@ fun ImportScreen(
                         ?: throw IllegalArgumentException("No QR code found in the selected image.")
                     decoded.toByteArray()
                 },
-                onSuccess = { line -> successLine = line; onDone() },
+                onSuccess = onImported,
                 onError = { error = it },
                 setBusy = { busy = it },
             )
@@ -88,7 +96,7 @@ fun ImportScreen(
                 core = core,
                 scope = scope,
                 bytes = { text.trim().toByteArray() },
-                onSuccess = { line -> successLine = line; onDone() },
+                onSuccess = onImported,
                 onError = { error = it },
                 setBusy = { busy = it },
             )
@@ -105,11 +113,21 @@ fun ImportScreen(
     ) {
         Text("Add publisher", style = MaterialTheme.typography.headlineSmall)
         Text(
-            "Paste the publisher code your publisher shared, scan their QR, pick a file, or fetch from a URL.",
+            "Paste the publisher code your publisher shared, scan their QR, pick an export file (max 1 MiB), or fetch from an HTTPS URL.",
             style = MaterialTheme.typography.bodyMedium,
+        )
+        InfoBanner(
+            "StreamBridge verifies the publisher's Ed25519 signature locally on this device before adding them.",
+            BannerTone.Info,
         )
         if (initialPayload.isNotBlank()) {
             InfoBanner("Loaded a publisher code from a link. Review and tap Import.", BannerTone.Info)
+        }
+        if (preview.looksRestricted) {
+            InfoBanner(
+                "Restricted catalogs require secret provisioning not yet supported in StreamBridge.",
+                BannerTone.Warn,
+            )
         }
         OutlinedTextField(
             value = paste,
@@ -127,14 +145,14 @@ fun ImportScreen(
                     core = core,
                     scope = scope,
                     bytes = { paste.trim().toByteArray() },
-                    onSuccess = { line -> successLine = line; onDone() },
+                    onSuccess = onImported,
                     onError = { error = it },
                     setBusy = { busy = it },
                 )
             },
             modifier = Modifier.heightIn(min = 48.dp).testTag("import_submit_button"),
         ) {
-            Text("Import")
+            Text("Verify & Import")
         }
         Row(
             Modifier.fillMaxWidth(),
@@ -180,7 +198,7 @@ fun ImportScreen(
                     core = core,
                     scope = scope,
                     bytes = { fetchPublisherBytesFromUrl(target) },
-                    onSuccess = { line -> successLine = line; onDone() },
+                    onSuccess = onImported,
                     onError = { error = it },
                     setBusy = { busy = it },
                 )
@@ -190,11 +208,10 @@ fun ImportScreen(
             Text("Fetch & import URL")
         }
         Text(
-            "Where do I get this? The publisher shares an export file, QR, or link from MediaVault.",
+            "Where do I get this? The publisher exports an envelope file, QR, or link from MediaVault.",
             style = MaterialTheme.typography.bodySmall,
         )
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        successLine?.let { InfoBanner(it, BannerTone.Ok) }
         error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { error = null }) }
     }
 }
@@ -248,7 +265,7 @@ private fun importPublisher(
     core: SbAndroidCore,
     scope: CoroutineScope,
     bytes: () -> ByteArray,
-    onSuccess: (String) -> Unit,
+    onSuccess: (displayName: String, publisherId: String) -> Unit,
     onError: (MvException) -> Unit,
     setBusy: (Boolean) -> Unit,
 ) {
@@ -260,9 +277,12 @@ private fun importPublisher(
                 throw MvException("""{"domain":"import","code":"EMPTY","kind":"invalid","detail":"Publisher payload is empty.","retriable":false}""")
             }
             val json = JSONObject(ffi { core.publisherImport(payload) })
-            val name = json.optString("display_name").ifBlank { json.optString("publisher_id") }
-            val line = "Imported publisher $name (${json.optString("publisher_id")})"
-            withContext(Dispatchers.Main) { setBusy(false); onSuccess(line) }
+            val pid = json.optString("publisher_id")
+            val name = json.optString("display_name").ifBlank { pid }
+            withContext(Dispatchers.Main) {
+                setBusy(false)
+                onSuccess(name, pid)
+            }
         } catch (e: MvException) {
             withContext(Dispatchers.Main) { setBusy(false); onError(e) }
         } catch (e: Exception) {
@@ -281,25 +301,20 @@ private fun importPublisher(
 }
 
 @Composable
-fun DiscoverScreen(core: SbAndroidCore, onAddPublisher: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var publishers by remember { mutableStateOf(listOf<JSONObject>()) }
-    var report by remember { mutableStateOf<JSONObject?>(null) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<MvException?>(null) }
-    var confirmRemove by remember { mutableStateOf<String?>(null) }
+fun DiscoverScreen(
+    core: SbAndroidCore,
+    viewModel: DiscoverViewModel,
+    onAddPublisher: () -> Unit,
+) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("sb_ui", Activity.MODE_PRIVATE) }
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var confirmRemove by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-    fun refresh() = scope.launch(Dispatchers.IO) {
-        try {
-            val arr = JSONArray(ffi { core.publisherList() })
-            val parsed = (0 until arr.length()).map { arr.getJSONObject(it) }
-            withContext(Dispatchers.Main) { publishers = parsed }
-        } catch (e: MvException) {
-            withContext(Dispatchers.Main) { error = e }
-        }
+    LaunchedEffect(core) {
+        viewModel.hydrateSyncReport(prefs)
+        viewModel.refreshPublishers(core)
     }
-    LaunchedEffect(Unit) { refresh() }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -307,11 +322,19 @@ fun DiscoverScreen(core: SbAndroidCore, onAddPublisher: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                "Publishers",
-                style = MaterialTheme.typography.headlineSmall,
-                modifier = Modifier.weight(1f),
-            )
+            Column(Modifier.weight(1f)) {
+                Text("Publishers", style = MaterialTheme.typography.headlineSmall)
+                if (state.lastSyncAtMs > 0L) {
+                    val formatted = remember(state.lastSyncAtMs) {
+                        DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(state.lastSyncAtMs))
+                    }
+                    Text(
+                        "Last checked at $formatted",
+                        style = tabularLabelSmall(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             OutlinedButton(
                 onClick = onAddPublisher,
                 modifier = Modifier.heightIn(min = 48.dp).testTag("discover_add_publisher_button"),
@@ -319,33 +342,29 @@ fun DiscoverScreen(core: SbAndroidCore, onAddPublisher: () -> Unit) {
                 Text("Add")
             }
             Button(
-                enabled = !busy,
-                onClick = {
-                    busy = true
-                    error = null
-                    statusMessage = null
-                    scope.launch(Dispatchers.IO) {
-                        try {
-                            val r = JSONObject(ffi { core.discoverNow() })
-                            withContext(Dispatchers.Main) { report = r; busy = false }
-                            refresh()
-                        } catch (e: MvException) {
-                            withContext(Dispatchers.Main) { busy = false; error = e }
-                        }
-                    }
-                },
+                enabled = !state.syncing,
+                onClick = { viewModel.checkNow(core, prefs) },
                 modifier = Modifier.heightIn(min = 48.dp).testTag("discover_check_now_button"),
             ) {
-                Text(if (busy) "Checking…" else "Check now")
+                Text(if (state.syncing) "Checking…" else "Check now")
             }
         }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-        statusMessage?.let {
+        if (state.syncing) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+            if (state.phaseLabel.isNotBlank()) {
+                Text(
+                    state.phaseLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+        }
+        state.statusMessage?.let {
             Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                 InfoBanner(it, BannerTone.Ok)
             }
         }
-        report?.let { rep ->
+        state.syncReport?.let { rep ->
             Card(
                 Modifier
                     .fillMaxWidth()
@@ -367,7 +386,7 @@ fun DiscoverScreen(core: SbAndroidCore, onAddPublisher: () -> Unit) {
                         if (stale >= 0) add("$stale stale")
                     }
                     if (summaryParts.isNotEmpty()) {
-                        Text(summaryParts.joinToString(" • "), style = MaterialTheme.typography.bodySmall)
+                        Text(summaryParts.joinToString(" • "), style = tabularBodySmall())
                     }
                     rep.optJSONArray("lines")?.let { lines ->
                         for (i in 0 until lines.length()) {
@@ -377,21 +396,34 @@ fun DiscoverScreen(core: SbAndroidCore, onAddPublisher: () -> Unit) {
                 }
             }
         }
-        error?.let {
+        state.error?.let {
             Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                ErrorCard(it.headline, it.detail, it.retriable, onRetry = { error = null; refresh() })
+                ErrorCard(
+                    it.headline,
+                    it.detail,
+                    it.retriable,
+                    onRetry = {
+                        viewModel.clearError()
+                        viewModel.checkNow(core, prefs)
+                    },
+                )
             }
         }
         LazyColumn(Modifier.weight(1f)) {
-            items(publishers, key = { it.optString("publisher_id") }) { p ->
+            items(state.publishers, key = { it.optString("publisher_id") }) { p ->
                 val pid = p.optString("publisher_id")
+                val name = p.optString("display_name").ifBlank { pid }
+                val mode = p.optString("mode", "public")
                 val status = p.optString("status", "ok")
                 val lastSeq = if (p.isNull("last_seq")) "—" else p.optLong("last_seq").toString()
                 val lastErr = p.optString("last_error").takeIf { it.isNotBlank() && it != "null" }
                 ListRow(
-                    title = p.optString("display_name").ifBlank { pid },
+                    title = name,
                     subtitle = buildString {
-                        append("${p.optString("mode")} • seq $lastSeq")
+                        append("$mode • seq $lastSeq")
+                        if (mode.equals("restricted", ignoreCase = true)) {
+                            append(" • restricted catalog unsupported")
+                        }
                         if (lastErr != null) append("\n$lastErr")
                     },
                     chip = status,
@@ -408,39 +440,23 @@ fun DiscoverScreen(core: SbAndroidCore, onAddPublisher: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     TextButton(
-                        enabled = !busy,
-                        onClick = {
-                            busy = true
-                            error = null
-                            statusMessage = null
-                            scope.launch(Dispatchers.IO) {
-                                try {
-                                    ffi { core.publisherVerify(pid) }
-                                    withContext(Dispatchers.Main) {
-                                        busy = false
-                                        statusMessage = "Verified $pid"
-                                    }
-                                    refresh()
-                                } catch (e: MvException) {
-                                    withContext(Dispatchers.Main) { busy = false; error = e }
-                                }
-                            }
-                        },
+                        enabled = !state.syncing,
+                        onClick = { viewModel.verifyPublisher(core, pid) },
                         modifier = Modifier.heightIn(min = 48.dp).testTag("verify_publisher_$pid"),
                     ) {
-                        Text("Verify")
+                        Text("Verify signature")
                     }
                     TextButton(
-                        enabled = !busy,
-                        onClick = { confirmRemove = pid },
+                        enabled = !state.syncing,
+                        onClick = { confirmRemove = pid to name },
                         modifier = Modifier.heightIn(min = 48.dp).testTag("remove_publisher_$pid"),
                     ) {
-                        Text("Remove", color = MaterialTheme.colorScheme.error)
+                        Text("Remove publisher", color = MaterialTheme.colorScheme.error)
                     }
                 }
                 HorizontalDivider()
             }
-            if (publishers.isEmpty()) {
+            if (state.publishers.isEmpty() && !state.loading) {
                 item(key = "empty_publishers") {
                     EmptyState(
                         stringResource(R.string.discover_empty_hint),
@@ -452,21 +468,14 @@ fun DiscoverScreen(core: SbAndroidCore, onAddPublisher: () -> Unit) {
         }
     }
 
-    confirmRemove?.let { pid ->
+    confirmRemove?.let { (pid, name) ->
         ConfirmDialog(
-            title = "Remove publisher?",
-            body = "$pid and its catalog entries are removed from this device.",
+            title = "Remove \"$name\"?",
+            body = "Publisher $pid and its local catalog entries will be removed from this device.",
             confirmText = "Remove",
             onConfirm = {
                 confirmRemove = null
-                scope.launch(Dispatchers.IO) {
-                    try {
-                        ffi { core.publisherRemove(pid) }
-                        refresh()
-                    } catch (e: MvException) {
-                        withContext(Dispatchers.Main) { error = e }
-                    }
-                }
+                viewModel.removePublisher(core, pid)
             },
             onDismiss = { confirmRemove = null },
         )

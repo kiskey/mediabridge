@@ -22,9 +22,6 @@ import org.json.JSONObject
 import org.mediavault.core.MvAndroidCore
 import org.mediavault.shared.*
 
-/**
- * MV-S11 Nostr fabric (with npub/shard/quorum card + directory publish A16).
- */
 @Composable
 fun NostrScreen(core: MvAndroidCore) {
     val scope = rememberCoroutineScope()
@@ -63,7 +60,7 @@ fun NostrScreen(core: MvAndroidCore) {
                     )
                     Text(
                         "Quorum: shard ${d.optInt("write_quorum_shard")} • root ${d.optInt("write_quorum_root")}",
-                        style = MaterialTheme.typography.bodySmall,
+                        style = tabularBodySmall(),
                     )
                     d.optString("npub_hex").takeIf { it.isNotBlank() && it != "null" }?.let {
                         Text("npub (hex): ${it.take(24)}…", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
@@ -107,7 +104,7 @@ fun NostrScreen(core: MvAndroidCore) {
         }
         dirStatus?.let { ds ->
             val ch = ds.optString("channel_ref").takeIf { it.isNotBlank() && it != "null" } ?: "none configured"
-            Text("Directory channel: $ch • seq ${ds.optLong("last_seq")}", style = MaterialTheme.typography.bodySmall)
+            Text("Directory channel: $ch • seq ${ds.optLong("last_seq")}", style = tabularBodySmall())
         }
         dirMsg?.let { InfoBanner(it, BannerTone.Ok) }
         report?.let { InfoBanner(it.optString("detail"), if (it.optBoolean("ok")) BannerTone.Ok else BannerTone.Warn) }
@@ -127,7 +124,6 @@ fun NostrScreen(core: MvAndroidCore) {
     }
 }
 
-/** A12: Staging cleanup screen (dry-run preview + confirm clean). */
 @Composable
 fun StagingScreen(core: MvAndroidCore) {
     val scope = rememberCoroutineScope()
@@ -143,16 +139,16 @@ fun StagingScreen(core: MvAndroidCore) {
         scope.launch(Dispatchers.IO) {
             try {
                 val days = daysText.toLongOrNull()?.coerceAtLeast(0L) ?: 7L
-            val r = JSONObject(ffi { core.stagingClean(days, dryRun) })
-            withContext(Dispatchers.Main) {
-                report = r
-                busy = false
-                msg = if (dryRun) {
-                    "Dry run complete."
-                } else {
-                    "Reclaimed ${formatBytes(r.optLong("reclaimable_bytes", 0L))}."
+                val r = JSONObject(ffi { core.stagingClean(days, dryRun) })
+                withContext(Dispatchers.Main) {
+                    report = r
+                    busy = false
+                    msg = if (dryRun) {
+                        "Preview complete (no files deleted)."
+                    } else {
+                        "Reclaimed ${formatBytes(r.optLong("reclaimable_bytes", 0L))}."
+                    }
                 }
-            }
             } catch (e: MvException) {
                 withContext(Dispatchers.Main) { busy = false; error = e }
             }
@@ -161,10 +157,16 @@ fun StagingScreen(core: MvAndroidCore) {
 
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Staging storage", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            "Reclaims old local staging artifacts outside active upload jobs.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         OutlinedTextField(
             daysText,
             { daysText = it.filter(Char::isDigit) },
             label = { Text("Keep staged artifacts newer than (days)") },
+            singleLine = true,
             modifier = Modifier.fillMaxWidth().testTag("staging_days_input"),
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -184,7 +186,7 @@ fun StagingScreen(core: MvAndroidCore) {
         report?.let { r ->
             val paths = r.optJSONArray("paths") ?: JSONArray()
             val pathList = (0 until paths.length()).map { paths.getString(it) }
-            Text("Reclaimable: ${formatBytes(r.optLong("reclaimable_bytes", 0L))} (${pathList.size} item(s))")
+            Text("Reclaimable: ${formatBytes(r.optLong("reclaimable_bytes", 0L))} (${pathList.size} item(s))", style = tabularBodyMedium())
             LazyColumn(Modifier.weight(1f)) {
                 items(pathList) { p ->
                     Text(p, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(vertical = 4.dp))
@@ -195,10 +197,11 @@ fun StagingScreen(core: MvAndroidCore) {
     }
 }
 
-/** MV-S12 Doctor — fixed LazyListScope item{} wrapping + governor & budgets. */
+/** MV-S12 Doctor with tri-state classification (PASS / Needs setup / FAIL). */
 @Composable
 fun DoctorScreen(core: MvAndroidCore) {
     val scope = rememberCoroutineScope()
+    val ctx = LocalContext.current
     var report by remember { mutableStateOf<JSONObject?>(null) }
     var governor by remember { mutableStateOf<JSONObject?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -226,20 +229,44 @@ fun DoctorScreen(core: MvAndroidCore) {
     val budgets = remember(report) { (0 until budgetsArr.length()).map { budgetsArr.getJSONObject(it) } }
 
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Diagnostics (Doctor)", style = MaterialTheme.typography.headlineSmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Diagnostics (Doctor)", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            TextButton(
+                enabled = report != null,
+                onClick = {
+                    val bundle = buildString {
+                        appendLine("MediaVault Diagnostics Summary (secrets redacted)")
+                        checks.forEach { c ->
+                            val sev = DoctorClassifier.classify(c.optString("name"), c.optBoolean("ok"), c.optString("detail"))
+                            appendLine("- [${sev.label}] ${c.optString("name")}: ${c.optString("detail")}")
+                        }
+                    }
+                    copyToClipboard(ctx, "Diagnostics bundle", bundle, allowSensitive = false)
+                },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) { Text("Copy bundle") }
+        }
         Button(
             enabled = !busy,
             onClick = { run() },
             modifier = Modifier.heightIn(min = 48.dp).testTag("mv_doctor_run_button"),
-        ) { Text("Run again") }
+        ) { Text(if (busy) "Running…" else "Run again") }
         error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { run() }) }
         LazyColumn(Modifier.weight(1f)) {
             items(checks) { c ->
+                val name = c.optString("name")
+                val detail = c.optString("detail")
+                val severity = DoctorClassifier.classify(name, c.optBoolean("ok"), detail)
+                val color = when (severity) {
+                    CheckSeverity.PASS -> MvColors.StatusOk
+                    CheckSeverity.NEEDS_SETUP -> MvColors.StatusWarn
+                    CheckSeverity.FAIL -> MvColors.StatusFail
+                }
                 ListRow(
-                    title = c.optString("name"),
-                    subtitle = c.optString("detail"),
-                    chip = if (c.optBoolean("ok")) "ok" else "FAIL",
-                    chipColor = if (c.optBoolean("ok")) MvColors.StatusOk else MvColors.StatusFail,
+                    title = name,
+                    subtitle = detail,
+                    chip = severity.label,
+                    chipColor = color,
                 )
                 HorizontalDivider()
             }
@@ -282,9 +309,10 @@ fun DoctorScreen(core: MvAndroidCore) {
 }
 
 /**
- * MV-S13 Settings tree: fixes "Publisher identity" routing (B-14), adds
- * Staging route (A12), Advanced-mode toggle, and per-key validated Section E
- * widgets alongside the raw TOML editor.
+ * MV-S13 Settings (P0.3, P2.1, P2.2):
+ * - Simple mode shows only Publisher identity, Telegram, Channels, and Advanced mode toggle.
+ * - Advanced tools reveal Staging storage, Nostr fabric, Diagnostics, typed Section E cards,
+ *   and a secret-redacted raw config.toml editor guarded by WindowSecureEffect.
  */
 @Composable
 fun SettingsScreen(
@@ -301,20 +329,50 @@ fun SettingsScreen(
     val prefs = remember { ctx.getSharedPreferences("mv_ui", Activity.MODE_PRIVATE) }
     var advancedMode by remember { mutableStateOf(prefs.getBoolean("advanced_mode", false)) }
     var config by remember { mutableStateOf("") }
-    var editing by remember { mutableStateOf(false) }
+    var editingRaw by remember { mutableStateOf(false) }
+    var revealSecrets by remember { mutableStateOf(false) }
+    var confirmReveal by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
-    var recordMib by remember { mutableStateOf("1") }
-    var inflightParts by remember { mutableStateOf("3") }
+    var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<MvException?>(null) }
     var savedLine by remember { mutableStateOf<String?>(null) }
+
+    WindowSecureEffect(editingRaw)
+
+    DisposableEffect(editingRaw) {
+        onDispose {
+            revealSecrets = false
+        }
+    }
 
     fun loadConfig() = scope.launch(Dispatchers.IO) {
         runCatching { ffi { core.configGet() } }.onSuccess { txt ->
             withContext(Dispatchers.Main) {
                 config = txt
-                draft = txt
-                recordMib = Regex("""record_size_mib\s*=\s*(\d+)""").find(txt)?.groupValues?.get(1) ?: "1"
-                inflightParts = Regex("""upload_inflight_parts\s*=\s*(\d+)""").find(txt)?.groupValues?.get(1) ?: "3"
+                draft = if (revealSecrets) txt else ConfigSecretCodec.redactTomlForDisplay(txt)
+            }
+        }
+    }
+
+    fun saveToml(rawCandidate: String, closeRaw: Boolean = false) {
+        busy = true
+        error = null
+        savedLine = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                ffi { core.configSave(rawCandidate) }
+                withContext(Dispatchers.Main) {
+                    config = rawCandidate
+                    draft = if (revealSecrets) rawCandidate else ConfigSecretCodec.redactTomlForDisplay(rawCandidate)
+                    savedLine = "Configuration validated and saved."
+                    busy = false
+                    if (closeRaw) {
+                        editingRaw = false
+                        revealSecrets = false
+                    }
+                }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { busy = false; error = e }
             }
         }
     }
@@ -324,119 +382,137 @@ fun SettingsScreen(
     Column(
         Modifier
             .fillMaxSize()
-            .padding(16.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+            .verticalScroll(rememberScrollState())
+            .imePadding()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineSmall)
-        error?.let { ErrorCard(it.headline, it.detail, it.retriable) }
+        error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { error = null }) }
         savedLine?.let { InfoBanner(it, BannerTone.Ok) }
 
-        // B-14 fix: routes to IdentityScreen, not TelegramSignInScreen
-        ListRow("Publisher identity", "Create, back up, restore, rotate", null, onClick = onIdentity)
+        ListRow("Publisher identity", "Create, back up, restore signing key", null, onClick = onIdentity)
         HorizontalDivider()
-        ListRow("Telegram", "Session, sign in/out, upload limits", null, onClick = onTelegram)
+        ListRow("Telegram", "Session status and sign in/out", null, onClick = onTelegram)
         HorizontalDivider()
-        ListRow("Channels", "Storage / metadata / directory channels & policy", null, onClick = onChannels)
-        HorizontalDivider()
-        ListRow("Staging storage", "Preview and reclaim old staged artifacts", null, onClick = onStaging)
-        HorizontalDivider()
-        ListRow("Nostr fabric", "Shard/quorum status, publish bootstrap & directory", null, onClick = onNostr)
-        HorizontalDivider()
-        ListRow("Diagnostics", "Doctor checks, budgets, upload governor", null, onClick = onDoctor)
+        ListRow("Channels", "Metadata, storage & directory channels", null, onClick = onChannels)
         HorizontalDivider()
 
         Row(
             Modifier.fillMaxWidth().padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("Advanced mode", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            Column(Modifier.weight(1f)) {
+                Text("Advanced mode", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    "Expose diagnostics, staging maintenance, Nostr topology, and typed engine parameters.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Switch(
                 checked = advancedMode,
                 onCheckedChange = {
                     advancedMode = it
                     prefs.edit().putBoolean("advanced_mode", it).apply()
+                    if (!it) {
+                        editingRaw = false
+                        revealSecrets = false
+                    }
                 },
                 modifier = Modifier.testTag("mv_advanced_mode_switch"),
             )
         }
 
         if (advancedMode) {
-            Text("Publishing defaults", style = MaterialTheme.typography.titleSmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("1", "2", "4").forEach { mib ->
-                    FilterChip(
-                        selected = recordMib == mib,
-                        onClick = { recordMib = mib },
-                        label = { Text("$mib MiB") },
-                    )
-                }
-            }
-            OutlinedTextField(
-                inflightParts,
-                { inflightParts = it.filter(Char::isDigit) },
-                label = { Text("upload_inflight_parts (1..=8)") },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Button(
-                onClick = {
-                    val updated = config
-                        .replace(Regex("""record_size_mib\s*=\s*\d+"""), "record_size_mib = $recordMib")
-                        .replace(Regex("""upload_inflight_parts\s*=\s*\d+"""), "upload_inflight_parts = ${inflightParts.ifBlank { "3" }}")
-                    scope.launch(Dispatchers.IO) {
-                        try {
-                            ffi { core.configSave(updated) }
-                            withContext(Dispatchers.Main) {
-                                config = updated
-                                draft = updated
-                                savedLine = "Publishing defaults saved and validated."
-                                error = null
-                            }
-                        } catch (e: MvException) {
-                            withContext(Dispatchers.Main) { error = e }
-                        }
-                    }
-                },
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) { Text("Save publishing defaults") }
+            HorizontalDivider()
+            Text("Advanced tools", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 4.dp))
+            ListRow("Staging storage", "Preview and reclaim old staged artifacts", null, onClick = onStaging)
+            HorizontalDivider()
+            ListRow("Nostr fabric", "Shard/quorum status, publish bootstrap & directory", null, onClick = onNostr)
+            HorizontalDivider()
+            ListRow("Diagnostics", "Doctor checks, budgets, upload governor", null, onClick = onDoctor)
+            HorizontalDivider()
 
-            Spacer(Modifier.height(8.dp))
-            if (!editing) {
+            if (config.isNotEmpty()) {
+                MvTypedSettingsSection(
+                    config = config,
+                    busy = busy,
+                    onSave = { updated -> saveToml(updated) },
+                    onValidationError = { msg ->
+                        error = MvException("""{"domain":"config","code":"E_VALIDATE","kind":"config","detail":${escapeJsonString(msg)},"retriable":false}""")
+                    },
+                )
+            }
+
+            if (!editingRaw) {
                 TextButton(
-                    onClick = { editing = true },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text("Edit raw config.toml") }
+                    onClick = {
+                        revealSecrets = false
+                        draft = ConfigSecretCodec.redactTomlForDisplay(config)
+                        editingRaw = true
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("mv_open_raw_toml"),
+                ) { Text("Expert: edit raw config.toml (secrets redacted)") }
             } else {
-                OutlinedTextField(draft, { draft = it }, modifier = Modifier.fillMaxWidth().height(320.dp))
+                InfoBanner(
+                    text = if (revealSecrets) {
+                        "Sensitive secrets are revealed temporarily on this protected screen."
+                    } else {
+                        "Secret fields (api_hash, api_key) stay masked as \"${ConfigSecretCodec.REDACTED_PLACEHOLDER}\" and are preserved on save."
+                    },
+                    tone = if (revealSecrets) BannerTone.Warn else BannerTone.Info,
+                )
+                TextButton(
+                    onClick = {
+                        if (revealSecrets) {
+                            revealSecrets = false
+                            draft = ConfigSecretCodec.redactTomlForDisplay(config)
+                        } else {
+                            confirmReveal = true
+                        }
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(if (revealSecrets) "Hide sensitive settings" else "Reveal sensitive settings") }
+
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    modifier = Modifier.fillMaxWidth().height(280.dp).testTag("mv_raw_toml_input"),
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
+                        enabled = !busy,
                         onClick = {
-                            scope.launch(Dispatchers.IO) {
-                                try {
-                                    ffi { core.configSave(draft) }
-                                    withContext(Dispatchers.Main) {
-                                        config = draft
-                                        savedLine = "Configuration saved and validated"
-                                        editing = false
-                                        error = null
-                                    }
-                                } catch (e: MvException) {
-                                    withContext(Dispatchers.Main) { error = e }
-                                }
-                            }
+                            val finalToml = if (revealSecrets) draft else ConfigSecretCodec.restoreRedactedSecrets(draft, config)
+                            saveToml(finalToml, closeRaw = true)
                         },
-                        modifier = Modifier.heightIn(min = 48.dp),
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("mv_raw_toml_save"),
                     ) { Text("Validate and save") }
                     TextButton(
-                        onClick = { editing = false; draft = config },
+                        onClick = {
+                            editingRaw = false
+                            revealSecrets = false
+                            draft = ConfigSecretCodec.redactTomlForDisplay(config)
+                        },
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) { Text("Cancel") }
                 }
-                Text(
-                    "Publish.* keys apply at the next publish; unknown keys are rejected by the engine.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
             }
         }
+    }
+
+    if (confirmReveal) {
+        ConfirmDialog(
+            title = "Reveal sensitive credentials?",
+            body = "api_hash and api_key will be visible while editing this screen.",
+            confirmText = "Reveal",
+            onConfirm = {
+                confirmReveal = false
+                revealSecrets = true
+                draft = config
+            },
+            onDismiss = { confirmReveal = false },
+        )
     }
 }

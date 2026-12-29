@@ -3,7 +3,6 @@ package org.mediavault.consumer.screens
 import android.Manifest
 import android.app.Activity
 import android.os.Build
-import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -16,52 +15,31 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.mediavault.consumer.ServeCoordinator
 import org.mediavault.consumer.ServeService
 import org.mediavault.core.SbAndroidCore
 import org.mediavault.shared.*
-import java.security.SecureRandom
-import java.util.Base64
 
 /**
- * SB-S8 Connect Stremio, SB-S9 Cache & storage, SB-S10 Diagnostics (incl. §R
- * budgets table, B-23) and SB-S11 Settings tree with Advanced toggle and
- * per-key validated Section E editors (C6, B-15, B-25).
+ * SB-S8 Connect Stremio, SB-S9 Cache & storage, SB-S10 Diagnostics (tri-state checks +
+ * §R budgets + §T playback telemetry), and SB-S11 Settings (persisted simple/advanced gate,
+ * typed editors in SbSettingsCards.kt, secret-redacted raw config.toml).
  */
 @Composable
 fun StremioScreen(core: SbAndroidCore) {
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
+    val runtimeState by ServeCoordinator.state.collectAsStateWithLifecycle()
     var status by remember { mutableStateOf<JSONObject?>(null) }
     var testLine by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<MvException?>(null) }
     var busy by remember { mutableStateOf(false) }
-
-    fun startServerNow() {
-        busy = true
-        error = null
-        scope.launch(Dispatchers.IO) {
-            try {
-                val s = JSONObject(ffi { core.serveStart(0L) })
-                ServeService.start(ctx)
-                withContext(Dispatchers.Main) { status = s; busy = false }
-            } catch (e: MvException) {
-                withContext(Dispatchers.Main) { busy = false; error = e }
-            }
-        }
-    }
-
-    // X2 / B-25: lazy POST_NOTIFICATIONS request at first server start; degrade gracefully if denied
-    val notifPermission = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { _ ->
-        startServerNow()
-    }
 
     fun refresh() = scope.launch(Dispatchers.IO) {
         try {
@@ -71,6 +49,27 @@ fun StremioScreen(core: SbAndroidCore) {
             withContext(Dispatchers.Main) { error = e }
         }
     }
+
+    fun startServerNow() {
+        busy = true
+        error = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                ServeService.ensureServerRunning(ctx, core)
+                val s = JSONObject(ffi { core.serveStatus() })
+                withContext(Dispatchers.Main) { status = s; busy = false }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { busy = false; error = e }
+            }
+        }
+    }
+
+    val notifPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        startServerNow()
+    }
+
     LaunchedEffect(Unit) { refresh() }
 
     Column(
@@ -81,8 +80,11 @@ fun StremioScreen(core: SbAndroidCore) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Connect Stremio", style = MaterialTheme.typography.headlineSmall)
+        runtimeState.error?.let { srvErr ->
+            InfoBanner(srvErr, BannerTone.Error)
+        }
         status?.let { st ->
-            val running = st.optBoolean("running")
+            val running = st.optBoolean("running") || runtimeState.running
             val stremioUrl = st.optString("stremio_url")
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -97,10 +99,10 @@ fun StremioScreen(core: SbAndroidCore) {
                             if (running) MvColors.StatusOk else MvColors.StatusNeutral,
                         )
                     }
-                    Text(stremioUrl, style = MaterialTheme.typography.bodySmall)
+                    Text(stremioUrl, style = tabularBodySmall())
                     Text(
                         "bind ${st.optString("bind", "127.0.0.1")}:${st.optInt("port", 9750)} • LAN ${if (st.optBoolean("lan")) "on (token required)" else "off"}",
-                        style = MaterialTheme.typography.labelSmall,
+                        style = tabularLabelSmall(),
                     )
                 }
             }
@@ -136,7 +138,7 @@ fun StremioScreen(core: SbAndroidCore) {
                 OutlinedButton(
                     onClick = {
                         copyToClipboard(ctx, "Stremio URL", stremioUrl)
-                        testLine = "URL copied"
+                        testLine = "Add-on URL copied"
                     },
                     modifier = Modifier.heightIn(min = 48.dp).testTag("stremio_copy_url_button"),
                 ) {
@@ -152,7 +154,7 @@ fun StremioScreen(core: SbAndroidCore) {
                                 ffi { core.stremioTest() }
                                 withContext(Dispatchers.Main) {
                                     busy = false
-                                    testLine = "stremio test: all endpoints OK"
+                                    testLine = "Stremio self-test passed: manifest & stream endpoints OK"
                                 }
                             } catch (e: MvException) {
                                 withContext(Dispatchers.Main) {
@@ -168,10 +170,10 @@ fun StremioScreen(core: SbAndroidCore) {
                     Text("Run test")
                 }
             }
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (busy || runtimeState.starting) LinearProgressIndicator(Modifier.fillMaxWidth())
             testLine?.let { InfoBanner(it, BannerTone.Ok) }
             Text(
-                "Open Stremio → Add-ons → Install from URL, and paste the address above.",
+                "Open Stremio -> Add-ons -> Install from URL, and paste the address above.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -211,7 +213,7 @@ fun CacheScreen(core: SbAndroidCore) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         "Disk cache: ${formatBytes(st.optLong("disk_used_bytes"))} of ${formatBytes(st.optLong("disk_quota_bytes"))}",
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = tabularBodySmall(),
                     )
                     Text(
                         "Encrypted at rest: ${st.optBoolean("disk_enabled")}",
@@ -219,17 +221,17 @@ fun CacheScreen(core: SbAndroidCore) {
                     )
                     Text(
                         "Catalog entries: ${st.optLong("catalog_entries")}",
-                        style = MaterialTheme.typography.bodySmall,
+                        style = tabularBodySmall(),
                     )
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     enabled = !busy,
                     onClick = { confirmClear = true },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("cache_clear_button"),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("cache_clear_button"),
                 ) {
-                    Text("Clear cache")
+                    Text("Clear downloaded catalog & playback cache")
                 }
                 OutlinedButton(
                     enabled = !busy,
@@ -240,7 +242,7 @@ fun CacheScreen(core: SbAndroidCore) {
                             try {
                                 ffi { core.cacheReindex() }
                                 withContext(Dispatchers.Main) {
-                                    line = "FTS index rebuilt"
+                                    line = "Full-text search index rebuilt."
                                     busy = false
                                 }
                             } catch (e: MvException) {
@@ -248,13 +250,13 @@ fun CacheScreen(core: SbAndroidCore) {
                             }
                         }
                     },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("cache_reindex_button"),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("cache_reindex_button"),
                 ) {
                     Text("Rebuild search index")
                 }
             }
             Text(
-                "Cache limits live in Settings → Advanced (config editor). Changes apply on the next engine build / server restart.",
+                "Clearing removes synced catalog tables, FTS search entries, and cached media chunks (your Telegram session and publisher trust keys remain intact).",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -265,9 +267,9 @@ fun CacheScreen(core: SbAndroidCore) {
 
     if (confirmClear) {
         ConfirmDialog(
-            title = "Clear cache?",
-            body = "Catalog tables, active in-memory engine caches, and the encrypted disk cache are wiped (the disk key survives).",
-            confirmText = "Clear",
+            title = "Clear downloaded catalog & playback cache?",
+            body = "Removes synced titles, FTS search index, active playback engines, and cached disk chunks. Run Check for updates afterward to restore your catalog.",
+            confirmText = "Clear all",
             onConfirm = {
                 confirmClear = false
                 busy = true
@@ -276,7 +278,10 @@ fun CacheScreen(core: SbAndroidCore) {
                     try {
                         ffi { core.cacheClear() }
                         refresh()
-                        withContext(Dispatchers.Main) { line = "Cache cleared"; busy = false }
+                        withContext(Dispatchers.Main) {
+                            line = "Catalog and playback cache cleared. Run Check for updates to resync."
+                            busy = false
+                        }
                     } catch (e: MvException) {
                         withContext(Dispatchers.Main) { busy = false; error = e }
                     }
@@ -289,6 +294,7 @@ fun CacheScreen(core: SbAndroidCore) {
 
 @Composable
 fun DiagnosticsScreen(core: SbAndroidCore) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var doctor by remember { mutableStateOf<JSONObject?>(null) }
     var telemetry by remember { mutableStateOf<JSONObject?>(null) }
@@ -334,23 +340,61 @@ fun DiagnosticsScreen(core: SbAndroidCore) {
         }
         doctor?.let { d ->
             item(key = "doctor_title") {
-                Text("Doctor", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Doctor", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    TextButton(
+                        onClick = {
+                            val report = buildString {
+                                appendLine("StreamBridge Diagnostics Bundle")
+                                val arr = d.optJSONArray("checks")
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        val c = arr.getJSONObject(i)
+                                        val cls = DoctorClassifier.classify(
+                                            c.optString("name"),
+                                            c.optBoolean("ok"),
+                                            c.optString("detail"),
+                                        )
+                                        appendLine("[${cls.label}] ${c.optString("name")}: ${c.optString("detail")}")
+                                    }
+                                }
+                                telemetry?.let { t ->
+                                    appendLine("Engines alive: ${t.optLong("engines_alive")}")
+                                    appendLine("Seek p50: ${t.optLong("seek_p50_ms", -1)} ms")
+                                }
+                            }
+                            copyToClipboard(context, "Diagnostics report", report, allowSensitive = false)
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("diag_copy_bundle_button"),
+                    ) {
+                        Text("Copy report")
+                    }
+                }
             }
             val checks = d.optJSONArray("checks")
             if (checks != null) {
                 items(count = checks.length(), key = { i -> "chk_${i}_${checks.getJSONObject(i).optString("name")}" }) { i ->
                     val c = checks.getJSONObject(i)
+                    val name = c.optString("name")
+                    val detail = c.optString("detail")
+                    val sev = DoctorClassifier.classify(name, c.optBoolean("ok"), detail)
                     ListRow(
-                        title = c.optString("name"),
-                        subtitle = c.optString("detail"),
-                        chip = if (c.optBoolean("ok")) "ok" else "FAIL",
-                        chipColor = if (c.optBoolean("ok")) MvColors.StatusOk else MvColors.StatusFail,
+                        title = name,
+                        subtitle = detail,
+                        chip = sev.label,
+                        chipColor = when (sev) {
+                            CheckSeverity.PASS -> MvColors.StatusOk
+                            CheckSeverity.NEEDS_SETUP -> MvColors.StatusWarn
+                            CheckSeverity.FAIL -> MvColors.StatusFail
+                        },
                     )
                     HorizontalDivider()
                 }
             }
 
-            // B-23: §R rule-3 budgets table
             val budgets = d.optJSONArray("budgets")
             if (budgets != null && budgets.length() > 0) {
                 item(key = "budgets_title") {
@@ -398,26 +442,26 @@ fun DiagnosticsScreen(core: SbAndroidCore) {
                 Card(Modifier.fillMaxWidth().padding(top = 12.dp)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("Playback telemetry (§T)", style = MaterialTheme.typography.titleMedium)
-                        Text("Engines alive: ${t.optLong("engines_alive")}", style = MaterialTheme.typography.bodyMedium)
+                        Text("Engines alive: ${t.optLong("engines_alive")}", style = tabularBodySmall())
                         Text(
                             "Cache hits — mem ${t.optLong("mem_hits")}, disk ${t.optLong("disk_hits")}",
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = tabularBodySmall(),
                         )
                         Text(
                             "Network fetches: ${t.optLong("network_fetches")} (coalesced ${t.optLong("coalesced_fetches")})",
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = tabularBodySmall(),
                         )
                         Text(
                             "Bytes downloaded ${formatBytes(t.optLong("bytes_downloaded"))}, served ${formatBytes(t.optLong("bytes_served"))}",
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = tabularBodySmall(),
                         )
                         Text(
                             "Prefetch started ${t.optLong("prefetch_started")}, aborted ${t.optLong("prefetch_aborted")}",
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = tabularBodySmall(),
                         )
                         val ttfb50 = t.optLong("ttfb_p50_ms", -1)
                         if (ttfb50 >= 0) {
-                            Text("TTFB p50: $ttfb50 ms", style = MaterialTheme.typography.bodyMedium)
+                            Text("TTFB p50: $ttfb50 ms", style = tabularBodySmall())
                         }
                         val seek50 = t.optLong("seek_p50_ms", -1)
                         Text(
@@ -426,7 +470,7 @@ fun DiagnosticsScreen(core: SbAndroidCore) {
                             } else {
                                 "Seek latency: no samples yet"
                             },
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = tabularBodySmall(),
                         )
                     }
                 }
@@ -445,73 +489,50 @@ fun SettingsScreen(
     onDoctor: () -> Unit,
 ) {
     val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("sb_ui", Activity.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
+
     var config by remember { mutableStateOf("") }
-    var advancedMode by remember { mutableStateOf(false) }
+    var advancedMode by remember { mutableStateOf(prefs.getBoolean("advanced_mode", false)) }
     var editingRaw by remember { mutableStateOf(false) }
-    var editingServerKeys by remember { mutableStateOf(false) }
+    var editingTyped by remember { mutableStateOf(false) }
+    var revealSensitive by remember { mutableStateOf(false) }
+    var confirmReveal by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<MvException?>(null) }
     var savedLine by remember { mutableStateOf<String?>(null) }
 
-    // Per-key Section E editors (C6, V1/V2)
-    var partBytes by remember { mutableStateOf("524288") }
-    var workers by remember { mutableStateOf("4") }
-    var port by remember { mutableStateOf("9750") }
-    var advertiseHost by remember { mutableStateOf("127.0.0.1") }
-    var lanEnabled by remember { mutableStateOf(false) }
-    var lanToken by remember { mutableStateOf("") }
-
-    // S2 / B-15: block screenshots while viewing/editing lan_token
-    DisposableEffect(context, editingServerKeys) {
-        val window = (context as? Activity)?.window
-        if (editingServerKeys) {
-            window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-        onDispose {
-            if (editingServerKeys) {
-                window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            }
-        }
-    }
-
-    fun hydrateFieldsFromToml(toml: String) {
-        partBytes = readTomlScalar(toml, "part_bytes") ?: partBytes
-        workers = readTomlScalar(toml, "workers") ?: workers
-        port = readTomlScalar(toml, "port") ?: port
-        advertiseHost = readTomlString(toml, "advertise_host") ?: advertiseHost
-        lanEnabled = readTomlScalar(toml, "lan")?.toBooleanStrictOrNull() ?: lanEnabled
-        lanToken = readTomlString(toml, "lan_token") ?: lanToken
-    }
+    WindowSecureEffect(enabled = editingTyped || editingRaw || revealSensitive)
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             runCatching { ffi { core.configGet() } }.onSuccess { toml ->
                 withContext(Dispatchers.Main) {
                     config = toml
-                    draft = toml
-                    hydrateFieldsFromToml(toml)
+                    draft = ConfigSecretCodec.redactTomlForDisplay(toml)
                 }
             }
         }
     }
 
-    fun saveToml(updated: String, closeRaw: Boolean = false, closeKeys: Boolean = false) {
+    fun saveToml(updatedRaw: String, closeRaw: Boolean = false, closeTyped: Boolean = false) {
+        busy = true
         error = null
         savedLine = null
         scope.launch(Dispatchers.IO) {
             try {
-                ffi { core.configSave(updated) }
+                ffi { core.configSave(updatedRaw) }
                 withContext(Dispatchers.Main) {
-                    config = updated
-                    draft = updated
-                    hydrateFieldsFromToml(updated)
+                    busy = false
+                    config = updatedRaw
+                    draft = if (revealSensitive) updatedRaw else ConfigSecretCodec.redactTomlForDisplay(updatedRaw)
                     savedLine = "Configuration saved and validated."
                     if (closeRaw) editingRaw = false
-                    if (closeKeys) editingServerKeys = false
+                    if (closeTyped) editingTyped = false
                 }
             } catch (e: MvException) {
-                withContext(Dispatchers.Main) { error = e }
+                withContext(Dispatchers.Main) { busy = false; error = e }
             }
         }
     }
@@ -532,11 +553,7 @@ fun SettingsScreen(
         HorizontalDivider()
         ListRow("Publishers", "Manage and discover publishers", null, onClick = onImport)
         HorizontalDivider()
-        ListRow("Local server & Stremio", "Port, LAN (token required), connect", null, onClick = onStremio)
-        HorizontalDivider()
-        ListRow("Cache & storage", "Status, clear, reindex", null, onClick = onCache)
-        HorizontalDivider()
-        ListRow("Diagnostics", "Doctor, budgets, playback telemetry", null, onClick = onDoctor)
+        ListRow("Connect Stremio", "Local add-on server status & URL", null, onClick = onStremio)
         HorizontalDivider()
 
         Spacer(Modifier.height(8.dp))
@@ -546,15 +563,17 @@ fun SettingsScreen(
         ) {
             Column(Modifier.weight(1f)) {
                 Text("Advanced mode", style = MaterialTheme.typography.bodyLarge)
-                Text("Engine keys, LAN token, and config.toml editor", style = MaterialTheme.typography.bodySmall)
+                Text("Cache, diagnostics, playback/network tuning, and config.toml", style = MaterialTheme.typography.bodySmall)
             }
             Switch(
                 checked = advancedMode,
-                onCheckedChange = {
-                    advancedMode = it
-                    if (!it) {
+                onCheckedChange = { enabled ->
+                    advancedMode = enabled
+                    prefs.edit().putBoolean("advanced_mode", enabled).apply()
+                    if (!enabled) {
                         editingRaw = false
-                        editingServerKeys = false
+                        editingTyped = false
+                        revealSensitive = false
                     }
                 },
                 modifier = Modifier.testTag("sb_advanced_mode_switch"),
@@ -562,118 +581,62 @@ fun SettingsScreen(
         }
 
         if (advancedMode) {
+            HorizontalDivider()
+            ListRow("Cache & storage", "Disk quota, clear catalog, rebuild FTS", null, onClick = onCache)
+            HorizontalDivider()
+            ListRow("Diagnostics", "Doctor, §R budgets, §T playback telemetry", null, onClick = onDoctor)
+            HorizontalDivider()
+
             Spacer(Modifier.height(8.dp))
             OutlinedButton(
-                onClick = { editingServerKeys = !editingServerKeys },
+                onClick = { editingTyped = !editingTyped },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("sb_edit_keys_button"),
             ) {
-                Text(if (editingServerKeys) "Hide validated engine settings" else "Edit network & engine settings")
+                Text(if (editingTyped) "Hide engine & network settings" else "Edit network & engine settings")
             }
 
-            if (editingServerKeys) {
-                Card(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("part_bytes (262144 or 524288)", style = MaterialTheme.typography.labelMedium)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = partBytes == "262144",
-                                onClick = { partBytes = "262144" },
-                                label = { Text("256 KiB") },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            )
-                            FilterChip(
-                                selected = partBytes == "524288",
-                                onClick = { partBytes = "524288" },
-                                label = { Text("512 KiB") },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            )
-                        }
-                        OutlinedTextField(
-                            value = workers,
-                            onValueChange = { workers = it.filter { ch -> ch.isDigit() } },
-                            label = { Text("workers (1..8)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("sb_cfg_workers"),
-                        )
-                        OutlinedTextField(
-                            value = port,
-                            onValueChange = { port = it.filter { ch -> ch.isDigit() } },
-                            label = { Text("port (1..65535)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("sb_cfg_port"),
-                        )
-                        OutlinedTextField(
-                            value = advertiseHost,
-                            onValueChange = { advertiseHost = it },
-                            label = { Text("advertise_host") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("sb_cfg_advertise_host"),
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Enable LAN access", modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = lanEnabled,
-                                onCheckedChange = { lanEnabled = it },
-                                modifier = Modifier.testTag("sb_cfg_lan_switch"),
-                            )
-                        }
-                        OutlinedTextField(
-                            value = lanToken,
-                            onValueChange = { lanToken = it },
-                            label = { Text("lan_token (required if LAN enabled)") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth().testTag("sb_cfg_lan_token"),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    val raw = ByteArray(24)
-                                    SecureRandom().nextBytes(raw)
-                                    lanToken = Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp).testTag("sb_cfg_gen_token"),
-                            ) {
-                                Text("Generate token")
+            if (editingTyped && config.isNotBlank()) {
+                SbTypedSettingsEditor(
+                    configToml = config,
+                    revealSensitive = revealSensitive,
+                    busy = busy,
+                    onError = { error = it },
+                    onSave = { updated -> saveToml(updated, closeTyped = true) },
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = {
+                        editingRaw = !editingRaw
+                        draft = if (revealSensitive) config else ConfigSecretCodec.redactTomlForDisplay(config)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("sb_edit_raw_toml"),
+                ) {
+                    Text(if (editingRaw) "Hide raw config.toml" else "Edit raw config.toml")
+                }
+                if (editingTyped || editingRaw) {
+                    TextButton(
+                        onClick = {
+                            if (revealSensitive) {
+                                revealSensitive = false
+                                draft = ConfigSecretCodec.redactTomlForDisplay(config)
+                            } else {
+                                confirmReveal = true
                             }
-                            Button(
-                                onClick = {
-                                    val w = workers.toIntOrNull()?.coerceIn(1, 8) ?: 4
-                                    val p = port.toIntOrNull()?.coerceIn(1, 65535) ?: 9750
-                                    if (lanEnabled && lanToken.isBlank()) {
-                                        error = MvException(
-                                            """{"domain":"config","code":"LAN_TOKEN_REQUIRED","kind":"invalid","detail":"LAN access requires a non-empty lan_token.","retriable":false}"""
-                                        )
-                                        return@Button
-                                    }
-                                    var updated = config
-                                    updated = upsertTomlScalar(updated, "part_bytes", partBytes)
-                                    updated = upsertTomlScalar(updated, "workers", w.toString())
-                                    updated = upsertTomlScalar(updated, "port", p.toString())
-                                    updated = upsertTomlString(updated, "advertise_host", advertiseHost.trim())
-                                    updated = upsertTomlScalar(updated, "lan", lanEnabled.toString())
-                                    if (lanToken.isNotBlank()) {
-                                        updated = upsertTomlString(updated, "lan_token", lanToken.trim())
-                                    }
-                                    saveToml(updated, closeKeys = true)
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp).testTag("sb_cfg_save_keys"),
-                            ) {
-                                Text("Save settings")
-                            }
-                        }
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("sb_toggle_reveal_secrets"),
+                    ) {
+                        Text(if (revealSensitive) "Hide secrets" else "Reveal sensitive settings")
                     }
                 }
             }
 
-            if (!editingRaw) {
-                TextButton(
-                    onClick = { editingRaw = true; draft = config },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("sb_edit_raw_toml"),
-                ) {
-                    Text("Edit raw config.toml")
-                }
-            } else {
+            if (editingRaw) {
+                InfoBanner(
+                    "Secrets shown as <stored securely> are preserved untouched unless you explicitly replace them.",
+                    BannerTone.Info,
+                )
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it },
@@ -681,52 +644,37 @@ fun SettingsScreen(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = { saveToml(draft, closeRaw = true) },
+                        enabled = !busy,
+                        onClick = {
+                            val restored = ConfigSecretCodec.restoreRedactedSecrets(draft, config)
+                            saveToml(restored, closeRaw = true)
+                        },
                         modifier = Modifier.heightIn(min = 48.dp).testTag("sb_raw_toml_save"),
                     ) {
                         Text("Validate and save")
                     }
                     TextButton(
-                        onClick = { editingRaw = false; draft = config },
+                        onClick = { editingRaw = false },
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text("Cancel")
                     }
                 }
-                Text(
-                    "Enabling LAN requires a token (engine validate). part_bytes is limited to 262144/524288 — 1 MiB is forbidden by the engine.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
             }
         }
     }
-}
 
-private fun readTomlScalar(toml: String, key: String): String? {
-    val re = Regex("""(?m)^\s*${Regex.escape(key)}\s*=\s*([^#\r\n]+)""")
-    return re.find(toml)?.groupValues?.get(1)?.trim()?.trim('"')
-}
-
-private fun readTomlString(toml: String, key: String): String? {
-    val re = Regex("""(?m)^\s*${Regex.escape(key)}\s*=\s*"([^"]*)"""")
-    return re.find(toml)?.groupValues?.get(1)
-}
-
-private fun upsertTomlScalar(toml: String, key: String, value: String): String {
-    val re = Regex("""(?m)^(\s*${Regex.escape(key)}\s*=\s*)([^#\r\n]+)""")
-    return if (re.containsMatchIn(toml)) {
-        re.replace(toml) { "${it.groupValues[1]}$value" }
-    } else {
-        toml.trimEnd() + "\n$key = $value\n"
-    }
-}
-
-private fun upsertTomlString(toml: String, key: String, value: String): String {
-    val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
-    val re = Regex("""(?m)^(\s*${Regex.escape(key)}\s*=\s*)"[^"]*"""")
-    return if (re.containsMatchIn(toml)) {
-        re.replace(toml) { """${it.groupValues[1]}"$escaped"""" }
-    } else {
-        toml.trimEnd() + "\n$key = \"$escaped\"\n"
+    if (confirmReveal) {
+        ConfirmDialog(
+            title = "Reveal sensitive settings?",
+            body = "Shows api_hash, lan_token, and other secrets on screen while screenshots are blocked.",
+            confirmText = "Reveal",
+            onConfirm = {
+                confirmReveal = false
+                revealSensitive = true
+                draft = config
+            },
+            onDismiss = { confirmReveal = false },
+        )
     }
 }

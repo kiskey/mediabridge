@@ -300,6 +300,7 @@ class SbAndroidCore(dataDir: String) {
     external fun nativeCatalogSearch(q: String): String?
     external fun nativeTitleDetail(titleId: String): String?
     external fun nativeStreamUrl(kind: String, id: String): String?
+    external fun nativeStreamUrlForRelease(releaseId: String, loopbackOnly: Boolean): String?
     external fun nativeVerifyRelease(releaseId: String): String?
     external fun nativeCacheStatus(): String?
     external fun nativeCacheClear(): String?
@@ -356,6 +357,8 @@ class SbAndroidCore(dataDir: String) {
     fun titleDetail(titleId: String): String = reqStr("nativeTitleDetail", nativeTitleDetail(titleId))
     fun streamUrl(kind: String, id: String): String =
         decodeJsonString(reqStr("nativeStreamUrl", nativeStreamUrl(kind, id)))
+    fun streamUrlForRelease(releaseId: String, loopbackOnly: Boolean = true): String =
+        decodeJsonString(reqStr("nativeStreamUrlForRelease", nativeStreamUrlForRelease(releaseId, loopbackOnly)))
     fun verifyRelease(releaseId: String): String =
         reqStr("nativeVerifyRelease", nativeVerifyRelease(releaseId))
     fun cacheStatus(): String = reqStr("nativeCacheStatus", nativeCacheStatus())

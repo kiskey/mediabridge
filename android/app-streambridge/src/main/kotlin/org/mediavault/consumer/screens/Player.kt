@@ -3,48 +3,85 @@ package org.mediavault.consumer.screens
 import android.app.Activity
 import android.view.WindowManager
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
+import org.mediavault.consumer.PlayerRecoveryAction
 import org.mediavault.consumer.R
 import org.mediavault.consumer.ServeService
+import org.mediavault.consumer.StreamBridgeHelper
 import org.mediavault.core.SbAndroidCore
-import org.mediavault.shared.ErrorCard
-import org.mediavault.shared.MvException
-import org.mediavault.shared.copyToClipboard
-import org.mediavault.shared.ffi
+import org.mediavault.shared.*
+
+private const val MAX_REMINT_ATTEMPTS = 3
+private const val MAX_RECONNECT_ATTEMPTS = 3
 
 /**
- * SB-S7 Player: Media3/ExoPlayer against `http://127.0.0.1:{port}/m/{token}`
- * (§K.1: the engine's loopback range server — the exact Stremio path).
- * Ensures the local server is running before minting (B-11), mints once per
- * playback attempt (B-20), keeps the screen on, and re-mints seamlessly on retry.
+ * SB-S7 Player: Media3/ExoPlayer against the local loopback `/m/{token}` server (P1.1, P1.2, P1.11).
+ * Mints by exact [releaseId] via [SbAndroidCore.streamUrlForRelease] when available,
+ * classifies HTTP 404 (auto re-mint + resume position), 502 (transient reconnect),
+ * 416 (range diagnostic link), and copy-unavailable (explicit copy picker modal),
+ * adds copy/quality switcher & fullscreen mode, and tucks transport internals under Advanced.
  */
 @Composable
 fun PlayerScreen(
     core: SbAndroidCore,
     kind: String,
     id: String,
+    releaseId: String = "",
     onOpenStremio: () -> Unit = {},
+    onOpenDiagnostics: () -> Unit = {},
+    onSwitchRelease: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+
+    var activeReleaseId by remember(releaseId, id) { mutableStateOf(releaseId) }
     var url by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
+    var reconnecting by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<MvException?>(null) }
+    var recoveryAction by remember { mutableStateOf<PlayerRecoveryAction?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
+    var remintAttempts by remember { mutableIntStateOf(0) }
+    var reconnectAttempts by remember { mutableIntStateOf(0) }
+    var resumePositionMs by remember { mutableLongStateOf(0L) }
+
+    var titleLabel by remember(id) { mutableStateOf(id.substringBefore(':')) }
+    var availableStreams by remember { mutableStateOf<JSONArray?>(null) }
+    var showCopyPicker by remember { mutableStateOf(false) }
+    var showTransportAdvanced by remember { mutableStateOf(false) }
+    var fullscreen by remember { mutableStateOf(false) }
 
     // Keep screen awake during active playback
     DisposableEffect(context) {
@@ -53,46 +90,166 @@ fun PlayerScreen(
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
-    // Mint a fresh loopback URL on entry or explicit retry (handles expired tokens / restarts)
-    LaunchedEffect(kind, id, attempt) {
+    // Fullscreen immersive system bar toggle
+    DisposableEffect(fullscreen, view) {
+        val window = (context as? Activity)?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        if (fullscreen && controller != null) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    // Load title metadata + copy options for switcher
+    LaunchedEffect(id) {
+        withContext(Dispatchers.IO) {
+            val baseId = id.substringBefore(':')
+            runCatching { JSONObject(ffi { core.titleDetail(baseId) }) }.onSuccess { detail ->
+                withContext(Dispatchers.Main) {
+                    titleLabel = detail.optString("primary_title").ifBlank { baseId }
+                    availableStreams = detail.optJSONArray("streams")
+                    if (activeReleaseId.isBlank()) {
+                        activeReleaseId = detail.optJSONArray("streams")?.optJSONObject(0)?.optString("release_id").orEmpty()
+                    }
+                }
+            }
+        }
+    }
+
+    // Mint a fresh loopback URL for exact activeReleaseId (or legacy kind/id fallback)
+    LaunchedEffect(kind, id, activeReleaseId, attempt) {
         loading = true
         error = null
+        recoveryAction = null
         url = null
         withContext(Dispatchers.IO) {
             try {
                 ServeService.ensureServerRunning(context, core)
-                val freshUrl = ffi { core.streamUrl(kind, id) }
+                val freshUrl = if (activeReleaseId.isNotBlank()) {
+                    ffi { core.streamUrlForRelease(activeReleaseId, true) }
+                } else {
+                    ffi { core.streamUrl(kind, id) }
+                }
                 withContext(Dispatchers.Main) {
                     url = freshUrl
                     loading = false
+                    reconnecting = false
                 }
             } catch (e: MvException) {
                 withContext(Dispatchers.Main) {
                     error = e
                     loading = false
+                    reconnecting = false
                 }
             }
         }
     }
 
     Column(Modifier.fillMaxSize()) {
+        if (!fullscreen) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(titleLabel, style = MaterialTheme.typography.titleMedium)
+                    val activeCopyName = remember(activeReleaseId, availableStreams) {
+                        val arr = availableStreams ?: return@remember ""
+                        (0 until arr.length())
+                            .map { arr.getJSONObject(it) }
+                            .firstOrNull { it.optString("release_id") == activeReleaseId }
+                            ?.optString("name")
+                            .orEmpty()
+                    }
+                    val subtitle = listOfNotNull(
+                        id.substringAfter(':', "").takeIf { it.isNotBlank() }?.let { "Episode $it" },
+                        activeCopyName.takeIf { it.isNotBlank() },
+                    ).joinToString(" • ")
+                    if (subtitle.isNotBlank()) {
+                        Text(subtitle, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                if (reconnecting) {
+                    StatusChip("Reconnecting…", MvColors.StatusWarn)
+                }
+                if ((availableStreams?.length() ?: 0) > 1) {
+                    OutlinedButton(
+                        onClick = { showCopyPicker = true },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("player_switch_copy_button"),
+                    ) {
+                        Icon(Icons.Default.Tune, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Copy")
+                    }
+                }
+            }
+        }
+
         if (loading) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
         }
+
         url?.let { u ->
             val player = remember(u) {
                 ExoPlayer.Builder(context).build().apply {
                     addListener(object : Player.Listener {
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            if (playbackState == Player.STATE_READY && resumePositionMs > 0L) {
+                                seekTo(resumePositionMs)
+                                resumePositionMs = 0L
+                            }
+                        }
+
                         override fun onPlayerError(playbackError: PlaybackException) {
-                            error = MvException(
-                                JSONObject()
-                                    .put("domain", "playback")
-                                    .put("code", playbackError.errorCodeName)
-                                    .put("kind", "network")
-                                    .put("detail", playbackError.message ?: "Playback interrupted")
-                                    .put("retriable", true)
-                                    .toString()
-                            )
+                            val currentPos = currentPosition.coerceAtLeast(0L)
+                            val httpCause = findHttpStatusCause(playbackError)
+                            val classified = if (httpCause != null) {
+                                StreamBridgeHelper.classifyHttpStatus(httpCause)
+                            } else {
+                                StreamBridgeHelper.classifyPlaybackMessage(playbackError.message)
+                            }
+
+                            when {
+                                classified == PlayerRecoveryAction.REMINT_SAME_RELEASE &&
+                                    remintAttempts < MAX_REMINT_ATTEMPTS -> {
+                                    resumePositionMs = currentPos
+                                    remintAttempts += 1
+                                    reconnecting = true
+                                    attempt += 1
+                                }
+                                classified == PlayerRecoveryAction.RECONNECTING_RETRY &&
+                                    reconnectAttempts < MAX_RECONNECT_ATTEMPTS -> {
+                                    resumePositionMs = currentPos
+                                    reconnectAttempts += 1
+                                    reconnecting = true
+                                    scope.launch {
+                                        delay(1200L)
+                                        attempt += 1
+                                    }
+                                }
+                                else -> {
+                                    reconnecting = false
+                                    recoveryAction = classified
+                                    error = MvException(
+                                        JSONObject()
+                                            .put("domain", "playback")
+                                            .put(
+                                                "code",
+                                                if (httpCause != null) "HTTP_$httpCause" else playbackError.errorCodeName,
+                                            )
+                                            .put("kind", "network")
+                                            .put("detail", playbackError.message ?: "Playback interrupted")
+                                            .put("retriable", true)
+                                            .toString()
+                                    )
+                                }
+                            }
                         }
                     })
                     setMediaItem(MediaItem.fromUri(u))
@@ -103,60 +260,189 @@ fun PlayerScreen(
             DisposableEffect(player) {
                 onDispose { player.release() }
             }
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        this.player = player
-                        setShowSubtitleButton(false) // unsupported in engine
-                    }
-                },
-                update = { view ->
-                    if (view.player !== player) view.player = player
-                },
-                modifier = Modifier
+
+            Box(
+                Modifier
                     .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .testTag("player_view"),
-            )
-            Column(
-                Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .then(if (fullscreen) Modifier.weight(1f) else Modifier.aspectRatio(16f / 9f)),
             ) {
-                Text(
-                    stringResource(R.string.player_loopback_note),
-                    style = MaterialTheme.typography.bodySmall,
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            this.player = player
+                            setShowSubtitleButton(false) // unsupported in engine
+                        }
+                    },
+                    update = { viewRef ->
+                        if (viewRef.player !== player) viewRef.player = player
+                    },
+                    modifier = Modifier.fillMaxSize().testTag("player_view"),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { attempt += 1 },
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("player_retry_button"),
-                    ) {
-                        Text("Refresh stream")
+                IconButton(
+                    onClick = { fullscreen = !fullscreen },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .testTag("player_fullscreen_toggle"),
+                ) {
+                    Icon(
+                        if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                        contentDescription = if (fullscreen) "Exit fullscreen" else "Enter fullscreen",
+                    )
+                }
+            }
+
+            if (!fullscreen) {
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        stringResource(R.string.player_loopback_note),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                remintAttempts = 0
+                                reconnectAttempts = 0
+                                attempt += 1
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("player_retry_button"),
+                        ) {
+                            Text("Refresh stream")
+                        }
+                        TextButton(
+                            onClick = onOpenStremio,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("player_open_stremio_button"),
+                        ) {
+                            Text("Connect Stremio")
+                        }
                     }
-                    OutlinedButton(
-                        onClick = { copyToClipboard(context, "Stream URL", u) },
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("player_copy_url_button"),
-                    ) {
-                        Text("Copy URL")
-                    }
+
                     TextButton(
-                        onClick = onOpenStremio,
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("player_open_stremio_button"),
+                        onClick = { showTransportAdvanced = !showTransportAdvanced },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("player_advanced_transport_toggle"),
                     ) {
-                        Text("Stremio")
+                        Text(if (showTransportAdvanced) "Hide advanced transport info" else "Advanced transport info")
+                    }
+                    if (showTransportAdvanced) {
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Local loopback session URL", style = MaterialTheme.typography.labelMedium)
+                                Text(u, style = MaterialTheme.typography.bodySmall)
+                                OutlinedButton(
+                                    onClick = { copyToClipboard(context, "Stream URL", u) },
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("player_copy_url_button"),
+                                ) {
+                                    Text("Copy URL")
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        error?.let {
-            Box(Modifier.padding(16.dp)) {
+
+        error?.let { err ->
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val actionHint = when (recoveryAction) {
+                    PlayerRecoveryAction.RANGE_INTERNAL_ERROR ->
+                        "The player received an out-of-range HTTP 416 response from the local engine."
+                    PlayerRecoveryAction.COPY_UNAVAILABLE ->
+                        "This copy appears unavailable or withdrawn. Choose another copy below."
+                    else -> err.headline
+                }
                 ErrorCard(
-                    headline = it.headline,
-                    detail = it.detail,
+                    headline = actionHint,
+                    detail = err.detail,
                     retriable = true,
-                    onRetry = { attempt += 1 },
+                    onRetry = {
+                        remintAttempts = 0
+                        reconnectAttempts = 0
+                        attempt += 1
+                    },
                 )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (recoveryAction == PlayerRecoveryAction.RANGE_INTERNAL_ERROR) {
+                        OutlinedButton(
+                            onClick = onOpenDiagnostics,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("player_open_diagnostics_button"),
+                        ) {
+                            Text("Open Diagnostics")
+                        }
+                    }
+                    if ((availableStreams?.length() ?: 0) > 0) {
+                        OutlinedButton(
+                            onClick = { showCopyPicker = true },
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("player_choose_copy_button"),
+                        ) {
+                            Text("Choose another copy")
+                        }
+                    }
+                }
             }
         }
     }
+
+    if (showCopyPicker) {
+        val copies = availableStreams
+        AlertDialog(
+            onDismissRequest = { showCopyPicker = false },
+            title = { Text("Choose copy") },
+            text = {
+                if (copies == null || copies.length() == 0) {
+                    Text("No alternate copies available for this title.")
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                        items(count = copies.length(), key = { i -> "copy_$i" }) { i ->
+                            val c = copies.getJSONObject(i)
+                            val rid = c.optString("release_id")
+                            val isSelected = rid == activeReleaseId
+                            ListRow(
+                                title = c.optString("name").ifBlank { rid },
+                                subtitle = c.optString("description"),
+                                chip = if (isSelected) "Current" else "Play",
+                                chipColor = if (isSelected) MvColors.StatusOk else MvColors.StreamBridgeAccent,
+                                onClick = {
+                                    showCopyPicker = false
+                                    if (rid.isNotBlank() && rid != activeReleaseId) {
+                                        activeReleaseId = rid
+                                        remintAttempts = 0
+                                        reconnectAttempts = 0
+                                        onSwitchRelease(rid)
+                                    }
+                                },
+                            )
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showCopyPicker = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+}
+
+private fun findHttpStatusCause(error: Throwable?): Int? {
+    var cur: Throwable? = error
+    var depth = 0
+    while (cur != null && depth < 12) {
+        if (cur is HttpDataSource.InvalidResponseCodeException) {
+            return cur.responseCode
+        }
+        cur = cur.cause
+        depth++
+    }
+    return null
 }

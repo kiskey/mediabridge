@@ -1,39 +1,50 @@
 package org.mediavault.publisher
 
 import android.app.Application
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import org.mediavault.core.MvAndroidCore
+import org.mediavault.shared.CoreInitCoordinator
 import org.mediavault.shared.MvException
-import org.mediavault.shared.ffi
 
-/** §K.3: single-process; the FFI runtime is created in Application.onCreate().
- *  The Rust init() enforces the libsql-before-rusqlite ordering internally.
- *  Durable state lives in filesDir/mv-data (K.6 matrix) — process-death safe. */
+/**
+ * Single-process application holder (P0.1):
+ * Schedules Rust/libsql/SQLite initialization asynchronously on Dispatchers.IO
+ * so Application.onCreate() never blocks the Android main thread.
+ */
 class MvApp : Application() {
-    @Volatile
-    var core: MvAndroidCore? = null
-        private set
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    @Volatile
-    var initError: MvException? = null
-        private set
+    val coordinator: CoreInitCoordinator<MvAndroidCore> by lazy {
+        CoreInitCoordinator(
+            scope = appScope,
+            isLive = { it.isInitialized },
+            factory = {
+                val dataDir = getDir("mv-data", MODE_PRIVATE).absolutePath
+                MvAndroidCore(dataDir)
+            },
+        )
+    }
+
+    val core: MvAndroidCore?
+        get() = coordinator.currentCore
+
+    val initError: MvException?
+        get() = coordinator.currentError
 
     override fun onCreate() {
         super.onCreate()
-        ensureInitialized()
+        coordinator.ensureStartedAsync("Opening MediaVault library and database…")
     }
 
-    @Synchronized
+    suspend fun awaitCore(): MvAndroidCore? = coordinator.awaitCore()
+
     fun ensureInitialized(): MvAndroidCore? {
-        core?.takeIf { it.isInitialized }?.let { return it }
+        coordinator.ensureStartedAsync("Retrying MediaVault startup…")
         return try {
-            val dataDir = getDir("mv-data", MODE_PRIVATE).absolutePath
-            val instance = ffi { MvAndroidCore(dataDir) }
-            core = instance
-            initError = null
-            instance
+            coordinator.currentCore
         } catch (e: MvException) {
-            core = null
-            initError = e
             null
         }
     }

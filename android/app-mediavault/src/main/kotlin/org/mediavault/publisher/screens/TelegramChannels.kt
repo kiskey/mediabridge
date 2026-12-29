@@ -1,7 +1,5 @@
 package org.mediavault.publisher.screens
 
-import android.app.Activity
-import android.view.WindowManager
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -11,45 +9,45 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.core.MvAndroidCore
+import org.mediavault.publisher.MetaReviewHelper
 import org.mediavault.shared.*
 
 /**
- * MV-S4 Telegram sign-in: api credentials → phone → code → 2FA
- * (only when the engine reports PasswordRequired — acceptance A3).
- * Fixes B-8 (bare JSON string), B-15 (FLAG_SECURE), and adds upload-limits probe (A5).
+ * MV-S4 Telegram sign-in: api credentials → phone → code (with 60s/FloodWait resend
+ * cooldown) → 2FA (only when PasswordRequired). Protected by WindowSecureEffect.
  */
 @Composable
 fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    var step by remember { mutableStateOf(0) } // 0 creds, 1 phone, 2 code, 3 password, 4 done
+    var step by remember { mutableIntStateOf(0) } // 0 creds, 1 phone, 2 code, 3 password, 4 done
     var apiId by remember { mutableStateOf("") }
     var apiHash by remember { mutableStateOf("") }
     var phone by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var resendCooldownSec by remember { mutableIntStateOf(0) }
+    var showLimitsAdvanced by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<MvException?>(null) }
     var infoLine by remember { mutableStateOf<String?>(null) }
-    var sessionFile by remember { mutableStateOf<String?>(null) }
     var limitsLine by remember { mutableStateOf<String?>(null) }
 
-    // B-15: FLAG_SECURE on credential surface (api_hash / code / 2FA password)
-    DisposableEffect(context) {
-        val window = (context as? Activity)?.window
-        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    WindowSecureEffect(true)
+
+    LaunchedEffect(resendCooldownSec) {
+        if (resendCooldownSec > 0) {
+            delay(1000L)
+            resendCooldownSec -= 1
         }
     }
 
@@ -57,11 +55,10 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
         withContext(Dispatchers.IO) {
             runCatching { JSONObject(core.tgStatus()) }.onSuccess { st ->
                 withContext(Dispatchers.Main) {
-                    sessionFile = st.optString("session_file").takeIf { it.isNotBlank() }
                     when {
                         st.optBoolean("authorized", false) -> {
                             step = 4
-                            infoLine = "Signed in. Session active."
+                            infoLine = "Telegram connected. Your session stays on this device."
                         }
                         st.optBoolean("configured", false) -> step = 1
                     }
@@ -74,6 +71,7 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .imePadding()
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -82,6 +80,7 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
         Text(
             if (step == 4) "Connected" else "Step $displayStep of 3",
             style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
         )
         error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { error = null }) }
         infoLine?.let { InfoBanner(it, BannerTone.Ok) }
@@ -90,23 +89,27 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
         when (step) {
             0 -> {
                 Text(
-                    "Create an app at my.telegram.org, then enter the api_id and api_hash here.",
+                    "MediaVault uploads media through your own Telegram client API credentials. Create an app at my.telegram.org and enter your api_id and api_hash below.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 OutlinedTextField(
-                    apiId, { apiId = it },
+                    value = apiId,
+                    onValueChange = { apiId = it.filter(Char::isDigit) },
                     label = { Text("api_id (number)") },
+                    singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("tg_api_id_input"),
                 )
                 OutlinedTextField(
-                    apiHash, { apiHash = it },
+                    value = apiHash,
+                    onValueChange = { apiHash = it },
                     label = { Text("api_hash") },
+                    singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth().testTag("tg_api_hash_input"),
                 )
                 Button(
                     enabled = apiId.trim().toLongOrNull() != null && apiHash.isNotBlank() && !busy,
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("tg_setup_continue"),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("tg_setup_continue"),
                     onClick = {
                         val parsedId = apiId.trim().toLongOrNull() ?: return@Button
                         busy = true
@@ -123,54 +126,76 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                 ) { Text("Continue") }
             }
             1 -> {
+                Text(
+                    "Enter your Telegram phone number in international format (for example +15551234567).",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
                 OutlinedTextField(
-                    phone, { phone = it },
+                    value = phone,
+                    onValueChange = { phone = it },
                     label = { Text("Phone number (+…)") },
+                    singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("tg_phone_input"),
                 )
                 Button(
-                    enabled = phone.isNotBlank() && !busy,
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("tg_send_code"),
+                    enabled = phone.isNotBlank() && resendCooldownSec == 0 && !busy,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("tg_send_code"),
                     onClick = {
                         busy = true
                         error = null
                         scope.launch(Dispatchers.IO) {
                             try {
                                 ffi { core.tgRequestCode(phone.trim()) }
-                                withContext(Dispatchers.Main) { busy = false; step = 2 }
+                                withContext(Dispatchers.Main) {
+                                    busy = false
+                                    resendCooldownSec = 60
+                                    step = 2
+                                }
                             } catch (e: MvException) {
-                                withContext(Dispatchers.Main) { busy = false; error = e }
+                                val wait = MetaReviewHelper.parseFloodWaitSeconds(e)
+                                withContext(Dispatchers.Main) {
+                                    busy = false
+                                    if (wait > 0) resendCooldownSec = wait
+                                    error = e
+                                }
                             }
                         }
                     },
-                ) { Text("Send code") }
+                ) {
+                    Text(if (resendCooldownSec > 0) "Wait ${resendCooldownSec}s before sending" else "Send code")
+                }
                 TextButton(
                     onClick = { step = 0 },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) { Text("Change api_id / api_hash") }
             }
             2 -> {
+                Text(
+                    "Enter the verification code sent to your Telegram app.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
                 OutlinedTextField(
-                    code, { code = it },
+                    value = code,
+                    onValueChange = { code = it },
                     label = { Text("Login code") },
+                    singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("tg_code_input"),
                 )
                 Button(
                     enabled = code.isNotBlank() && !busy,
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("tg_submit_code"),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("tg_submit_code"),
                     onClick = {
                         busy = true
                         error = null
                         scope.launch(Dispatchers.IO) {
                             try {
-                                // B-8 fix: core.tgSignIn returns decoded "Authenticated" | "PasswordRequired"
                                 val next = ffi { core.tgSignIn(code.trim()) }
                                 withContext(Dispatchers.Main) {
                                     busy = false
                                     if (next.contains("PasswordRequired")) {
                                         step = 3
                                     } else {
-                                        infoLine = "Signed in. Session saved."
+                                        infoLine = "Telegram connected. Session saved on device."
                                         step = 4
                                     }
                                 }
@@ -180,17 +205,50 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                         }
                     },
                 ) { Text("Sign in") }
+                OutlinedButton(
+                    enabled = phone.isNotBlank() && resendCooldownSec == 0 && !busy,
+                    onClick = {
+                        busy = true
+                        error = null
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                ffi { core.tgRequestCode(phone.trim()) }
+                                withContext(Dispatchers.Main) {
+                                    busy = false
+                                    resendCooldownSec = 60
+                                    infoLine = "Code requested."
+                                }
+                            } catch (e: MvException) {
+                                val wait = MetaReviewHelper.parseFloodWaitSeconds(e)
+                                withContext(Dispatchers.Main) {
+                                    busy = false
+                                    if (wait > 0) resendCooldownSec = wait
+                                    error = e
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("tg_resend_code"),
+                ) {
+                    Text(if (resendCooldownSec > 0) "Resend available in ${resendCooldownSec}s" else "Resend code")
+                }
             }
             3 -> {
+                Text(
+                    "Your Telegram account has two-step verification enabled.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
                 OutlinedTextField(
-                    password, { password = it },
+                    value = password,
+                    onValueChange = { password = it },
                     label = { Text("Two-factor password") },
+                    singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth().testTag("tg_2fa_input"),
                 )
                 Button(
                     enabled = password.isNotBlank() && !busy,
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("tg_submit_2fa"),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("tg_submit_2fa"),
                     onClick = {
                         busy = true
                         error = null
@@ -199,7 +257,7 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                                 ffi { core.tgCheckPassword(password) }
                                 withContext(Dispatchers.Main) {
                                     busy = false
-                                    infoLine = "Signed in. Session saved."
+                                    infoLine = "Telegram connected. Session saved on device."
                                     step = 4
                                 }
                             } catch (e: MvException) {
@@ -210,58 +268,77 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                 ) { Text("Verify password") }
             }
             4 -> {
-                sessionFile?.let {
-                    Text("Session file: $it", style = MaterialTheme.typography.bodySmall)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onDone,
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("tg_done_button"),
-                    ) { Text("Done") }
-                    OutlinedButton(
-                        enabled = !busy,
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("tg_check_limits_button"),
-                        onClick = {
-                            busy = true
-                            error = null
-                            scope.launch(Dispatchers.IO) {
-                                try {
-                                    val lim = JSONObject(ffi { core.tgFetchLimits() })
-                                    val maxBytes = lim.optLong("max_file_bytes")
-                                    val maxParts = lim.optInt("max_file_parts")
-                                    withContext(Dispatchers.Main) {
-                                        busy = false
-                                        limitsLine = "Upload limits: ${formatBytes(maxBytes)} max, $maxParts parts max"
-                                    }
-                                } catch (e: MvException) {
-                                    withContext(Dispatchers.Main) { busy = false; error = e }
-                                }
-                            }
-                        },
-                    ) { Text("Check upload limits") }
-                }
-                TextButton(
-                    onClick = {
-                        scope.launch(Dispatchers.IO) {
-                            runCatching { ffi { core.tgLogout() } }
-                            withContext(Dispatchers.Main) {
-                                infoLine = "Signed out."
-                                limitsLine = null
-                                step = 1
-                            }
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Telegram session", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                            StatusChip("Connected", MvColors.StatusOk)
                         }
-                    },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("tg_sign_out_button"),
-                ) { Text("Sign out") }
+                        Text(
+                            "Signed in and ready to upload encrypted records and catalog snapshots.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                Button(
+                    onClick = onDone,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("tg_done_button"),
+                ) { Text("Done") }
+                TextButton(
+                    onClick = { showLimitsAdvanced = !showLimitsAdvanced },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(if (showLimitsAdvanced) "Hide advanced session tools" else "Advanced session tools") }
+
+                if (showLimitsAdvanced) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            enabled = !busy,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("tg_check_limits_button"),
+                            onClick = {
+                                busy = true
+                                error = null
+                                scope.launch(Dispatchers.IO) {
+                                    try {
+                                        val lim = JSONObject(ffi { core.tgFetchLimits() })
+                                        val maxBytes = lim.optLong("max_file_bytes")
+                                        val maxParts = lim.optInt("max_file_parts")
+                                        withContext(Dispatchers.Main) {
+                                            busy = false
+                                            limitsLine = "Account upload ceiling: ${formatBytes(maxBytes)} max per object, $maxParts parts max"
+                                        }
+                                    } catch (e: MvException) {
+                                        withContext(Dispatchers.Main) { busy = false; error = e }
+                                    }
+                                }
+                            },
+                        ) { Text("Fetch account limits") }
+                        TextButton(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    runCatching { ffi { core.tgLogout() } }
+                                    withContext(Dispatchers.Main) {
+                                        infoLine = "Signed out."
+                                        limitsLine = null
+                                        step = 1
+                                    }
+                                }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("tg_sign_out_button"),
+                        ) { Text("Sign out", color = MaterialTheme.colorScheme.error) }
+                    }
+                }
             }
         }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
     }
 }
 
 /**
- * MV-S5 Channels — the only place invite links appear in either app (R1).
- * Supports invite/public and by-id modes, channel policy editor (A6), and
- * registry update status line.
+ * MV-S5 Channels (P1.3 & P2.3):
+ * - Separates Metadata, Storage, and Directory channels with plain-language role cards.
+ * - Clarifies local confirmation ("Confirm configured" / "Configured (local)") so local
+ *   confirmation is never presented as a live Telegram write verification.
+ * - Includes all 3 supported distribution policies: spread, fill-first, round-robin.
  */
 @Composable
 fun ChannelsScreen(core: MvAndroidCore) {
@@ -276,7 +353,7 @@ fun ChannelsScreen(core: MvAndroidCore) {
     var label by remember { mutableStateOf("") }
     var policy by remember { mutableStateOf("spread") }
     var replicas by remember { mutableStateOf("2") }
-    var policySummary by remember { mutableStateOf("Policy: spread • replicas: 2") }
+    var policySummary by remember { mutableStateOf("Policy: spread • 2 replicas") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<MvException?>(null) }
     var registryLine by remember { mutableStateOf<String?>(null) }
@@ -284,12 +361,12 @@ fun ChannelsScreen(core: MvAndroidCore) {
 
     fun loadPolicySummary() = scope.launch(Dispatchers.IO) {
         runCatching { core.configGet() }.onSuccess { toml ->
-            val p = Regex("""distribution_policy\s*=\s*"([^"]+)"""").find(toml)?.groupValues?.get(1) ?: "spread"
-            val r = Regex("""replica_count\s*=\s*(\d+)""").find(toml)?.groupValues?.get(1) ?: "2"
+            val p = ConfigSecretCodec.readTomlString(toml, "distribution_policy", "publish") ?: "spread"
+            val r = ConfigSecretCodec.readTomlScalar(toml, "replica_count", "publish") ?: "2"
             withContext(Dispatchers.Main) {
                 policy = p
                 replicas = r
-                policySummary = "Policy: $p • replicas: $r"
+                policySummary = "Policy: $p • $r replica(s)"
             }
         }
     }
@@ -309,6 +386,17 @@ fun ChannelsScreen(core: MvAndroidCore) {
         loadPolicySummary()
     }
 
+    val grouped = remember(channels) {
+        listOf(
+            "metadata" to ("Metadata channel" to "Carries signed catalog snapshots and key rotation notices."),
+            "storage" to ("Storage channels" to "Hold your encrypted media objects across configured replicas."),
+            "directory" to ("Directory channel" to "Optional public or private discovery pointer for followers."),
+        ).mapNotNull { (k, meta) ->
+            val items = channels.filter { it.optString("kind") == k }
+            if (items.isEmpty() && channels.isNotEmpty() && k == "directory") null else Triple(k, meta, items)
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             Row(
@@ -324,54 +412,82 @@ fun ChannelsScreen(core: MvAndroidCore) {
                     modifier = Modifier.heightIn(min = 48.dp).testTag("edit_channel_policy"),
                 ) { Text("Policy") }
             }
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                InfoBanner(
+                    text = "Note: Marking a channel as configured records your confirmation locally; Telegram post permissions are verified when uploading.",
+                    tone = BannerTone.Info,
+                )
+            }
             registryLine?.let {
-                Box(Modifier.padding(horizontal = 16.dp)) { InfoBanner(it, BannerTone.Info) }
+                Box(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) { InfoBanner(it, BannerTone.Info) }
             }
             error?.let {
-                Box(Modifier.padding(horizontal = 16.dp)) {
+                Box(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
                     ErrorCard(it.headline, it.detail, it.retriable, onRetry = { error = null; refresh() })
                 }
             }
             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 88.dp)) {
-                items(channels) { c ->
-                    val verified = c.optBoolean("verified")
-                    val lbl = c.optString("label")
-                    ListRow(
-                        title = lbl,
-                        subtitle = "${c.optString("kind")} • ${c.optString("visibility")} • ${c.optString("reference")}",
-                        chip = if (verified) "verified" else "unverified",
-                        chipColor = if (verified) MvColors.StatusOk else MvColors.StatusNeutral,
-                        onClick = null,
-                    )
-                    Row(Modifier.padding(horizontal = 16.dp)) {
-                        if (!verified) {
-                            TextButton(
-                                onClick = {
-                                    scope.launch(Dispatchers.IO) {
-                                        try {
-                                            ffi { core.channelVerify(lbl) }
-                                            refresh()
-                                        } catch (e: MvException) {
-                                            withContext(Dispatchers.Main) { error = e }
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) { Text("Run verify") }
-                        }
-                        TextButton(
-                            onClick = { confirmRemove = lbl },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) { Text("Remove") }
-                    }
-                    HorizontalDivider()
-                }
                 if (channels.isEmpty()) {
                     item {
                         EmptyState(
-                            "No channels yet. Add a public channel, private invite, or numeric ID to store your media.",
+                            "No channels configured yet. Add a metadata channel and one or more storage channels.",
                             "Add channel",
                         ) { showAdd = true }
+                    }
+                } else {
+                    grouped.forEach { (_, meta, groupItems) ->
+                        val (heading, desc) = meta
+                        item {
+                            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                Text(heading, style = MaterialTheme.typography.titleMedium)
+                                Text(desc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        if (groupItems.isEmpty()) {
+                            item {
+                                Text(
+                                    "None added yet.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                                )
+                                HorizontalDivider()
+                            }
+                        } else {
+                            items(groupItems) { c ->
+                                val configured = c.optBoolean("verified")
+                                val lbl = c.optString("label")
+                                ListRow(
+                                    title = lbl,
+                                    subtitle = "${c.optString("visibility")} • ${c.optString("reference")}",
+                                    chip = if (configured) "Configured (local)" else "Needs confirm",
+                                    chipColor = if (configured) MvColors.StatusOk else MvColors.StatusWarn,
+                                    onClick = null,
+                                )
+                                Row(Modifier.padding(horizontal = 16.dp)) {
+                                    if (!configured) {
+                                        TextButton(
+                                            onClick = {
+                                                scope.launch(Dispatchers.IO) {
+                                                    try {
+                                                        ffi { core.channelVerify(lbl) }
+                                                        refresh()
+                                                    } catch (e: MvException) {
+                                                        withContext(Dispatchers.Main) { error = e }
+                                                    }
+                                                }
+                                            },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) { Text("Confirm configured") }
+                                    }
+                                    TextButton(
+                                        onClick = { confirmRemove = lbl },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) { Text("Remove") }
+                                }
+                                HorizontalDivider()
+                            }
+                        }
                     }
                 }
             }
@@ -387,8 +503,8 @@ fun ChannelsScreen(core: MvAndroidCore) {
 
     confirmRemove?.let { label0 ->
         ConfirmDialog(
-            "Remove $label0?",
-            "The channel reference is removed from this publisher. Tombstones are not affected.",
+            "Remove channel \"$label0\"?",
+            "The channel reference is removed from this publisher. Published catalog tombstones are not affected.",
             "Remove",
             onConfirm = {
                 confirmRemove = null
@@ -406,6 +522,11 @@ fun ChannelsScreen(core: MvAndroidCore) {
     }
 
     if (showPolicy) {
+        val policyDesc = when (policy) {
+            "spread" -> "Writes each replica across distinct channels with the highest free capacity."
+            "round-robin" -> "Cycles objects evenly across all configured storage channels in order."
+            else -> "Fills the primary channel first before spilling to secondary channels."
+        }
         AlertDialog(
             onDismissRequest = { showPolicy = false },
             title = { Text("Distribution policy") },
@@ -413,14 +534,18 @@ fun ChannelsScreen(core: MvAndroidCore) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(policy == "spread", { policy = "spread" }, label = { Text("spread") })
+                        FilterChip(policy == "round-robin", { policy = "round-robin" }, label = { Text("round-robin") })
                         FilterChip(policy == "fill-first", { policy = "fill-first" }, label = { Text("fill-first") })
                     }
+                    Text(policyDesc, style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(
                         replicas,
                         { replicas = it.filter(Char::isDigit) },
                         label = { Text("Replica count (>= 1)") },
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("policy_replicas_input"),
                     )
+                    Text("Applies at the next staged/published release.", style = MaterialTheme.typography.labelSmall)
                 }
             },
             confirmButton = {
@@ -435,7 +560,7 @@ fun ChannelsScreen(core: MvAndroidCore) {
                                 withContext(Dispatchers.Main) {
                                     busy = false
                                     showPolicy = false
-                                    policySummary = "Policy: $policy • replicas: $replicaCount"
+                                    policySummary = "Policy: $policy • $replicaCount replica(s)"
                                 }
                             } catch (e: MvException) {
                                 withContext(Dispatchers.Main) { busy = false; error = e }
@@ -469,18 +594,21 @@ fun ChannelsScreen(core: MvAndroidCore) {
                         OutlinedTextField(
                             reference, { reference = it },
                             label = { Text("t.me/+hash, +hash, @username or t.me/name") },
+                            singleLine = true,
                             modifier = Modifier.fillMaxWidth().testTag("channel_ref_input"),
                         )
                     } else {
                         OutlinedTextField(
                             byIdText, { byIdText = it.filter { ch -> ch.isDigit() || ch == '-' } },
                             label = { Text("Telegram channel numeric ID") },
+                            singleLine = true,
                             modifier = Modifier.fillMaxWidth().testTag("channel_id_input"),
                         )
                     }
                     OutlinedTextField(
                         label, { label = it },
                         label = { Text("Label (optional)") },
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("channel_label_input"),
                     )
                 }
@@ -510,7 +638,7 @@ fun ChannelsScreen(core: MvAndroidCore) {
                                         withContext(Dispatchers.Main) { registryLine = "Registry update: $detail" }
                                     }
                                     .onFailure {
-                                        withContext(Dispatchers.Main) { registryLine = "Registry update: failed (retriable)" }
+                                        withContext(Dispatchers.Main) { registryLine = "Registry update: pending (retriable)" }
                                     }
                                 withContext(Dispatchers.Main) {
                                     busy = false

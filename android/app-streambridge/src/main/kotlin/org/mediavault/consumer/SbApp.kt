@@ -1,38 +1,50 @@
 package org.mediavault.consumer
 
 import android.app.Application
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import org.mediavault.core.SbAndroidCore
+import org.mediavault.shared.CoreInitCoordinator
 import org.mediavault.shared.MvException
-import org.mediavault.shared.ffi
 
-/** §K.3: single-process core init; durable state in filesDir/sb-data.
- *  The local HTTP server runs as a foreground service while enabled. */
+/**
+ * Single-process core init (P0.1):
+ * Schedules StreamBridgeCore startup off the Android main thread via [CoreInitCoordinator]
+ * while preserving [core] / [initError] / [ensureInitialized] contracts.
+ */
 class SbApp : Application() {
-    @Volatile
-    var core: SbAndroidCore? = null
-        private set
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    @Volatile
-    var initError: MvException? = null
-        private set
+    val coordinator: CoreInitCoordinator<SbAndroidCore> by lazy {
+        CoreInitCoordinator(
+            scope = appScope,
+            isLive = { it.isInitialized },
+            factory = {
+                val dataDir = getDir("sb-data", MODE_PRIVATE).absolutePath
+                SbAndroidCore(dataDir)
+            },
+        )
+    }
+
+    val core: SbAndroidCore?
+        get() = coordinator.currentCore
+
+    val initError: MvException?
+        get() = coordinator.currentError
 
     override fun onCreate() {
         super.onCreate()
-        ensureInitialized()
+        coordinator.ensureStartedAsync("Opening StreamBridge catalog and playback engine…")
     }
 
-    @Synchronized
+    suspend fun awaitCore(): SbAndroidCore? = coordinator.awaitCore()
+
     fun ensureInitialized(): SbAndroidCore? {
-        core?.takeIf { it.isInitialized }?.let { return it }
+        coordinator.ensureStartedAsync("Retrying StreamBridge startup…")
         return try {
-            val dataDir = getDir("sb-data", MODE_PRIVATE).absolutePath
-            val instance = ffi { SbAndroidCore(dataDir) }
-            core = instance
-            initError = null
-            instance
+            coordinator.currentCore
         } catch (e: MvException) {
-            core = null
-            initError = e
             null
         }
     }

@@ -1,19 +1,23 @@
 package org.mediavault.publisher.screens
 
 import android.app.Activity
-import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -21,107 +25,143 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.core.MvAndroidCore
+import org.mediavault.publisher.MetaReviewHelper
+import org.mediavault.publisher.R
 import org.mediavault.shared.*
 
 /**
- * MV-S1 Onboarding (with live checklist badges), MV-S2 Identity create,
- * MV-S3 Backup/Restore/Rotate (Section C.1).
- *
- * Security fixes:
- * - B-9: Removed hardcoded "mediavault-local" fallback passphrase; backup
- *   always requires a user-entered passphrase with >=8 char warning.
- * - B-14: Wired identity rotation with double confirmation + signed statement copy.
- * - B-15: FLAG_SECURE applied via DisposableEffect (set on enter, cleared on exit).
+ * MV-S1 Onboarding with persistent live Setup Checklist (P1.10), MV-S2 Identity create,
+ * and MV-S3 Backup/Restore/Rotate with FLAG_SECURE + bounded SAF reads.
  */
 @Composable
 fun OnboardingScreen(
     core: MvAndroidCore,
-    onDoneIdentity: () -> Unit,
+    onOpenIdentity: () -> Unit,
     onRestoreBackup: () -> Unit,
+    onOpenTelegram: () -> Unit,
+    onOpenChannels: () -> Unit,
+    onOpenAddMedia: () -> Unit,
     onDoneLibrary: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
-    var started by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<MvException?>(null) }
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("mv_ui", Activity.MODE_PRIVATE) }
     var hasIdentity by remember { mutableStateOf(false) }
     var hasTelegram by remember { mutableStateOf(false) }
-    var hasChannels by remember { mutableStateOf(false) }
+    var hasMetaChannel by remember { mutableStateOf(false) }
+    var hasStorageChannel by remember { mutableStateOf(false) }
+    var hasConfirmedChannel by remember { mutableStateOf(false) }
+    var hasRelease by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
+    val backedUp = remember(hasIdentity) { prefs.getBoolean("identity_backed_up", false) }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             runCatching { hasIdentity = core.identityExists() }
             runCatching {
-                val tg = JSONObject(core.tgStatus())
-                hasTelegram = tg.optBoolean("authorized", false)
+                hasTelegram = JSONObject(core.tgStatus()).optBoolean("authorized", false)
             }
             runCatching {
-                hasChannels = JSONArray(core.channelList()).length() > 0
+                val arr = JSONArray(core.channelList())
+                val chs = (0 until arr.length()).map { arr.getJSONObject(it) }
+                hasMetaChannel = chs.any { it.optString("kind") == "metadata" }
+                hasStorageChannel = chs.any { it.optString("kind") == "storage" }
+                hasConfirmedChannel = chs.any { it.optString("kind") == "storage" && it.optBoolean("verified") }
             }
+            runCatching {
+                hasRelease = JSONArray(core.libraryList()).length() > 0
+            }
+            withContext(Dispatchers.Main) { loading = false }
+        }
+    }
+
+    val steps = remember(hasIdentity, backedUp, hasTelegram, hasMetaChannel, hasStorageChannel, hasConfirmedChannel, hasRelease) {
+        MetaReviewHelper.buildSetupChecklist(
+            hasIdentity = hasIdentity,
+            backedUp = backedUp,
+            hasTelegram = hasTelegram,
+            hasMetadataChannel = hasMetaChannel,
+            hasStorageChannel = hasStorageChannel,
+            hasConfirmedChannel = hasConfirmedChannel,
+            hasRelease = hasRelease,
+            onOpenIdentity = onOpenIdentity,
+            onOpenTelegram = onOpenTelegram,
+            onOpenChannels = onOpenChannels,
+            onOpenAddMedia = onOpenAddMedia,
+        )
+    }
+
+    val nextAction: () -> Unit = {
+        when {
+            !hasIdentity -> onOpenIdentity()
+            !hasTelegram -> onOpenTelegram()
+            !hasStorageChannel || !hasMetaChannel -> onOpenChannels()
+            else -> onDoneLibrary()
         }
     }
 
     Column(
         Modifier
             .fillMaxSize()
-            .padding(24.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp)
+            .widthIn(max = 600.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text("MediaVault", style = MaterialTheme.typography.displaySmall)
         Spacer(Modifier.height(12.dp))
-        Text(
-            "Publish your media to your own Telegram storage. Local encryption. You keep the keys.",
-            style = MaterialTheme.typography.bodyLarge,
+        Icon(
+            Icons.Outlined.Key,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(48.dp),
         )
-        Spacer(Modifier.height(16.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            StatusChip(
-                if (hasIdentity) "Identity ✓" else "Identity",
-                if (hasIdentity) MvColors.StatusOk else MvColors.StatusNeutral,
-            )
-            StatusChip(
-                if (hasTelegram) "Telegram ✓" else "Telegram",
-                if (hasTelegram) MvColors.StatusOk else MvColors.StatusNeutral,
-            )
-            StatusChip(
-                if (hasChannels) "Channels ✓" else "Channels",
-                if (hasChannels) MvColors.StatusOk else MvColors.StatusNeutral,
+        Text("MediaVault", style = MaterialTheme.typography.displaySmall)
+        Text(
+            stringResource(R.string.onboarding_body),
+            style = MaterialTheme.typography.bodyLarge,
+            textAlign = TextAlign.Center,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (loading) {
+            CircularProgressIndicator()
+        } else {
+            SetupChecklistCard(
+                title = "Setup checklist",
+                steps = steps,
+                onContinueSetup = nextAction,
+                continueLabel = if (!hasIdentity) "Create publisher identity" else "Continue setup",
             )
         }
-        Spacer(Modifier.height(24.dp))
-        if (started) CircularProgressIndicator()
-        Button(
-            enabled = !started,
-            modifier = Modifier.heightIn(min = 48.dp).testTag("onboarding_get_started"),
-            onClick = {
-                started = true
-                error = null
-                scope.launch(Dispatchers.IO) {
-                    try {
-                        val has = ffi { core.identityExists() }
-                        withContext(Dispatchers.Main) {
-                            started = false
-                            if (has) onDoneLibrary() else onDoneIdentity()
-                        }
-                    } catch (e: MvException) {
-                        withContext(Dispatchers.Main) {
-                            started = false
-                            error = e
-                        }
-                    }
-                }
-            },
-        ) { Text("Get started") }
-        TextButton(
-            onClick = onRestoreBackup,
-            modifier = Modifier.heightIn(min = 48.dp).testTag("onboarding_restore_backup"),
-        ) { Text("I have a publisher backup") }
-        error?.let { ErrorCard(it.headline, it.detail, it.retriable) }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onRestoreBackup,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("onboarding_restore_backup"),
+            ) { Text("Restore backup") }
+            TextButton(
+                onClick = onDoneLibrary,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("onboarding_get_started"),
+            ) { Text("Open library") }
+        }
     }
 }
 
 @Composable
-fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Boolean = false) {
+fun IdentityScreen(
+    core: MvAndroidCore,
+    onDone: () -> Unit,
+    startOnRestore: Boolean = false,
+) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var info by remember { mutableStateOf<JSONObject?>(null) }
@@ -130,17 +170,11 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
     var okLine by remember { mutableStateOf<String?>(null) }
     var passphrase by remember { mutableStateOf("") }
     var showRestore by remember { mutableStateOf(startOnRestore) }
-    var rotationStep by remember { mutableStateOf(0) } // 0 idle, 1 confirm, 2 final confirm
+    var showRotationSection by remember { mutableStateOf(false) }
+    var rotationStep by remember { mutableIntStateOf(0) } // 0 idle, 1 confirm, 2 final confirm
     var rotationStatementB64 by remember { mutableStateOf<String?>(null) }
 
-    // FLAG_SECURE scoped to this credential screen (S2)
-    DisposableEffect(context) {
-        val window = (context as? Activity)?.window
-        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-    }
+    WindowSecureEffect(true)
 
     LaunchedEffect(startOnRestore) {
         if (!startOnRestore) {
@@ -154,7 +188,6 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
         }
     }
 
-    // Backup → SAF CreateDocument with the user-chosen passphrase bytes
     val pendingBackup = remember { mutableStateOf<ByteArray?>(null) }
     val saveBackup = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -169,7 +202,7 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
                         .edit().putBoolean("identity_backed_up", true).apply()
                     withContext(Dispatchers.Main) {
                         error = null
-                        okLine = "Encrypted backup saved."
+                        okLine = "Encrypted backup exported. Keep both this file and your passphrase safe."
                     }
                 } catch (e: Exception) {
                     val detail = escapeJsonString(e.message ?: "backup write failed")
@@ -184,13 +217,18 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
     val pickBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch(Dispatchers.IO) {
             try {
-                val data = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+                val data = context.contentResolver.openInputStream(uri)?.use {
+                    readBoundedBytes(it, maxBytes = 1_048_576)
+                } ?: ByteArray(0)
                 if (data.isEmpty()) {
                     throw MvException("""{"domain":"mv","code":"E_IO","kind":"usage","detail":"Selected backup file is empty or unreadable.","retriable":false}""")
                 }
                 val json = ffi { core.identityRestore(data, passphrase) }
+                context.getSharedPreferences("mv_ui", Activity.MODE_PRIVATE)
+                    .edit().putBoolean("identity_backed_up", true).apply()
                 withContext(Dispatchers.Main) {
                     info = JSONObject(json)
+                    showRestore = false
                     okLine = "Identity restored."
                     error = null
                 }
@@ -204,6 +242,7 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .imePadding()
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -212,14 +251,17 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
             style = MaterialTheme.typography.headlineSmall,
         )
         okLine?.let { InfoBanner(it, BannerTone.Ok) }
-        error?.let { ErrorCard(it.headline, it.detail, it.retriable) }
+        error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { error = null }) }
 
         if (!showRestore) {
             if (info == null) {
-                Text("This ID signs everything you publish. Back it up.", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Your Ed25519 publisher identity signs every release, catalog update, and discovery notice. Losing this key permanently ends signing control for this publisher ID.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
                 Button(
                     enabled = !busy,
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("create_identity_button"),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("create_identity_button"),
                     onClick = {
                         busy = true
                         scope.launch(Dispatchers.IO) {
@@ -228,14 +270,14 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
                                 withContext(Dispatchers.Main) {
                                     info = JSONObject(json)
                                     busy = false
-                                    okLine = "Identity created. Choose a passphrase and back it up now."
+                                    okLine = "Identity created. Export an encrypted backup right below."
                                 }
                             } catch (e: MvException) {
                                 withContext(Dispatchers.Main) { busy = false; error = e }
                             }
                         }
                     },
-                ) { Text("Create publisher") }
+                ) { Text("Create publisher identity") }
                 TextButton(
                     onClick = { showRestore = true },
                     modifier = Modifier.heightIn(min = 48.dp),
@@ -247,11 +289,12 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
                 onValueChange = { passphrase = it },
                 label = { Text("Backup passphrase") },
                 visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("restore_passphrase_input"),
             )
             Button(
                 enabled = passphrase.isNotBlank() && !busy,
-                modifier = Modifier.heightIn(min = 48.dp).testTag("pick_backup_button"),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("pick_backup_button"),
                 onClick = { pickBackup.launch(arrayOf("application/json", "*/*")) },
             ) { Text("Choose backup file") }
             TextButton(
@@ -261,32 +304,49 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
         }
 
         info?.let { i ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("publisher_id = ${i.optString("publisher_id")}", style = MaterialTheme.typography.bodyMedium)
-                    Text("fingerprint  = ${i.optString("fingerprint")}", style = MaterialTheme.typography.bodyMedium)
-                    Text("key history  = ${i.optInt("key_history")} rotation(s)", style = MaterialTheme.typography.bodySmall)
-                    Spacer(Modifier.height(4.dp))
-                    // B-9: require explicit user-entered passphrase before backup (NO default fallback!)
+            val pubId = i.optString("publisher_id")
+            val fp = i.optString("fingerprint")
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Publisher ID", style = MaterialTheme.typography.labelMedium)
+                    Text(pubId, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text("Fingerprint", style = MaterialTheme.typography.labelMedium)
+                    Text(fp, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text("Key rotations: ${i.optInt("key_history")}", style = tabularBodySmall())
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = { copyToClipboard(context, "Publisher ID", pubId) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text("Copy ID") }
+                        TextButton(
+                            onClick = { copyToClipboard(context, "Fingerprint", fp) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text("Copy fingerprint") }
+                    }
+                    HorizontalDivider()
+                    Text("Encrypted backup", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Choose a strong passphrase to encrypt your backup file. MediaVault never stores your backup passphrase.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     OutlinedTextField(
                         value = passphrase,
                         onValueChange = { passphrase = it },
-                        label = { Text("Backup passphrase (required)") },
+                        label = { Text("Backup passphrase") },
                         visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("backup_passphrase_input"),
                     )
-                    if (passphrase.isNotEmpty() && passphrase.length < 8) {
-                        Text(
-                            "Warning: passphrases shorter than 8 characters are weak.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MvColors.StatusWarn,
-                        )
+                    val strengthLabel = when {
+                        passphrase.isEmpty() -> null
+                        passphrase.length < 8 -> "Weak passphrase (use at least 8 characters)" to MvColors.StatusFail
+                        passphrase.length < 14 -> "Fair passphrase (14+ characters recommended)" to MvColors.StatusWarn
+                        else -> "Strong passphrase" to MvColors.StatusOk
+                    }
+                    strengthLabel?.let { (msg, col) ->
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = col)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = onDone,
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("identity_continue_button"),
-                        ) { Text("Continue") }
                         OutlinedButton(
                             enabled = passphrase.isNotEmpty() && !busy,
                             modifier = Modifier.heightIn(min = 48.dp).testTag("identity_backup_button"),
@@ -307,19 +367,29 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
                                 }
                             },
                         ) { Text("Back up now") }
+                        Button(
+                            onClick = onDone,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("identity_continue_button"),
+                        ) { Text("Continue") }
                     }
-                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                    // B-14: identity rotation (double confirmation)
-                    OutlinedButton(
-                        enabled = !busy,
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("identity_rotate_button"),
-                        onClick = { rotationStep = 1 },
-                    ) { Text("Rotate signing key") }
-                    if (!showRestore) {
-                        TextButton(
-                            onClick = { showRestore = true },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) { Text("Restore from backup instead") }
+                    HorizontalDivider()
+                    TextButton(
+                        onClick = { showRotationSection = !showRotationSection },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text(if (showRotationSection) "Hide key maintenance" else "Advanced key maintenance") }
+
+                    if (showRotationSection) {
+                        OutlinedButton(
+                            enabled = !busy,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("identity_rotate_button"),
+                            onClick = { rotationStep = 1 },
+                        ) { Text("Rotate signing key") }
+                        if (!showRestore) {
+                            TextButton(
+                                onClick = { showRestore = true },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) { Text("Restore another backup instead") }
+                        }
                     }
                 }
             }
@@ -333,7 +403,7 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
                         "Publish this rotation statement to your metadata channel so followers accept the new signing key.",
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    Text(stmt, style = MaterialTheme.typography.bodySmall, maxLines = 4)
+                    Text(stmt, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, maxLines = 4)
                     TextButton(
                         onClick = { copyToClipboard(context, "Rotation statement", stmt) },
                         modifier = Modifier.heightIn(min = 48.dp),

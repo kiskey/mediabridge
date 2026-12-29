@@ -303,3 +303,34 @@ fn mv_governor_diagnostics_and_job_show() {
     assert!(!show.running);
 }
 
+#[test]
+fn sb_stream_url_for_release_targets_exact_release_and_loopback() {
+    let dir = tmpdir("sb-release-url");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let cfg = core
+        .config_get()
+        .unwrap()
+        .replace("advertise_host = \"127.0.0.1\"", "advertise_host = \"192.168.1.44\"");
+    core.config_save(&cfg).unwrap();
+
+    let conn = mv_store::open(&dir.join("streambridge.db")).unwrap();
+    mv_store::migrate(&conn, "streambridge").unwrap();
+    conn.execute(
+        "INSERT INTO catalog_entry(title_id, release_id, publisher_id, kind, primary_title, year, \
+         external_ids, search_blob, resolution, codec, hdr, size, manifest_hash, status) \
+         VALUES ('tt_2', 'rl_720', 'pub_1', 'movie', 'Demo', 2025, NULL, 'demo', '720p', 'h264', NULL, 100, 'h1', 'active'), \
+                ('tt_2', 'rl_1080', 'pub_1', 'movie', 'Demo', 2025, NULL, 'demo', '1080p', 'hevc', NULL, 200, 'h2', 'active')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let local_url = core.stream_url_for_release("rl_1080", true).unwrap();
+    assert!(local_url.starts_with("http://127.0.0.1:9750/m/"), "{local_url}");
+
+    let lan_url = core.stream_url_for_release("rl_720", false).unwrap();
+    assert!(lan_url.starts_with("http://192.168.1.44:9750/m/"), "{lan_url}");
+    assert!(core.stream_url_for_release("rl_missing", true).is_err());
+}
+
+

@@ -1027,6 +1027,19 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeStreamUrl<'l
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeStreamUrlForRelease<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    release_id: JString<'local>,
+    loopback_only: jboolean,
+) -> jstring {
+    let r = to_rs(&mut env, &release_id);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| {
+        core.stream_url_for_release(&r, loopback_only != 0)
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeVerifyRelease<'local>(
     mut env: JNIEnv<'local>,
     cls: JObject<'local>,

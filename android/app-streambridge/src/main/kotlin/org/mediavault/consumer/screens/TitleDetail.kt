@@ -19,16 +19,15 @@ import org.mediavault.core.SbAndroidCore
 import org.mediavault.shared.*
 
 /**
- * SB-S6 Title detail: hero (artwork-or-initial, never-invented runtime),
- * selectable episode list for series (B-13) / quality ladder for movies,
- * Watch auto-starts the local server if stopped (B-11) without double-minting
- * tokens (B-20), plus per-stream integrity check.
+ * SB-S6 Title detail: hero, selectable episodes (each passing its exact release_id),
+ * per-copy stream selection for movies (P1.1), expandable Advanced integrity check,
+ * and single-mint handoff to PlayerScreen.
  */
 @Composable
 fun TitleDetailScreen(
     core: SbAndroidCore,
     titleId: String,
-    onPlay: (kind: String, id: String) -> Unit,
+    onPlay: (kind: String, id: String, releaseId: String) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -39,6 +38,7 @@ fun TitleDetailScreen(
     var integrity by remember { mutableStateOf<JSONObject?>(null) }
     var showIntegrity by remember { mutableStateOf(false) }
     var checkingIntegrity by remember { mutableStateOf(false) }
+    var showAdvancedIntegrity by remember { mutableStateOf(false) }
 
     fun load() {
         loading = true
@@ -53,17 +53,15 @@ fun TitleDetailScreen(
         }
     }
 
-    fun startPlayback(kind: String, playId: String) {
+    fun startPlayback(kind: String, playId: String, releaseId: String) {
         startingPlay = true
         error = null
         scope.launch(Dispatchers.IO) {
             try {
-                // B-11: ensure local loopback server & FGS are active BEFORE Player mints /m/{token}
-                // B-20: do NOT mint a discarded token here; Player mints once.
                 ServeService.ensureServerRunning(context, core)
                 withContext(Dispatchers.Main) {
                     startingPlay = false
-                    onPlay(kind, playId)
+                    onPlay(kind, playId, releaseId)
                 }
             } catch (e: MvException) {
                 withContext(Dispatchers.Main) { startingPlay = false; error = e }
@@ -151,17 +149,24 @@ fun TitleDetailScreen(
                         Button(
                             enabled = !startingPlay,
                             onClick = {
-                                val defaultId = if (kind == "series" && episodes != null && episodes.length() > 0) {
+                                if (kind == "series" && episodes != null && episodes.length() > 0) {
                                     val e0 = episodes.getJSONObject(0)
-                                    "$titleId:${e0.optInt("season")}:${e0.optInt("episode")}"
+                                    val defaultId = "$titleId:${e0.optInt("season")}:${e0.optInt("episode")}"
+                                    val defaultRid = e0.optString("release_id")
+                                    startPlayback("series", defaultId, defaultRid)
                                 } else {
-                                    titleId
+                                    val defaultRid = streams?.optJSONObject(0)?.optString("release_id").orEmpty()
+                                    startPlayback(kind, titleId, defaultRid)
                                 }
-                                startPlayback(kind, defaultId)
                             },
                             modifier = Modifier.heightIn(min = 48.dp).testTag("title_watch_button"),
                         ) {
-                            Text(if (startingPlay) "Starting server…" else "Watch")
+                            val label = when {
+                                startingPlay -> "Starting server…"
+                                kind == "series" && episodes != null && episodes.length() > 0 -> "Play first episode"
+                                else -> "Watch"
+                            }
+                            Text(label)
                         }
                     }
                 }
@@ -176,13 +181,14 @@ fun TitleDetailScreen(
                     }
                     items(count = episodes.length(), key = { i ->
                         val e = episodes.getJSONObject(i)
-                        "ep_${e.optInt("season")}_${e.optInt("episode")}_$i"
+                        "ep_${e.optInt("season")}_${e.optInt("episode")}_${e.optString("release_id")}_$i"
                     }) { i ->
                         val e = episodes.getJSONObject(i)
                         val season = e.optInt("season")
                         val epNum = e.optInt("episode")
                         val epTitle = e.optString("episode_title")
                             .ifBlank { e.optString("title", "Episode $epNum") }
+                        val epReleaseId = e.optString("release_id")
                         val playId = "$titleId:$season:$epNum"
                         ListRow(
                             title = "S${season}:E${epNum}",
@@ -190,7 +196,7 @@ fun TitleDetailScreen(
                             chip = "Play",
                             chipColor = MvColors.StreamBridgeAccent,
                             onClick = if (!startingPlay) {
-                                { startPlayback("series", playId) }
+                                { startPlayback("series", playId, epReleaseId) }
                             } else null,
                         )
                         HorizontalDivider()
@@ -211,29 +217,63 @@ fun TitleDetailScreen(
                     }) { i ->
                         val s = streams.getJSONObject(i)
                         val rid = s.optString("release_id")
-                        Column {
-                            ListRow(
-                                title = s.optString("name").ifBlank { "Stream" },
-                                subtitle = s.optString("description"),
-                                chip = if (kind == "movie") "Play" else null,
-                                chipColor = MvColors.StreamBridgeAccent,
-                                onClick = if (kind == "movie" && !startingPlay) {
-                                    { startPlayback("movie", titleId) }
-                                } else null,
+                        ListRow(
+                            title = s.optString("name").ifBlank { "Stream" },
+                            subtitle = s.optString("description"),
+                            chip = if (kind == "movie" || rid.isNotBlank()) "Play" else null,
+                            chipColor = MvColors.StreamBridgeAccent,
+                            onClick = if (!startingPlay) {
+                                { startPlayback(kind, titleId, rid) }
+                            } else null,
+                        )
+                        HorizontalDivider()
+                    }
+
+                    item(key = "advanced_integrity_toggle") {
+                        TextButton(
+                            onClick = { showAdvancedIntegrity = !showAdvancedIntegrity },
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("title_advanced_integrity_toggle"),
+                        ) {
+                            Text(
+                                if (showAdvancedIntegrity) {
+                                    "Hide advanced integrity verification"
+                                } else {
+                                    "Advanced integrity verification"
+                                }
                             )
-                            if (rid.isNotBlank()) {
-                                TextButton(
-                                    enabled = !checkingIntegrity,
-                                    onClick = { runIntegrity(rid) },
-                                    modifier = Modifier
-                                        .padding(horizontal = 12.dp)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("check_integrity_$rid"),
-                                ) {
-                                    Text(if (checkingIntegrity) "Checking integrity…" else "Check integrity")
+                        }
+                        if (showAdvancedIntegrity) {
+                            Card(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        "Verifies encrypted record chunks on disk against each release manifest's Merkle root.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    for (i in 0 until streams.length()) {
+                                        val s = streams.getJSONObject(i)
+                                        val rid = s.optString("release_id")
+                                        val name = s.optString("name").ifBlank { rid }
+                                        if (rid.isNotBlank()) {
+                                            OutlinedButton(
+                                                enabled = !checkingIntegrity,
+                                                onClick = { runIntegrity(rid) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("check_integrity_$rid"),
+                                            ) {
+                                                Text(
+                                                    if (checkingIntegrity) {
+                                                        "Checking ciphertext integrity…"
+                                                    } else {
+                                                        "Verify ciphertext integrity: $name"
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            HorizontalDivider()
                         }
                     }
                 }
@@ -243,31 +283,31 @@ fun TitleDetailScreen(
 
     if (showIntegrity) {
         integrity?.let { rep ->
-        val ok = rep.optBoolean("root_matches")
-        AlertDialog(
-            onDismissRequest = { showIntegrity = false },
-            title = { Text(if (ok) "Integrity: MATCH" else "Integrity: MISMATCH") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("records: ${rep.optLong("record_count")}")
-                    Text("computed root: ${rep.optString("computed_root")}")
-                    if (!ok) {
-                        Text(
-                            "corrupt records: ${rep.optJSONArray("corrupt_records")?.join(", ") ?: "—"}",
-                            color = MaterialTheme.colorScheme.error,
-                        )
+            val ok = rep.optBoolean("root_matches")
+            AlertDialog(
+                onDismissRequest = { showIntegrity = false },
+                title = { Text(if (ok) "Ciphertext integrity: MATCH" else "Ciphertext integrity: MISMATCH") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("records verified: ${rep.optLong("record_count")}", style = tabularBodySmall())
+                        Text("computed root: ${rep.optString("computed_root")}", style = MaterialTheme.typography.bodySmall)
+                        if (!ok) {
+                            Text(
+                                "corrupt records: ${rep.optJSONArray("corrupt_records")?.join(", ") ?: "—"}",
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = { showIntegrity = false },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("integrity_close_button"),
-                ) {
-                    Text("Close")
-                }
-            },
-        )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { showIntegrity = false },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("integrity_close_button"),
+                    ) {
+                        Text("Close")
+                    }
+                },
+            )
         }
     }
 }

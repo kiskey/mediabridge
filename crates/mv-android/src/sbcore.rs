@@ -793,6 +793,31 @@ impl StreamBridgeCore {
         Ok(format!("http://{}:{}/m/{}", cfg.network.advertise_host, active_port, token))
     }
 
+    /// Mint a playback URL for an exact active release_id (P1.1/P1.2), optionally
+    /// forcing loopback `127.0.0.1` for local ExoPlayer playback regardless of LAN advertise_host.
+    pub fn stream_url_for_release(&self, release_id: &str, loopback_only: bool) -> FfiResult<String> {
+        let cfg = self.cfg()?;
+        let active_port = self
+            .serve
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| h.port)
+            .unwrap_or(cfg.network.port);
+        let core = self.bridge()?;
+        let conn = self.conn()?;
+        let publisher_id: String = conn
+            .query_row(
+                "SELECT publisher_id FROM catalog_entry WHERE release_id=?1 AND status='active' LIMIT 1",
+                [release_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| FfiError::usage("E_NO_STREAM", "release not in catalog"))?;
+        let token = core.create_session(&publisher_id, release_id);
+        let host = if loopback_only { "127.0.0.1" } else { cfg.network.advertise_host.as_str() };
+        Ok(format!("http://{host}:{active_port}/m/{token}"))
+    }
+
     // ---------- A22: integrity ----------
 
     pub fn verify_release(&self, release_id: &str) -> FfiResult<IntegrityDto> {

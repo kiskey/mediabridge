@@ -1,0 +1,101 @@
+package org.mediavault.publisher
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.mediavault.shared.MvException
+
+class MetaReviewHelperTest {
+
+    @Test
+    fun toExtractedMetaJsonNeverWritesUserProvenance() {
+        val form = EditableMetaForm(
+            kind = MetaFieldState("movie", "user"),
+            primaryTitle = MetaFieldState("The Demo Film", "user"),
+            year = MetaFieldState("2024", MetaReviewHelper.PROVENANCE_CONFIRMED),
+            resolution = MetaFieldState("1080p", MetaReviewHelper.PROVENANCE_FILENAME),
+            codec = MetaFieldState("h265", "user"),
+            audioLangs = MetaFieldState("eng, spa", "user"),
+            subtitleLangs = MetaFieldState("eng", MetaReviewHelper.PROVENANCE_CONFIRMED),
+            durationSeconds = MetaFieldState("5400", MetaReviewHelper.PROVENANCE_CONFIRMED),
+        )
+
+        val out = MetaReviewHelper.toExtractedMetaJson(form)
+        assertFalse("Must never write invalid serde variant 'user'", out.contains(""""provenance": "user""""))
+        assertFalse("Must never write invalid serde variant 'user'", out.contains(""""provenance":"user""""))
+
+        val parsedJson = JSONObject(out)
+        assertEquals(MetaReviewHelper.PROVENANCE_CONFIRMED, parsedJson.getJSONObject("kind").getString("provenance"))
+        assertEquals(MetaReviewHelper.PROVENANCE_CONFIRMED, parsedJson.getJSONObject("primary_title").getString("provenance"))
+        assertEquals(MetaReviewHelper.PROVENANCE_FILENAME, parsedJson.getJSONObject("resolution").getString("provenance"))
+        assertEquals("eng", parsedJson.getJSONObject("audio_langs").getJSONArray("value").getString(0))
+        assertEquals("spa", parsedJson.getJSONObject("audio_langs").getJSONArray("value").getString(1))
+        assertEquals(5400.0, parsedJson.getJSONObject("duration_seconds").getDouble("value"), 0.01)
+    }
+
+    @Test
+    fun mergeAiMetaPreservesConfirmedFieldsWhenNotOverriding() {
+        val current = EditableMetaForm(
+            kind = MetaFieldState("movie", MetaReviewHelper.PROVENANCE_CONFIRMED),
+            primaryTitle = MetaFieldState("Publisher Exact Title", MetaReviewHelper.PROVENANCE_CONFIRMED),
+            year = MetaFieldState("", MetaReviewHelper.PROVENANCE_UNKNOWN),
+            resolution = MetaFieldState("720p", MetaReviewHelper.PROVENANCE_FILENAME),
+        )
+
+        val aiJson = """
+            {
+              "kind": "series",
+              "title": {
+                "primary_title": "AI Overwritten Title",
+                "year": 2021,
+                "external_ids": [{"provider": "imdb", "id": "tt1234567"}]
+              },
+              "release": {
+                "video": [{"resolution": "1080p", "codec": "hevc", "hdr": "hdr10", "source": "webdl"}],
+                "audio": [{"lang_bcp47": "en"}, {"lang_bcp47": "ja"}],
+                "subtitles": [{"lang_bcp47": "en"}],
+                "edition": "Director's Cut",
+                "release_group": "GRP",
+                "container": "mkv"
+              },
+              "warnings": ["uncertain year"]
+            }
+        """.trimIndent()
+
+        val result = MetaReviewHelper.mergeAiMeta(current, aiJson, overrideConfirmed = false)
+        assertEquals("Publisher Exact Title", result.form.primaryTitle.value)
+        assertEquals(MetaReviewHelper.PROVENANCE_CONFIRMED, result.form.primaryTitle.provenance)
+        assertEquals("2021", result.form.year.value)
+        assertEquals(MetaReviewHelper.PROVENANCE_AI, result.form.year.provenance)
+        assertEquals("tt1234567", result.form.imdbId.value)
+        assertEquals("1080p", result.form.resolution.value)
+        assertEquals("en, ja", result.form.audioLangs.value)
+        assertEquals(listOf("uncertain year"), result.warnings)
+    }
+
+    @Test
+    fun parseFloodWaitSecondsAndChecklistProgress() {
+        val err = MvException("""{"domain":"tg","code":"FLOOD_WAIT","kind":"rate_limit","detail":"FLOOD_WAIT_120 before retry","retriable":true}""")
+        assertEquals(120, MetaReviewHelper.parseFloodWaitSeconds(err))
+
+        val steps = MetaReviewHelper.buildSetupChecklist(
+            hasIdentity = true,
+            backedUp = false,
+            hasTelegram = true,
+            hasMetadataChannel = true,
+            hasStorageChannel = false,
+            hasConfirmedChannel = false,
+            hasRelease = false,
+            onOpenIdentity = {},
+            onOpenTelegram = {},
+            onOpenChannels = {},
+            onOpenAddMedia = {},
+        )
+        assertEquals(5, steps.size)
+        assertEquals(2, steps.count { it.done })
+        assertTrue(steps.first { it.id == "identity" }.done)
+        assertFalse(steps.first { it.id == "backup" }.done)
+    }
+}

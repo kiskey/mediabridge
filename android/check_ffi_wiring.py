@@ -188,6 +188,19 @@ def main() -> int:
         if "initError" not in app_text or "catch" not in app_text:
             errors.append(f"[STARTUP] {app_rel} must catch core init failures into initError")
 
+    # Check MediaVault & StreamBridge never write invalid provenance "user" or unbounded readBytes()
+    bad_prov_re = re.compile(r'provenance["\']?\s*[:,]\s*["\']user["\']')
+    for kt in list(MV_SRC.rglob("*.kt")) + list(SB_SRC.rglob("*.kt")):
+        rel = kt.relative_to(ROOT)
+        for lineno, line in enumerate(kt.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("//") or stripped.startswith("*") or stripped.startswith("/*"):
+                continue
+            if bad_prov_re.search(line):
+                errors.append(f"[META] Invalid provenance 'user' (expected publisher_confirmed) in {rel}:{lineno}")
+            if ".readBytes()" in line:
+                errors.append(f"[MEM] Unbounded .readBytes() in {rel}:{lineno}; use readBoundedBytes()")
+
     if errors:
         print("\nSTATIC CHECK FAILED:")
         for e in errors:

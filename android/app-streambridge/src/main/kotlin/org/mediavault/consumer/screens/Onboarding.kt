@@ -1,7 +1,5 @@
 package org.mediavault.consumer.screens
 
-import android.app.Activity
-import android.view.WindowManager
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -9,90 +7,141 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.consumer.R
+import org.mediavault.consumer.StreamBridgeHelper
 import org.mediavault.core.SbAndroidCore
 import org.mediavault.shared.*
 
 /**
- * SB-S1 Onboarding and SB-S2 Telegram sign-in (same staged FFI flow as the
- * publisher, separate session file). Copy NEVER mentions joining channels or
- * invite links (§0.2 / acceptance A4, R1).
+ * SB-S1 Onboarding & Setup Checklist + SB-S2 Telegram sign-in.
+ * Copy obeys StreamBridge policy (no channel-join / invite-link wording).
  */
 @Composable
-fun OnboardingScreen(core: SbAndroidCore, onSignIn: () -> Unit, onDone: () -> Unit) {
+fun OnboardingScreen(
+    core: SbAndroidCore,
+    onSignIn: () -> Unit,
+    onAddPublisher: () -> Unit,
+    onDiscover: () -> Unit,
+    onDone: () -> Unit,
+) {
     var checking by remember { mutableStateOf(true) }
     var signedIn by remember { mutableStateOf(false) }
+    var publisherCount by remember { mutableIntStateOf(0) }
+    var hasCatalog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
-            val authorized = try {
-                val st = JSONObject(ffi { core.tgStatus() })
-                st.optBoolean("authorized")
-            } catch (_: MvException) {
-                false
-            }
+            val authorized = runCatching {
+                JSONObject(ffi { core.tgStatus() }).optBoolean("authorized")
+            }.getOrDefault(false)
+            val pubs = runCatching {
+                JSONArray(ffi { core.publisherList() }).length()
+            }.getOrDefault(0)
+            val entries = runCatching {
+                JSONObject(ffi { core.cacheStatus() }).optLong("catalog_entries", 0L) > 0L
+            }.getOrDefault(false)
             withContext(Dispatchers.Main) {
                 signedIn = authorized
+                publisherCount = pubs
+                hasCatalog = entries
                 checking = false
             }
         }
     }
 
+    val steps = remember(signedIn, publisherCount, hasCatalog) {
+        listOf(
+            ChecklistStep(
+                id = "tg",
+                label = "Sign in to Telegram",
+                done = signedIn,
+                detail = if (signedIn) {
+                    "Session saved locally on this device."
+                } else {
+                    "Needed only for reading synced catalogs and streaming video parts."
+                },
+                actionLabel = "Sign in",
+                onAction = onSignIn,
+            ),
+            ChecklistStep(
+                id = "pub",
+                label = "Add a publisher",
+                done = publisherCount > 0,
+                detail = if (publisherCount > 0) {
+                    "$publisherCount verified publisher(s) added."
+                } else {
+                    "Import an exported code, QR, file, or URL shared by your publisher."
+                },
+                actionLabel = "Add",
+                onAction = onAddPublisher,
+            ),
+            ChecklistStep(
+                id = "sync",
+                label = "Check for updates",
+                done = hasCatalog,
+                detail = if (hasCatalog) {
+                    "Catalog titles are synced and ready offline."
+                } else {
+                    "Fetch signed manifests from your added publishers."
+                },
+                actionLabel = "Discover",
+                onAction = onDiscover,
+            ),
+        )
+    }
+
     Column(
         Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(stringResource(R.string.app_name), style = MaterialTheme.typography.displaySmall)
         Spacer(Modifier.height(12.dp))
+        Text(stringResource(R.string.app_name), style = MaterialTheme.typography.displaySmall)
         Text(
             stringResource(R.string.onboarding_tagline),
             style = MaterialTheme.typography.bodyLarge,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(24.dp))
-        when {
-            checking -> CircularProgressIndicator()
-            signedIn -> Button(
+        if (checking) {
+            CircularProgressIndicator()
+        } else {
+            SetupChecklistCard(
+                title = "Setup checklist",
+                steps = steps,
+                onContinueSetup = when {
+                    !signedIn -> onSignIn
+                    publisherCount == 0 -> onAddPublisher
+                    !hasCatalog -> onDiscover
+                    else -> null
+                },
+                continueLabel = when {
+                    !signedIn -> "Sign in to Telegram"
+                    publisherCount == 0 -> "Add first publisher"
+                    else -> "Open Discover"
+                },
+            )
+            Button(
                 onClick = onDone,
                 modifier = Modifier
+                    .fillMaxWidth()
                     .heightIn(min = 48.dp)
-                    .testTag("start_browsing_button"),
+                    .testTag(if (signedIn || publisherCount > 0) "start_browsing_button" else "onboarding_skip_button"),
             ) {
-                Text("Start browsing")
-            }
-            else -> Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(
-                    onClick = onSignIn,
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("onboarding_signin_button"),
-                ) {
-                    Text("Sign in to Telegram")
-                }
-                TextButton(
-                    onClick = onDone,
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("onboarding_skip_button"),
-                ) {
-                    Text("Browse later")
-                }
+                Text(if (signedIn && publisherCount > 0) "Open Library" else "Browse later (offline)")
             }
         }
     }
@@ -100,13 +149,8 @@ fun OnboardingScreen(core: SbAndroidCore, onSignIn: () -> Unit, onDone: () -> Un
 
 @Composable
 fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
-    val context = LocalContext.current
-    // S2 / B-15: block screenshots/screen-share while entering Telegram credentials
-    DisposableEffect(context) {
-        val window = (context as? Activity)?.window
-        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
-    }
+    // S2 / P0.3: block screenshots/screen-share while entering Telegram credentials
+    WindowSecureEffect(enabled = true)
 
     val scope = rememberCoroutineScope()
     var step by remember { mutableIntStateOf(0) }
@@ -119,15 +163,45 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
     var error by remember { mutableStateOf<MvException?>(null) }
     var doneLine by remember { mutableStateOf<String?>(null) }
     var authorized by remember { mutableStateOf(false) }
+    var resendSeconds by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(resendSeconds) {
+        if (resendSeconds > 0) {
+            delay(1000L)
+            resendSeconds -= 1
+        }
+    }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
-            val isAuth = try {
+            val isAuth = runCatching {
                 JSONObject(ffi { core.tgStatus() }).optBoolean("authorized")
-            } catch (_: MvException) {
-                false
-            }
+            }.getOrDefault(false)
             withContext(Dispatchers.Main) { authorized = isAuth }
+        }
+    }
+
+    fun requestLoginCode() {
+        busy = true
+        error = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                ffi { core.tgRequestCode(phone.trim()) }
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    resendSeconds = 60
+                    step = 2
+                }
+            } catch (e: MvException) {
+                val floodWait = StreamBridgeHelper.parseFloodWaitSeconds(e.detail)
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    if (floodWait != null && floodWait > 0) {
+                        resendSeconds = floodWait.coerceAtMost(3600L).toInt()
+                    }
+                    error = e
+                }
+            }
         }
     }
 
@@ -178,14 +252,14 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
         }
         Text(
             "Step ${(step + 1).coerceAtMost(3)} of 3",
-            style = MaterialTheme.typography.labelMedium,
+            style = tabularLabelMedium(),
         )
         error?.let { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { error = null }) }
         doneLine?.let { InfoBanner(it, BannerTone.Ok) }
         when (step) {
             0 -> {
                 Text(
-                    "Create an app at my.telegram.org, then enter the api_id and api_hash here.",
+                    "Register an app at my.telegram.org (API development tools), then enter api_id and api_hash below.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 OutlinedTextField(
@@ -232,22 +306,13 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                     modifier = Modifier.fillMaxWidth().testTag("sb_tg_phone"),
                 )
                 Button(
-                    enabled = phone.isNotBlank() && !busy,
-                    onClick = {
-                        busy = true
-                        error = null
-                        scope.launch(Dispatchers.IO) {
-                            try {
-                                ffi { core.tgRequestCode(phone.trim()) }
-                                withContext(Dispatchers.Main) { busy = false; step = 2 }
-                            } catch (e: MvException) {
-                                withContext(Dispatchers.Main) { busy = false; error = e }
-                            }
-                        }
-                    },
+                    enabled = phone.isNotBlank() && resendSeconds == 0 && !busy,
+                    onClick = { requestLoginCode() },
                     modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_send_code"),
                 ) {
-                    Text("Send code")
+                    Text(
+                        if (resendSeconds > 0) "Wait ${resendSeconds}s" else "Send code"
+                    )
                 }
             }
             2 -> {
@@ -258,34 +323,43 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("sb_tg_code"),
                 )
-                Button(
-                    enabled = code.isNotBlank() && !busy,
-                    onClick = {
-                        busy = true
-                        error = null
-                        scope.launch(Dispatchers.IO) {
-                            try {
-                                val nextStep = ffi { core.tgSignIn(code.trim()) }
-                                val needsPw = nextStep.equals("PasswordRequired", ignoreCase = true) ||
-                                    nextStep.contains("PasswordRequired")
-                                withContext(Dispatchers.Main) {
-                                    busy = false
-                                    if (needsPw) {
-                                        step = 3
-                                    } else {
-                                        authorized = true
-                                        doneLine = "Signed in. Session saved."
-                                        step = 4
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = code.isNotBlank() && !busy,
+                        onClick = {
+                            busy = true
+                            error = null
+                            scope.launch(Dispatchers.IO) {
+                                try {
+                                    val nextStep = ffi { core.tgSignIn(code.trim()) }
+                                    val needsPw = nextStep.equals("PasswordRequired", ignoreCase = true) ||
+                                        nextStep.contains("PasswordRequired")
+                                    withContext(Dispatchers.Main) {
+                                        busy = false
+                                        if (needsPw) {
+                                            step = 3
+                                        } else {
+                                            authorized = true
+                                            doneLine = "Signed in. Session saved."
+                                            step = 4
+                                        }
                                     }
+                                } catch (e: MvException) {
+                                    withContext(Dispatchers.Main) { busy = false; error = e }
                                 }
-                            } catch (e: MvException) {
-                                withContext(Dispatchers.Main) { busy = false; error = e }
                             }
-                        }
-                    },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_signin"),
-                ) {
-                    Text("Sign in")
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_signin"),
+                    ) {
+                        Text("Sign in")
+                    }
+                    OutlinedButton(
+                        enabled = resendSeconds == 0 && !busy && phone.isNotBlank(),
+                        onClick = { requestLoginCode() },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_resend_code"),
+                    ) {
+                        Text(if (resendSeconds > 0) "Resend in ${resendSeconds}s" else "Resend code")
+                    }
                 }
             }
             3 -> {
