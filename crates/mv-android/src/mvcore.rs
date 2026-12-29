@@ -34,6 +34,9 @@ pub struct MediaVaultCore {
     #[cfg(feature = "live-telegram")]
     transport_connect_lock: Mutex<()>,
     cancel_tokens: Mutex<HashMap<String, CancellationToken>>,
+    /// Follow-up2 audit P1.2: serializes ALL settings/config mutations so two
+    /// concurrent saves can never interleave read→write sequences.
+    settings_mutex: Mutex<()>,
 }
 
 struct TempFileGuard(PathBuf);
@@ -144,31 +147,66 @@ pub(crate) fn ensure_channel_access_table(conn: &Connection) -> FfiResult<()> {
             detail TEXT NOT NULL DEFAULT '')",
         [],
     )?;
-    // legacy layout (label-keyed, v3.0) → migrate into the keyed layout
-    let legacy: Vec<(String, i64, i64, String)> = conn
-        .prepare("SELECT label, accessible, can_post, checked_at FROM channel_access WHERE ch_key IS NULL AND state IS NULL")
-        .ok()
-        .and_then(|mut st| {
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .ok()
-                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>().ok())
-        })
-        .unwrap_or_default();
-    if !legacy.is_empty() {
+    // ---- Follow-up2 audit P0.4: migrate the PREVIOUS schema ----
+    // The 3.0 tree created `channel_access(label, accessible, can_post,
+    // checked_at)`. CREATE TABLE IF NOT EXISTS cannot change an existing
+    // table, so detect the old layout via PRAGMA table_info and migrate
+    // transactionally: rename → create new → map rows to stable `L:<label>`
+    // keys → drop old. `accessible=0` (or missing can_post evidence) maps to
+    // `failed` — never to a permission (fail-closed).
+    let cols: Vec<String> = {
+        let mut st = conn.prepare("PRAGMA table_info(channel_access)")?;
+        let rows = st
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let legacy_layout = cols.len() == 4
+        && cols.contains(&"label".to_string())
+        && cols.contains(&"accessible".to_string())
+        && cols.contains(&"can_post".to_string())
+        && !cols.contains(&"ch_key".to_string());
+    if legacy_layout {
+        conn.execute("ALTER TABLE channel_access RENAME TO channel_access_legacy", [])?;
+        conn.execute(
+            "CREATE TABLE channel_access(
+                ch_key TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                checked_at TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '')",
+            [],
+        )?;
+        let legacy: Vec<(String, i64, i64, String)> = {
+            let mut st = conn.prepare(
+                "SELECT label, accessible, can_post, checked_at FROM channel_access_legacy",
+            )?;
+            let rows = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
         for (label, accessible, can_post, at) in legacy {
+            // Follow-up2 audit P1.1: treat prior remote results as UNTRUSTED
+            // — only a stored positive accessible+can_post pair survives as
+            // `can_post`; everything else becomes `failed` (needs attention).
+            // Legacy rows are also marked for revalidation via their checked_at
+            // (publish eligibility below is cleared regardless).
             let state = if accessible != 0 && can_post != 0 {
                 "can_post"
-            } else if accessible != 0 {
-                "read_only"
             } else {
                 "failed"
             };
             let _ = conn.execute(
-                "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES (?1,?2,?3,'migrated')",
+                "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail)
+                 VALUES (?1,?2,?3,'migrated from legacy schema')",
                 rusqlite::params![format!("L:{label}"), state, at],
             );
         }
-        let _ = conn.execute("DELETE FROM channel_access WHERE ch_key IS NULL AND state IS NULL", []);
+        conn.execute("DROP TABLE channel_access_legacy", [])?;
+        // Follow-up2 audit P0.3/P1.1: at UPGRADE time, legacy `verified=1`
+        // publish eligibility is cleared. Fresh can_post evidence is the
+        // only route back (the pipeline gate below enforces this too).
+        conn.execute("UPDATE channel SET verified=0", [])?;
     }
     Ok(())
 }
@@ -279,6 +317,7 @@ impl MediaVaultCore {
             #[cfg(feature = "live-telegram")]
             transport_connect_lock: Mutex::new(()),
             cancel_tokens: Mutex::new(HashMap::new()),
+            settings_mutex: Mutex::new(()),
         })
     }
 
@@ -296,6 +335,17 @@ impl MediaVaultCore {
 
     // ---------- A2: config ----------
 
+    /// Follow-up2 audit P1.2: every config mutation goes through the settings
+    /// lock, an atomic write, and a durable revision bump.
+    pub(crate) fn save_config_locked(&self, toml_text: &str) -> FfiResult<()> {
+        let _guard = self.settings_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings_contract::write_config_atomic(&self.data_dir, toml_text)
+            .map_err(|e| FfiError::config("E_WRITE", e))?;
+        crate::settings_contract::bump_revision(&self.data_dir)
+            .map_err(|e| FfiError::config("E_REVISION", e))?;
+        Ok(())
+    }
+
     pub fn config_get(&self) -> FfiResult<String> {
         Ok(std::fs::read_to_string(self.data_dir.join("config.toml"))?)
     }
@@ -310,10 +360,11 @@ impl MediaVaultCore {
 
     /// A2: validate then save; `deny_unknown_fields` in Config makes the
     /// editor unable to write unknown keys (acceptance V1).
+    /// A2: validate then save (expert raw-editor path). Follow-up2 audit
+    /// P1.2: same lock/atomic-write/revision mechanism as typed patches.
     pub fn config_save(&self, toml_str: &str) -> FfiResult<()> {
         self.config_validate(toml_str)?;
-        std::fs::write(self.data_dir.join("config.toml"), toml_str)?;
-        Ok(())
+        self.save_config_locked(toml_str)
     }
 
     // ---------- A3: identity ----------
@@ -416,7 +467,7 @@ impl MediaVaultCore {
         cfg.telegram.api_hash = api_hash.trim().to_string();
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)?;
+        self.save_config_locked(&txt)?;
         #[cfg(feature = "live-telegram")]
         {
             let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -571,7 +622,7 @@ impl MediaVaultCore {
         }
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)?;
+        self.save_config_locked(&txt)?;
         self.invalidate_transport();
         Ok(())
     }
@@ -582,13 +633,26 @@ impl MediaVaultCore {
     pub fn tg_clear_credentials(&self) -> FfiResult<()> {
         self.invalidate_transport();
         let cfg = self.cfg()?;
-        let _ = std::fs::remove_file(self.data_dir.join(&cfg.telegram.session_file));
+        // Follow-up2 audit P2.2: report REAL session-file deletion failures
+        // (NotFound is fine — there was no session); never claim success when
+        // the session file could not be removed.
+        let session_path = self.data_dir.join(&cfg.telegram.session_file);
+        match std::fs::remove_file(&session_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(FfiError::runtime(
+                    "E_SESSION_REMOVE",
+                    format!("could not remove Telegram session file {}: {e}", session_path.display()),
+                ));
+            }
+        }
         let mut cfg = cfg;
         cfg.telegram.api_id = 0;
         cfg.telegram.api_hash = String::new();
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)?;
+        self.save_config_locked(&txt)?;
         Ok(())
     }
 
@@ -694,9 +758,20 @@ impl MediaVaultCore {
         let key = channel_access_key(tg_channel_id, label);
         let t = self.transport()?;
         let checked_at = iso8601_now();
-        // The transport call itself may fail (network, resolution, rights
-        // evidence missing). That is a FAILED check — persisted and reported
-        // as such, never as success.
+        // Follow-up2 audit P0.6: a rights check MUST NEVER change the user's
+        // Telegram memberships. Only non-mutating paths are allowed:
+        //  - by-id/discovered channels: dialog scan + getChannels/getParticipant
+        //  - public @username references: contacts.ResolveUsername (read-only)
+        // A PRIVATE INVITE cannot be verified without joining — return an
+        // explicit consent error instead of silently accepting the invite.
+        let raw_ref = invite_hash.clone().unwrap_or_default();
+        let no_scheme = raw_ref
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_start_matches("t.me/")
+            .trim_start_matches("telegram.me/");
+        let is_private_invite = raw_ref.trim().starts_with('+') || no_scheme.starts_with('+');
         let outcome: std::result::Result<mv_telegram::ChannelRights, mv_telegram::TelegramError> =
             if let Some(id) = tg_channel_id.filter(|v| *v != 0) {
                 self.rt.block_on(async {
@@ -706,12 +781,20 @@ impl MediaVaultCore {
                         Err(mv_telegram::TelegramError::ChannelAccessDenied)
                     }
                 })
-            } else {
-                let invite = invite_hash.clone().unwrap_or_default();
-                match self.rt.block_on(t.resolve_or_join_channel(&invite)) {
-                    Ok(ch) => self.rt.block_on(t.check_can_post(ch.channel_id)),
+            } else if !is_private_invite && !no_scheme.is_empty() {
+                let username = no_scheme.trim_start_matches('@').to_string();
+                match self.rt.block_on(t.resolve_public_channel(&username)) {
+                    Ok((id, hash)) => {
+                        t.cache_channel_hash(id, hash);
+                        self.rt.block_on(t.check_can_post(id))
+                    }
                     Err(e) => Err(e),
                 }
+            } else {
+                return Err(FfiError::usage(
+                    "E_CONSENT",
+                    "verifying a private-invite channel would require JOINING it. Use 'Add channel' (explicit consent) first; after it is added, Check access verifies by channel id without joining anything.",
+                ));
             };
         let (state, accessible, can_post, detail) = match outcome {
             Ok(rights) => {
@@ -764,7 +847,7 @@ impl MediaVaultCore {
         cfg.ai.api_key = key.trim().to_string();
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)
+        self.save_config_locked(&txt)
     }
 
     #[cfg(not(feature = "live-telegram"))]
@@ -956,7 +1039,7 @@ impl MediaVaultCore {
         cfg.publish.replica_count = replicas;
         let txt = toml::to_string_pretty(&cfg)
             .map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)
+        self.save_config_locked(&txt)
     }
 
     /// Registry auto-update (A6): publish the registry record for added or
@@ -1402,6 +1485,68 @@ impl MediaVaultCore {
 
     // ---------- A13: library ----------
 
+    /// Follow-up2 audit §6 P1.1: paged + filtered Library query.
+    /// `query` filters on title/label substring (case-insensitive);
+    /// `status_filter` "" = all, else exact status match
+    /// (staged|publishing|published|active|withdrawn|failed).
+    pub fn library_list_page(
+        &self,
+        query: &str,
+        status_filter: &str,
+        skip: usize,
+        limit: usize,
+    ) -> FfiResult<LibraryPageDto> {
+        let conn = self.conn()?;
+        let limit = limit.clamp(1, 500) as i64;
+        let skip = skip as i64;
+        let q = format!("%{}%", query.trim().to_lowercase());
+        let st_filter = status_filter.trim();
+        let (where_sql, params): (String, Vec<Box<dyn rusqlite::ToSql>>) = if st_filter.is_empty() {
+            (
+                "WHERE LOWER(COALESCE(t.primary_title, r.label)) LIKE ?1".to_string(),
+                vec![Box::new(q.clone())],
+            )
+        } else {
+            (
+                "WHERE LOWER(COALESCE(t.primary_title, r.label)) LIKE ?1 AND r.status = ?2".to_string(),
+                vec![Box::new(q.clone()), Box::new(st_filter.to_string())],
+            )
+        };
+        let total: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM release r LEFT JOIN title t ON t.title_id = r.title_id {where_sql}"
+            ),
+            rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())),
+            |r| r.get(0),
+        )?;
+        let mut st = conn.prepare(&format!(
+            "SELECT r.release_id, r.title_id, COALESCE(t.primary_title, r.label), r.label, r.file_size, r.status \
+             FROM release r LEFT JOIN title t ON t.title_id = r.title_id \
+             {where_sql} \
+             ORDER BY COALESCE(t.primary_title, r.label) COLLATE NOCASE, r.release_id \
+             LIMIT {limit} OFFSET {skip}"
+        ))?;
+        let rows = st
+            .query_map(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())), |r| {
+                Ok(ReleaseRow {
+                    release_id: r.get(0)?,
+                    title_id: r.get(1)?,
+                    title: r.get(2)?,
+                    label: r.get(3)?,
+                    file_size: r.get::<_, i64>(4)? as u64,
+                    status: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let fetched = rows.len();
+        Ok(LibraryPageDto {
+            has_more: skip as usize + fetched < total as usize,
+            skip: skip as usize,
+            total_matching: total.max(0) as usize,
+            rows,
+        })
+    }
+
     pub fn library_list(&self) -> FfiResult<Vec<ReleaseRow>> {
         let conn = self.conn()?;
         let mut st = conn.prepare(
@@ -1663,29 +1808,85 @@ impl MediaVaultCore {
         })
     }
 
-    /// Merge a `{section.key: value}` patch (plus `revision` echo) into the
-    /// config, validate authoritatively, write atomically, return the new
-    /// snapshot. Rejects stale revisions and secret keys.
+    /// Merge a `{section.key: value}` patch (carrying its revision echo) into
+    /// the config; rejects stale/missing revisions and secret keys.
+
+    /// Follow-up2 audit P1.1/P1.2/P1.3: ONE serialized settings mutation —
+    /// read → (optional secret merge) → patch merge → validate → atomic
+    /// write → durable revision bump, all under the per-core settings lock.
+    /// No partial saves; stale revisions are rejected.
     pub fn settings_update(&self, patch_json: &str) -> FfiResult<SettingsSnapshotDto> {
+        // Follow-up2 audit §4 P1.3: the Kotlin facade sends ONE payload that
+        // may carry an optional `secret {kind, value}` object — a single
+        // logical, atomic save. Extract it here, never inside the patch.
+        let doc: serde_json::Value = serde_json::from_str(patch_json)
+            .map_err(|e| FfiError::config("E_PATCH", format!("patch parse: {e}")))?;
+        let secret = doc
+            .get("secret")
+            .and_then(|s| s.as_object())
+            .map(|o| {
+                (
+                    o.get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string(),
+                    o.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                )
+            });
+        match secret {
+            Some((kind, value)) => {
+                let stripped = serde_json::json!({
+                    "revision": doc.get("revision").cloned().unwrap_or(serde_json::Value::Null),
+                    "values": doc.get("values").cloned().unwrap_or_default(),
+                })
+                .to_string();
+                self.settings_update_with_secrets(&stripped, Some((&kind, &value)))
+            }
+            None => self.settings_update_with_secrets(patch_json, None),
+        }
+    }
+
+    pub fn settings_update_with_secrets(
+        &self,
+        patch_json: &str,
+        secret: Option<(&str, &str)>,
+    ) -> FfiResult<SettingsSnapshotDto> {
+        let _guard = self.settings_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.config_get()?;
-        let merged = crate::settings_contract::apply_patch(&self.data_dir, &current, patch_json)
-            .map_err(|e| {
-                if e.contains("E_STALE_REVISION") {
-                    FfiError::config("E_STALE_REVISION", e)
-                } else {
-                    FfiError::config("E_PATCH", e)
-                }
-            })?;
+        let merged = match secret {
+            Some((kind, value)) => crate::settings_contract::apply_secret_to_toml(
+                &crate::settings_contract::apply_patch(&self.data_dir, &current, patch_json)
+                    .map_err(|e| {
+                        if e.contains("E_STALE_REVISION") {
+                            FfiError::config("E_STALE_REVISION", e)
+                        } else {
+                            FfiError::config("E_PATCH", e)
+                        }
+                    })?,
+                kind,
+                value,
+            )
+            .map_err(|e| FfiError::config("E_PATCH", e))?,
+            None => crate::settings_contract::apply_patch(&self.data_dir, &current, patch_json)
+                .map_err(|e| {
+                    if e.contains("E_STALE_REVISION") {
+                        FfiError::config("E_STALE_REVISION", e)
+                    } else if e.contains("E_MISSING_REVISION") {
+                        FfiError::config("E_MISSING_REVISION", e)
+                    } else {
+                        FfiError::config("E_PATCH", e)
+                    }
+                })?,
+        };
         let cfg: Config =
             toml::from_str(&merged).map_err(|e| FfiError::config("E_PARSE", format!("{e}")))?;
         cfg.validate().map_err(|e| FfiError::config("E_VALIDATE", e))?;
         crate::settings_contract::write_config_atomic(&self.data_dir, &merged)
             .map_err(|e| FfiError::config("E_WRITE", e))?;
-        let revision = crate::settings_contract::bump_revision(&self.data_dir);
+        let revision = crate::settings_contract::bump_revision(&self.data_dir)
+            .map_err(|e| FfiError::config("E_REVISION", e))?;
         let values = crate::settings_contract::snapshot_values(&merged)
             .map_err(|e| FfiError::config("E_CONFIG", e))?;
         Ok(SettingsSnapshotDto { revision, values })
     }
+
 }
 
 /// Doctor checks shared with StreamBridgeCore (gap L5).

@@ -20,6 +20,7 @@ mv-store = { path = "../mv-store" }
 mv-meta = { path = "../mv-meta" }
 mv-telegram = { path = "../mv-telegram" }
 mv-engine = { path = "../mv-engine" }
+futures-util = { workspace = true }
 mv-http = { path = "../mv-http" }
 tokio.workspace = true
 tokio-util.workspace = true

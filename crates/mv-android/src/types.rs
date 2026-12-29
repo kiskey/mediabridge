@@ -198,6 +198,17 @@ pub struct JobShowDto {
     pub release_status: String,
 }
 
+/// Follow-up2 audit §6 P1.1: paged, filtered Library page — the whole
+/// release library is no longer loaded into memory. Stable order
+/// (title + release_id tie-breaker) so pagination is deterministic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryPageDto {
+    pub rows: Vec<ReleaseRow>,
+    pub skip: usize,
+    pub has_more: bool,
+    pub total_matching: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseRow {
     pub release_id: String,
@@ -371,6 +382,10 @@ pub struct DiscoveryProgressDto {
     pub stale: usize,
     pub last_error: Option<String>,
     pub finished: bool,
+    /// Follow-up2 audit P1.6: new publishers were accepted this run.
+    pub publishers_changed: bool,
+    /// Follow-up2 audit P1.5: cancellation requested, batches still draining.
+    pub cancelling: bool,
     pub final_report: Option<SyncReport>,
 }
 
@@ -414,6 +429,25 @@ pub struct CatalogRowDto {
     pub episode: Option<i64>,
 }
 
+/// Follow-up2 audit §5 P1.1: ONE row per logical TITLE (not per
+/// release/episode/publisher copy), with aggregate counts for the Library
+/// tile and a representative poster hydrated in one batched query (P1.2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogTitleDto {
+    pub title_id: String,
+    pub kind: String,
+    pub primary_title: String,
+    pub year: Option<i64>,
+    pub poster_url: Option<String>,
+    pub release_count: u64,
+    pub publisher_count: u64,
+    pub episode_count: u64,
+    pub total_size: u64,
+    /// Best available quality across copies (highest resolution).
+    pub best_resolution: Option<String>,
+    pub is_hdr: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamDto {
     pub name: String,
@@ -440,7 +474,9 @@ pub struct TitleDetail {
     pub poster_url: Option<String>,
     pub background_url: Option<String>,
     pub external_ids: Option<String>,
-    pub genres: Option<String>,
+    /// Follow-up2 audit §5 P1.3: typed genre list (was a joined string the
+    /// Android side read as an array — chips never rendered).
+    pub genres: Option<Vec<String>>,
     pub duration_seconds: Option<u64>,
     pub episodes: Vec<EpisodeDto>,
     pub streams: Vec<StreamDto>,

@@ -502,6 +502,10 @@ fun SettingsScreen(
     val prefs = remember { context.getSharedPreferences("sb_ui", Activity.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
 
+    // Follow-up2 audit §4 P1.1/P1.5: the typed path is driven by the SAFE
+    // SettingsSnapshot (revision + non-secret values). Raw config.toml is
+    // fetched ONLY when the user explicitly opens the expert raw editor.
+    var snapshot by remember { mutableStateOf<org.mediavault.shared.SettingsSnapshot?>(null) }
     var config by remember { mutableStateOf("") }
     var advancedMode by remember { mutableStateOf(prefs.getBoolean("advanced_mode", false)) }
     var editingRaw by remember { mutableStateOf(false) }
@@ -515,41 +519,101 @@ fun SettingsScreen(
 
     WindowSecureEffect(enabled = editingTyped || editingRaw || revealSensitive)
 
-    LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
+    fun loadRawIfPossible() {
+        if (config.isNotBlank()) return
+        scope.launch(Dispatchers.IO) {
             runCatching { ffi { core.configGet() } }.onSuccess { toml ->
                 withContext(Dispatchers.Main) {
                     config = toml
-                    draft = ConfigSecretCodec.redactTomlForDisplay(toml)
+                    draft = if (revealSensitive) toml else ConfigSecretCodec.redactTomlForDisplay(toml)
+                }
+            }
+        }
+    }
+
+    fun loadSnapshot() {
+        scope.launch(Dispatchers.IO) {
+            runCatching { ffi { core.settingsSnapshot() } }.onSuccess { snap ->
+                withContext(Dispatchers.Main) { snapshot = snap }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) { loadSnapshot() }
+
+    fun applySnapshot(updated: org.mediavault.shared.SettingsSnapshot) {
+        snapshot = updated
+        if (editingRaw) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { ffi { core.configGet() } }.onSuccess { toml ->
+                    withContext(Dispatchers.Main) {
+                        config = toml
+                        draft = if (revealSensitive) toml else ConfigSecretCodec.redactTomlForDisplay(toml)
+                    }
                 }
             }
         }
     }
 
     /**
-     * Follow-up audit §6.1: typed patch path — Rust validates, merges and
-     * writes atomically; secrets go through their dedicated actions. Used by
-     * the typed editors; the raw TOML editor remains the expert escape hatch.
+     * Follow-up2 audit §4 P1.1/P1.3/P1.4: ONE logical save — revision echo
+     * + optional secret applied atomically in Rust (no partial saves, no
+     * separate multi-step FFI writes).
      */
     fun savePatch(patch: JSONObject, lanToken: String?) {
+        val snap = snapshot ?: run {
+            error = MvException(
+                """{"domain":"config","code":"E_SNAPSHOT","kind":"config","detail":"Settings not loaded yet — try again.","retriable":true}"""
+            )
+            return
+        }
         busy = true
         error = null
         savedLine = null
         scope.launch(Dispatchers.IO) {
             try {
-                if (lanToken != null) {
-                    ffi { core.lanSetToken(lanToken) }
+                val updated = ffi {
+                    core.settingsUpdateWithSecrets(
+                        patch,
+                        snap.revision,
+                        "lan_token".takeIf { lanToken != null },
+                        lanToken,
+                    )
                 }
-                ffi { core.settingsUpdate(patch) }
-                val refreshed = ffi { core.configGet() }
                 withContext(Dispatchers.Main) {
                     busy = false
-                    config = refreshed
-                    draft = if (revealSensitive) refreshed else ConfigSecretCodec.redactTomlForDisplay(refreshed)
+                    applySnapshot(updated)
                     savedLine = "Configuration validated and saved (typed settings patch)."
                 }
             } catch (e: MvException) {
-                withContext(Dispatchers.Main) { busy = false; error = e }
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    error = e
+                    // Stale revision → reload so the next save targets current state.
+                    loadSnapshot()
+                }
+            }
+        }
+    }
+
+    /** §4 P1.4: explicit Remove-saved-token action with confirmation. */
+    fun removeLanToken() {
+        val snap = snapshot ?: return
+        busy = true
+        error = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                val patch = JSONObject()
+                val updated = ffi {
+                    core.settingsUpdateWithSecrets(patch, snap.revision, "lan_token", "")
+                }
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    applySnapshot(updated)
+                    savedLine = "LAN token removed."
+                }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { busy = false; error = e; loadSnapshot() }
             }
         }
     }
@@ -659,13 +723,26 @@ fun SettingsScreen(
                 Text(if (editingTyped) "Hide engine & network settings" else "Edit network & engine settings")
             }
 
-            if (editingTyped && config.isNotBlank()) {
+            if (editingTyped && snapshot != null) {
+                val snap = snapshot!!
+                val lanConfigured = run {
+                    val tok = snap.values.optJSONObject("network")?.opt("lan_token")
+                    tok != null && tok != org.json.JSONObject.NULL && tok.toString() != "false"
+                }
                 SbTypedSettingsEditor(
-                    configToml = config,
-                    revealSensitive = revealSensitive,
+                    values = snap.values,
+                    revision = snap.revision,
+                    lanTokenConfigured = lanConfigured,
                     busy = busy,
                     onError = { error = it },
-                    onCommit = { patch, lanToken -> savePatch(patch, lanToken) },
+                    onCommit = { patch, revision, lanToken ->
+                        if (lanToken != null) {
+                            savePatch(patch, lanToken)
+                        } else {
+                            savePatch(patch, null)
+                        }
+                    },
+                    onRemoveLanToken = { removeLanToken() },
                 )
             }
 
@@ -673,6 +750,8 @@ fun SettingsScreen(
                 TextButton(
                     onClick = {
                         editingRaw = !editingRaw
+                        // §4 P1.5: raw config crosses into Kotlin ONLY here.
+                        if (editingRaw) loadRawIfPossible()
                         draft = if (revealSensitive) config else ConfigSecretCodec.redactTomlForDisplay(config)
                     },
                     modifier = Modifier.heightIn(min = 48.dp).testTag("sb_edit_raw_toml"),

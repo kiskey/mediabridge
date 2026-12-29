@@ -12,6 +12,7 @@ use mv_protocol::{Bootstrap, Manifest};
 use mv_store::SearchQuery;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+use anyhow::anyhow;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use streambridge::config::DEFAULT_CONFIG;
@@ -29,6 +30,12 @@ struct ServeHandle {
 pub(crate) struct DiscoveryProgress {
     pub id: u64,
     pub phase: String,
+    /// Follow-up2 audit P1.6: set when discovery ACCEPTED new publishers —
+    /// Android bumps its publisher-list revision without waiting for the end.
+    pub publishers_changed: bool,
+    /// Follow-up2 audit P1.5: cancellation was REQUESTED (distinct from the
+    /// terminal `cancelled` phase).
+    pub cancel_requested: bool,
     pub total_publishers: usize,
     pub completed_publishers: usize,
     pub current_publisher: String,
@@ -52,6 +59,8 @@ pub struct StreamBridgeCore {
     rt: tokio::runtime::Runtime,
     discovery: Mutex<Option<Arc<DiscoveryRuntime>>>,
     next_discovery_id: std::sync::atomic::AtomicU64,
+    /// Follow-up2 audit P1.2: serializes ALL settings/config mutations.
+    settings_mutex: Mutex<()>,
     #[cfg(feature = "live-telegram")]
     transport: Mutex<Option<Arc<mv_telegram::LiveTransport>>>,
     #[cfg(feature = "live-telegram")]
@@ -96,11 +105,20 @@ pub(crate) fn discovery_kv_get(conn: &Connection, key: &str) -> Option<String> {
     conn.query_row("SELECT value FROM discovery_state WHERE key=?1", [key], |r| r.get(0)).ok()
 }
 
-/// Follow-up audit §2: the INCREMENTAL discovery engine. Updates the shared
+/// Follow-up2 audit §2: the INCREMENTAL discovery engine. Updates the shared
 /// progress snapshot after EVERY committed publisher batch so Android can
-/// render live progress and incremental catalog arrivals. Per-source and
-/// per-publisher failures are isolated and recorded; only catastrophic
-/// failures (no transport, DB errors) return Err.
+/// render live progress and incremental catalog arrivals.
+///
+/// Follow-up2 audit P1.4: bounded FETCH concurrency is RETAINED — up to
+/// `cfg.sync.max_publishers_parallel` publisher histories are fetched
+/// concurrently (network-only half, exactly like `sync_publishers_parallel`),
+/// while SQLite applies stay SERIALIZED on the connection, one atomic
+/// transaction per publisher, with a progress snapshot after each commit.
+///
+/// Follow-up2 audit P1.5: cancellation is checked at EVERY phase boundary,
+/// before each fetch chunk, after each fetch, and before finalizing.
+/// Per-source/per-publisher failures are isolated; only catastrophic
+/// failures (no transport, DB errors) return Err (finalized by the caller).
 async fn streambridge_discovery_engine(
     cfg: Config,
     conn: Connection,
@@ -125,6 +143,7 @@ async fn streambridge_discovery_engine(
                 let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
                 p.phase = "failed".into();
                 p.last_error = Some(msg.clone());
+                p.current_publisher = String::new();
                 p.finished = true;
             }
             anyhow::bail!("{msg}");
@@ -145,8 +164,22 @@ async fn streambridge_discovery_engine(
                 lines.push(format!("directory scan failed (retriable): {e}"));
                 last_error = Some(e);
             }
-            None => lines.push(format!("directory scan: {} record(s)", rep.records_scanned)),
+            None => {
+                lines.push(format!("directory scan: {} record(s)", rep.records_scanned));
+                // Follow-up2 audit P1.6: newly accepted publishers are visible
+                // to Discover WITHOUT waiting for the whole run to finish.
+                if !rep.accepted.is_empty() {
+                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    p.publishers_changed = true;
+                }
+            }
         }
+    }
+    if cancel.is_cancelled() {
+        return Ok(finish_cancelled(
+            &progress, lines, records_seen, accepted, rejected, stale, 0usize, 0usize,
+            start.elapsed().as_secs_f64(),
+        ));
     }
 
     // ---- phase 2: nostr fabric ----
@@ -169,6 +202,9 @@ async fn streambridge_discovery_engine(
                             p.records_seen = rep.records_seen;
                             p.accepted = rep.accepted.len();
                             p.stale = rep.stale.len();
+                            if !rep.accepted.is_empty() {
+                                p.publishers_changed = true;
+                            }
                         }
                         lines.push(format!(
                             "nostr: {} record(s) seen, {} publisher(s) accepted, {} rejected{}",
@@ -189,8 +225,14 @@ async fn streambridge_discovery_engine(
             Err(e) => lines.push(format!("fabric transport unavailable ({e})")),
         }
     }
+    if cancel.is_cancelled() {
+        return Ok(finish_cancelled(
+            &progress, lines, records_seen, accepted, rejected, stale, 0usize, 0usize,
+            start.elapsed().as_secs_f64(),
+        ));
+    }
 
-    // ---- phase 3: per-publisher incremental sync ----
+    // ---- phase 3: bounded-concurrency incremental sync ----
     let pubs: Vec<Bootstrap> = {
         let mut st = conn
             .prepare("SELECT envelope FROM bootstrap_cache ORDER BY publisher_id")
@@ -209,56 +251,91 @@ async fn streambridge_discovery_engine(
         p.phase = "syncing".into();
         p.total_publishers = pubs.len();
     }
+    let parallelism = cfg.sync.max_publishers_parallel.max(1);
     let mut applied = 0usize;
     let mut publishers_failed = 0usize;
-    for b in &pubs {
+    let mut completed = 0usize;
+
+    for chunk in pubs.chunks(parallelism) {
         if cancel.is_cancelled() {
-            {
-                let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
-                p.phase = "cancelled".into();
-                p.finished = true;
+            return Ok(finish_cancelled(
+                &progress, lines, records_seen, accepted, rejected, stale, applied,
+                publishers_failed, start.elapsed().as_secs_f64(),
+            ));
+        }
+        // (a) plan phase — serial on the connection (Connection is !Sync).
+        let plans: Vec<Option<streambridge::sync::SyncPlan>> = chunk
+            .iter()
+            .map(|b| streambridge::sync::sync_plan(b, &conn).ok())
+            .collect();
+        {
+            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.current_publisher = chunk
+                .first()
+                .map(|b| b.display_name.clone())
+                .unwrap_or_default();
+        }
+        // (b) network fetch phase — up to `parallelism` publishers in flight.
+        // Boxed so the ready-error path and the real fetch share one type.
+        let mut fetches: Vec<
+            std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Vec<(i64, Vec<u8>)>>> + Send>>,
+        > = Vec::new();
+        for (b, plan) in chunk.iter().zip(plans.iter()) {
+            if let Some(plan) = plan {
+                fetches.push(Box::pin(streambridge::sync::fetch_publisher_messages(
+                    b, plan, t.clone(), cancel.clone(),
+                )));
+            } else {
+                fetches.push(Box::pin(std::future::ready(Err(anyhow!("sync plan failed")))));
             }
-            let rep = SyncReport {
-                phase: "cancelled".into(),
-                lines,
-                records_seen,
-                accepted,
-                rejected,
-                publishers_failed,
-                applied_updates: applied,
-                stale,
-                duration_secs: start.elapsed().as_secs_f64(),
+        }
+        let fetched = futures_util::future::join_all(fetches).await;
+        if cancel.is_cancelled() {
+            return Ok(finish_cancelled(
+                &progress, lines, records_seen, accepted, rejected, stale, applied,
+                publishers_failed, start.elapsed().as_secs_f64(),
+            ));
+        }
+        // (c) apply phase — SERIAL on the connection, one atomic transaction
+        // per publisher, progress snapshot after EVERY commit (audit §2).
+        for ((b, plan), res) in chunk.iter().zip(plans.iter()).zip(fetched.into_iter()) {
+            let outcome = match (plan, res) {
+                (Some(plan), Ok(messages)) => {
+                    if cancel.is_cancelled() {
+                        Err(anyhow!("sync cancelled"))
+                    } else {
+                        streambridge::sync::apply_publisher_messages(&conn, b, plan, messages)
+                    }
+                }
+                (_, Err(e)) => Err(e),
+                (None, _) => Err(anyhow!("sync plan failed")),
             };
+            match outcome {
+                Ok(n) => {
+                    applied += n;
+                    lines.push(format!("{} — {n} metadata update(s) applied", b.display_name));
+                }
+                Err(e) => {
+                    publishers_failed += 1;
+                    last_error = Some(format!("{e}"));
+                    lines.push(format!("{} failed: {e}", b.display_name));
+                }
+            }
+            completed += 1;
             {
                 let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
-                p.final_report = Some(rep.clone());
+                p.completed_publishers = completed;
+                p.applied_updates = applied;
+                p.publishers_failed = publishers_failed;
+                p.last_error = last_error.clone();
+                p.current_publisher = chunk
+                    .last()
+                    .map(|b| b.display_name.clone())
+                    .unwrap_or_default();
             }
-            return Ok(rep);
-        }
-        {
-            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
-            p.current_publisher = b.display_name.clone();
-        }
-        match streambridge::sync::sync_publisher(b, t.clone(), &conn, cancel.clone()).await {
-            Ok(n) => {
-                applied += n;
-                lines.push(format!("{} — {n} metadata update(s) applied", b.display_name));
-            }
-            Err(e) => {
-                publishers_failed += 1;
-                last_error = Some(format!("{e}"));
-                lines.push(format!("{} failed: {e}", b.display_name));
-            }
-        }
-        // Progress snapshot after EVERY committed publisher batch (§2).
-        {
-            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
-            p.completed_publishers += 1;
-            p.applied_updates = applied;
-            p.publishers_failed = publishers_failed;
-            p.last_error = last_error.clone();
         }
     }
+
     discovery_kv_set(&conn, "last_discovery_finished", &now_str);
     let phase = if publishers_failed > 0 && applied == 0 && !pubs.is_empty() {
         "failed"
@@ -266,7 +343,7 @@ async fn streambridge_discovery_engine(
         "done"
     };
     lines.push(format!(
-        "sync done — {applied} metadata updates applied, {} publisher(s) in {:.1}s",
+        "sync done — {applied} metadata updates applied, {} publisher(s) in {:.1}s (fetch parallelism {parallelism})",
         pubs.len(),
         start.elapsed().as_secs_f64()
     ));
@@ -289,6 +366,40 @@ async fn streambridge_discovery_engine(
         p.final_report = Some(rep.clone());
     }
     Ok(rep)
+}
+
+/// Follow-up2 audit P1.5: terminal `cancelled` state — committed batches stay.
+#[allow(clippy::too_many_arguments)]
+fn finish_cancelled(
+    progress: &Arc<Mutex<DiscoveryProgress>>,
+    lines: Vec<String>,
+    records_seen: usize,
+    accepted: usize,
+    rejected: Vec<(String, String)>,
+    stale: Vec<(String, u64, u64)>,
+    applied: usize,
+    publishers_failed: usize,
+    duration_secs: f64,
+) -> SyncReport {
+    let rep = SyncReport {
+        phase: "cancelled".into(),
+        lines,
+        records_seen,
+        accepted,
+        rejected,
+        publishers_failed,
+        applied_updates: applied,
+        stale,
+        duration_secs,
+    };
+    {
+        let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+        p.phase = "cancelled".into();
+        p.current_publisher = String::new();
+        p.finished = true;
+        p.final_report = Some(rep.clone());
+    }
+    rep
 }
 
 impl StreamBridgeCore {
@@ -369,6 +480,7 @@ impl StreamBridgeCore {
             rt,
             discovery: Mutex::new(None),
             next_discovery_id: std::sync::atomic::AtomicU64::new(1),
+            settings_mutex: Mutex::new(()),
             #[cfg(feature = "live-telegram")]
             transport: Mutex::new(pre_transport),
             #[cfg(feature = "live-telegram")]
@@ -392,6 +504,17 @@ impl StreamBridgeCore {
 
     // ---------- A2: config ----------
 
+    /// Follow-up2 audit P1.2: every config mutation goes through the settings
+    /// lock, an atomic write, and a durable revision bump.
+    pub(crate) fn save_config_locked(&self, toml_text: &str) -> FfiResult<()> {
+        let _guard = self.settings_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings_contract::write_config_atomic(&self.data_dir, toml_text)
+            .map_err(|e| FfiError::config("E_WRITE", e))?;
+        crate::settings_contract::bump_revision(&self.data_dir)
+            .map_err(|e| FfiError::config("E_REVISION", e))?;
+        Ok(())
+    }
+
     pub fn config_get(&self) -> FfiResult<String> {
         Ok(std::fs::read_to_string(self.data_dir.join("config.toml"))?)
     }
@@ -402,10 +525,10 @@ impl StreamBridgeCore {
         cfg.validate().map_err(|e| FfiError::config("E_VALIDATE", e))
     }
 
+    /// A2: validate then save (expert raw-editor path); audit P1.2 mechanism.
     pub fn config_save(&self, toml_str: &str) -> FfiResult<()> {
         self.config_validate(toml_str)?;
-        std::fs::write(self.data_dir.join("config.toml"), toml_str)?;
-        Ok(())
+        self.save_config_locked(toml_str)
     }
 
     // ---------- A4: telegram (same staged flow as MV-S4; separate session) ----------
@@ -453,7 +576,7 @@ impl StreamBridgeCore {
         cfg.telegram.api_hash = api_hash.trim().to_string();
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)?;
+        self.save_config_locked(&txt)?;
         #[cfg(feature = "live-telegram")]
         {
             let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -590,7 +713,7 @@ impl StreamBridgeCore {
         }
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)?;
+        self.save_config_locked(&txt)?;
         #[cfg(feature = "live-telegram")]
         {
             let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,17 +728,29 @@ impl StreamBridgeCore {
         {
             let taken = self.transport.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(t) = taken {
-                let _ = self.rt.block_on(t.logout());
+                // Follow-up2 audit P2.2: a failed logout is reported, not
+                // swallowed — sign-out failure means the server session lives.
+                self.rt.block_on(t.logout()).map_err(FfiError::from)?;
             }
         }
         let cfg = self.cfg()?;
-        let _ = std::fs::remove_file(self.data_dir.join(&cfg.telegram.session_file));
+        let session_path = self.data_dir.join(&cfg.telegram.session_file);
+        match std::fs::remove_file(&session_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(FfiError::runtime(
+                    "E_SESSION_REMOVE",
+                    format!("could not remove Telegram session file {}: {e}", session_path.display()),
+                ));
+            }
+        }
         let mut cfg = cfg;
         cfg.telegram.api_id = 0;
         cfg.telegram.api_hash = String::new();
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)?;
+        self.save_config_locked(&txt)?;
         Ok(())
     }
 
@@ -804,7 +939,7 @@ impl StreamBridgeCore {
         cfg.network.lan_token = token.trim().to_string();
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)
+        self.save_config_locked(&txt)
     }
 
     /// Review 3.0 §7.2 + audit §6.3: Nostr discovery status (relay pool /
@@ -891,6 +1026,8 @@ impl StreamBridgeCore {
             stale: prog.stale,
             last_error: prog.last_error.clone(),
             finished: prog.finished,
+            publishers_changed: prog.publishers_changed,
+            cancelling: prog.cancel_requested && !prog.finished,
             final_report: prog.final_report.clone(),
         }
     }
@@ -900,6 +1037,8 @@ impl StreamBridgeCore {
         let progress = Arc::new(Mutex::new(DiscoveryProgress {
             id,
             phase: "idle".into(),
+            publishers_changed: false,
+            cancel_requested: false,
             total_publishers: 0,
             completed_publishers: 0,
             current_publisher: String::new(),
@@ -920,48 +1059,85 @@ impl StreamBridgeCore {
     /// so the UI can focus the existing run instead of starting a second
     /// network scan (follow-up audit §2 / §8.3).
     pub fn discover_start(&self) -> FfiResult<DiscoverStartDto> {
-        {
-            let guard = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+        // Follow-up2 audit P1.2: the ACTIVE check, runtime reservation and
+        // installation happen under ONE mutex (no check-then-set race). The
+        // runtime is installed in phase "starting" BEFORE slow setup, so
+        // concurrent callers observe it; on setup failure it is finalized and
+        // REMOVED (never a zombie active operation).
+        let (runtime, reused) = {
+            let mut guard = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(active) = guard.as_ref() {
-                if !active.progress.lock().unwrap_or_else(|e| e.into_inner()).finished {
+                let p = active.progress.lock().unwrap_or_else(|e| e.into_inner());
+                if !p.finished {
+                    drop(p);
                     let id = active.progress.lock().unwrap_or_else(|e| e.into_inner()).id;
                     return Ok(DiscoverStartDto { operation_id: id, started: false });
                 }
             }
+            let rt = self.new_discovery_runtime();
+            rt.progress.lock().unwrap_or_else(|e| e.into_inner()).phase = "starting".into();
+            *guard = Some(rt.clone());
+            (rt, false)
+        };
+        if reused {
+            unreachable!()
         }
         let cfg = self.cfg()?;
         let conn = self.conn()?;
-        let runtime = self.new_discovery_runtime();
         // Build the transport BEFORE spawning so a connect failure surfaces
         // immediately to the caller (fail-fast, not a zombie operation).
         #[cfg(feature = "live-telegram")]
-        let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?.clone();
+        let t: Option<Arc<dyn mv_telegram::TelegramTransport>> = match self.transport() {
+            Ok(t) => Some(t.clone()),
+            Err(e) => {
+                // Finalize + remove the reservation (audit P1.3 zombie rule).
+                let mut p = runtime.progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.phase = "failed".into();
+                p.last_error = Some(format!("{e}"));
+                p.finished = true;
+                drop(p);
+                *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(e);
+            }
+        };
         #[cfg(not(feature = "live-telegram"))]
         let t: Option<Arc<dyn mv_telegram::TelegramTransport>> = None;
-        #[cfg(feature = "live-telegram")]
-        let t: Option<Arc<dyn mv_telegram::TelegramTransport>> = Some(t);
-        *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime.clone());
         let progress = Arc::clone(&runtime.progress);
         let cancel = runtime.cancel.clone();
         // rusqlite's Connection is Send but NOT Sync, so the engine cannot be
         // a `Send` future on the multi-thread runtime (it holds &conn across
         // awaits). Run it on a dedicated OS thread with its own single-thread
-        // runtime — a long-running background operation by design (§2).
+        // runtime — a FOREGROUND process-lifetime operation by design
+        // (follow-up2 audit P1.7: this is NOT a durable Android background
+        // job; process death ends it and the UI restarts it explicitly).
         std::thread::spawn(move || {
-            let local = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let local = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| anyhow::anyhow!("runtime: {e}"))?;
+                local.block_on(streambridge_discovery_engine(cfg, conn, t, progress.clone(), cancel))
+            }));
+            match outcome {
+                Ok(Ok(_)) => { /* engine finalized the snapshot itself */ }
+                Ok(Err(e)) => {
+                    // Follow-up2 audit P1.1: EVERY early-return error path
+                    // reaches a terminal state — the UI never hangs on
+                    // "Checking…" forever.
                     let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
                     p.phase = "failed".into();
-                    p.last_error = Some(format!("runtime: {e}"));
+                    p.current_publisher = String::new();
+                    p.last_error = Some(format!("{e}"));
                     p.finished = true;
-                    return;
                 }
-            };
-            let _ = local.block_on(streambridge_discovery_engine(cfg, conn, t, progress, cancel));
+                Err(_) => {
+                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    p.phase = "failed".into();
+                    p.current_publisher = String::new();
+                    p.last_error = Some("discovery worker panicked".to_string());
+                    p.finished = true;
+                }
+            }
         });
         let id = runtime.progress.lock().unwrap_or_else(|e| e.into_inner()).id;
         Ok(DiscoverStartDto { operation_id: id, started: true })
@@ -999,6 +1175,7 @@ impl StreamBridgeCore {
             ));
         }
         runtime.cancel.cancel();
+        runtime.progress.lock().unwrap_or_else(|e| e.into_inner()).cancel_requested = true;
         Ok(true)
     }
 
@@ -1007,38 +1184,65 @@ impl StreamBridgeCore {
     /// (follow-up audit §2.6) instead of being swallowed into a normal
     /// "done" report.
     pub fn discover_now(&self) -> FfiResult<SyncReport> {
+        // Follow-up2 audit P1.3: the synchronous CLI-parity entry point goes
+        // through the SAME operation manager — it never overwrites an active
+        // run and never leaves a zombie runtime behind.
+        {
+            let guard = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = guard.as_ref() {
+                if !active.progress.lock().unwrap_or_else(|e| e.into_inner()).finished {
+                    return Err(FfiError::usage(
+                        "E_BUSY",
+                        "a discovery operation is already running; poll discover_status or cancel it first",
+                    ));
+                }
+            }
+        }
         let cfg = self.cfg()?;
         let conn = self.conn()?;
         let runtime = self.new_discovery_runtime();
-        *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime.clone());
+        runtime.progress.lock().unwrap_or_else(|e| e.into_inner()).phase = "starting".into();
         #[cfg(feature = "live-telegram")]
-        let t: Option<Arc<dyn mv_telegram::TelegramTransport>> =
-            Some(self.transport()?.clone());
+        let t: Option<Arc<dyn mv_telegram::TelegramTransport>> = match self.transport() {
+            Ok(t) => Some(t.clone()),
+            Err(e) => return Err(e), // nothing installed yet — no zombie
+        };
         #[cfg(not(feature = "live-telegram"))]
         let t: Option<Arc<dyn mv_telegram::TelegramTransport>> = None;
-        let report = self
-            .rt
-            .block_on(streambridge_discovery_engine(
-                cfg,
-                conn,
-                t,
-                Arc::clone(&runtime.progress),
-                runtime.cancel.clone(),
-            ))
-            .map_err(|e| FfiError::runtime("E_SYNC", format!("{e}")))?;
-        // The engine returns Ok(report) even when the run ended in a
-        // phase-failed state; a hard failure returns Err. Map a failed
-        // engine run to an error so callers cannot mistake it for success.
-        if report.phase == "failed" {
-            let detail = report
-                .lines
-                .iter()
-                .find(|l| l.contains("failed") || l.contains("error"))
-                .cloned()
-                .unwrap_or_else(|| "discovery failed".into());
-            return Err(FfiError::runtime("E_SYNC", detail));
+        *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime.clone());
+        let progress = Arc::clone(&runtime.progress);
+        let cancel = runtime.cancel.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.rt.block_on(streambridge_discovery_engine(cfg, conn, t, progress.clone(), cancel))
+        }));
+        match result {
+            Ok(Ok(report)) => {
+                if report.phase == "failed" {
+                    let detail = report
+                        .lines
+                        .iter()
+                        .find(|l| l.contains("failed") || l.contains("error"))
+                        .cloned()
+                        .unwrap_or_else(|| "discovery failed".into());
+                    return Err(FfiError::runtime("E_SYNC", detail));
+                }
+                Ok(report)
+            }
+            Ok(Err(e)) => {
+                let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.phase = "failed".into();
+                p.last_error = Some(format!("{e}"));
+                p.finished = true;
+                Err(FfiError::runtime("E_SYNC", format!("{e}")))
+            }
+            Err(_) => {
+                let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.phase = "failed".into();
+                p.last_error = Some("discovery worker panicked".to_string());
+                p.finished = true;
+                Err(FfiError::runtime("E_SYNC", "discovery worker panicked"))
+            }
         }
-        Ok(report)
     }
 
     fn stored_publishers(&self, conn: &Connection) -> FfiResult<Vec<Bootstrap>> {
@@ -1211,6 +1415,103 @@ impl StreamBridgeCore {
         Ok(rows)
     }
 
+    /// Follow-up2 audit §5 P1.1/P1.2: title-centric Library page. One row per
+    /// distinct active title with aggregate counts; posters hydrated in ONE
+    /// batched manifest_cache lookup for the page (no N+1 FFI/SQLite).
+    /// Deterministic order + stable tie-breaker (P1.5):
+    /// `primary_title COLLATE NOCASE, year, title_id`.
+    pub fn catalog_titles(&self, kind: &str, skip: usize) -> FfiResult<Vec<CatalogTitleDto>> {
+        let conn = self.conn()?;
+        let mut st = conn.prepare(
+            "SELECT title_id, MAX(primary_title), MAX(year), COUNT(*), \
+                    COUNT(DISTINCT publisher_id), \
+                    SUM(CASE WHEN season IS NOT NULL AND episode IS NOT NULL THEN 1 ELSE 0 END), \
+                    SUM(size), \
+                    (SELECT resolution FROM catalog_entry c2 \
+                     WHERE c2.title_id = catalog_entry.title_id AND c2.status='active' \
+                       AND c2.resolution IS NOT NULL \
+                     ORDER BY c2.size DESC LIMIT 1) \
+             FROM catalog_entry \
+             WHERE status='active' AND kind=?1 \
+             GROUP BY title_id \
+             ORDER BY MAX(primary_title) COLLATE NOCASE, MAX(year), title_id \
+             LIMIT 100 OFFSET ?2",
+        )?;
+        struct Agg {
+            title_id: String,
+            primary_title: String,
+            year: Option<i64>,
+            release_count: u64,
+            publisher_count: u64,
+            episode_count: u64,
+            total_size: u64,
+            best_res: String,
+        }
+        let mut aggs: Vec<Agg> = st
+            .query_map(rusqlite::params![kind, skip as i64], |r| {
+                Ok(Agg {
+                    title_id: r.get(0)?,
+                    primary_title: r.get(1)?,
+                    year: r.get(2)?,
+                    release_count: r.get::<_, i64>(3)? as u64,
+                    publisher_count: r.get::<_, i64>(4)? as u64,
+                    episode_count: r.get::<_, i64>(5)? as u64,
+                    total_size: r.get::<_, i64>(6)? as u64,
+                    best_res: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Batched poster hydration for the whole page (one query over the
+        // distinct manifest hashes, then in-memory parse).
+        let title_ids: Vec<String> = aggs.iter().map(|a| a.title_id.clone()).collect();
+        let mut posters: std::collections::HashMap<String, String> = Default::default();
+        if !title_ids.is_empty() {
+            // Pick one manifest per title (latest fetched), then parse.
+            // rusqlite has no named IN expansion — build the placeholder list.
+            let placeholders = title_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let mut expanded = conn.prepare(&format!(
+                "SELECT ce.title_id, mc.envelope FROM manifest_cache mc \
+                 JOIN catalog_entry ce ON ce.manifest_hash = mc.manifest_hash \
+                 WHERE ce.status='active' AND ce.title_id IN ({placeholders}) \
+                 ORDER BY mc.fetched_at DESC",
+            ))?;
+            let params: Vec<&dyn rusqlite::ToSql> =
+                title_ids.iter().map(|t| t as &dyn rusqlite::ToSql).collect();
+            let rows = expanded
+                .query_map(params.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (tid, envelope) in rows {
+                if posters.contains_key(&tid) {
+                    continue; // first (latest) envelope per title wins
+                }
+                if let Ok(m) = serde_json::from_slice::<Manifest>(&envelope) {
+                    if let Some(p) = m.title.poster_url {
+                        posters.insert(tid, p);
+                    }
+                }
+            }
+        }
+        Ok(aggs
+            .drain(..)
+            .map(|a| CatalogTitleDto {
+                poster_url: posters.remove(&a.title_id),
+                is_hdr: false,
+                title_id: a.title_id,
+                kind: kind.to_string(),
+                primary_title: a.primary_title,
+                year: a.year,
+                release_count: a.release_count,
+                publisher_count: a.publisher_count,
+                episode_count: a.episode_count,
+                total_size: a.total_size,
+                best_resolution: (!a.best_res.is_empty()).then_some(a.best_res),
+            })
+            .collect())
+    }
+
     pub fn catalog_search(&self, q: &str) -> FfiResult<Vec<CatalogRowDto>> {
         let conn = self.conn()?;
         let rows = mv_store::search(&conn, &SearchQuery::Text(q.to_string()), 100, 0)
@@ -1269,10 +1570,11 @@ impl StreamBridgeCore {
         let (synopsis, poster_url, background_url, genres, duration_seconds, manifest_ext_ids) =
             match cached_manifest {
                 Some(m) => {
+                    // Follow-up2 audit §5 P1.3: typed list (was joined string).
                     let g = if m.title.genres.is_empty() {
                         None
                     } else {
-                        Some(m.title.genres.join(", "))
+                        Some(m.title.genres.clone())
                     };
                     let dur = m.release.duration_seconds.map(|d| d.max(0.0) as u64);
                     let ext = if m.title.external_ids.is_empty() {
@@ -1623,29 +1925,85 @@ impl StreamBridgeCore {
         })
     }
 
-    /// Merge a `{section.key: value}` patch (plus `revision` echo) into the
-    /// config, validate authoritatively, write atomically, return the new
-    /// snapshot. Rejects stale revisions and secret keys.
+    /// Merge a `{section.key: value}` patch (carrying its revision echo) into
+    /// the config; rejects stale/missing revisions and secret keys.
+
+    /// Follow-up2 audit P1.1/P1.2/P1.3: ONE serialized settings mutation —
+    /// read → (optional secret merge) → patch merge → validate → atomic
+    /// write → durable revision bump, all under the per-core settings lock.
+    /// No partial saves; stale revisions are rejected.
     pub fn settings_update(&self, patch_json: &str) -> FfiResult<SettingsSnapshotDto> {
+        // Follow-up2 audit §4 P1.3: the Kotlin facade sends ONE payload that
+        // may carry an optional `secret {kind, value}` object — a single
+        // logical, atomic save. Extract it here, never inside the patch.
+        let doc: serde_json::Value = serde_json::from_str(patch_json)
+            .map_err(|e| FfiError::config("E_PATCH", format!("patch parse: {e}")))?;
+        let secret = doc
+            .get("secret")
+            .and_then(|s| s.as_object())
+            .map(|o| {
+                (
+                    o.get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string(),
+                    o.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                )
+            });
+        match secret {
+            Some((kind, value)) => {
+                let stripped = serde_json::json!({
+                    "revision": doc.get("revision").cloned().unwrap_or(serde_json::Value::Null),
+                    "values": doc.get("values").cloned().unwrap_or_default(),
+                })
+                .to_string();
+                self.settings_update_with_secrets(&stripped, Some((&kind, &value)))
+            }
+            None => self.settings_update_with_secrets(patch_json, None),
+        }
+    }
+
+    pub fn settings_update_with_secrets(
+        &self,
+        patch_json: &str,
+        secret: Option<(&str, &str)>,
+    ) -> FfiResult<SettingsSnapshotDto> {
+        let _guard = self.settings_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.config_get()?;
-        let merged = crate::settings_contract::apply_patch(&self.data_dir, &current, patch_json)
-            .map_err(|e| {
-                if e.contains("E_STALE_REVISION") {
-                    FfiError::config("E_STALE_REVISION", e)
-                } else {
-                    FfiError::config("E_PATCH", e)
-                }
-            })?;
+        let merged = match secret {
+            Some((kind, value)) => crate::settings_contract::apply_secret_to_toml(
+                &crate::settings_contract::apply_patch(&self.data_dir, &current, patch_json)
+                    .map_err(|e| {
+                        if e.contains("E_STALE_REVISION") {
+                            FfiError::config("E_STALE_REVISION", e)
+                        } else {
+                            FfiError::config("E_PATCH", e)
+                        }
+                    })?,
+                kind,
+                value,
+            )
+            .map_err(|e| FfiError::config("E_PATCH", e))?,
+            None => crate::settings_contract::apply_patch(&self.data_dir, &current, patch_json)
+                .map_err(|e| {
+                    if e.contains("E_STALE_REVISION") {
+                        FfiError::config("E_STALE_REVISION", e)
+                    } else if e.contains("E_MISSING_REVISION") {
+                        FfiError::config("E_MISSING_REVISION", e)
+                    } else {
+                        FfiError::config("E_PATCH", e)
+                    }
+                })?,
+        };
         let cfg: Config =
             toml::from_str(&merged).map_err(|e| FfiError::config("E_PARSE", format!("{e}")))?;
         cfg.validate().map_err(|e| FfiError::config("E_VALIDATE", e))?;
         crate::settings_contract::write_config_atomic(&self.data_dir, &merged)
             .map_err(|e| FfiError::config("E_WRITE", e))?;
-        let revision = crate::settings_contract::bump_revision(&self.data_dir);
+        let revision = crate::settings_contract::bump_revision(&self.data_dir)
+            .map_err(|e| FfiError::config("E_REVISION", e))?;
         let values = crate::settings_contract::snapshot_values(&merged)
             .map_err(|e| FfiError::config("E_CONFIG", e))?;
         Ok(SettingsSnapshotDto { revision, values })
     }
+
 }
 
 fn catalog_row_to_dto(r: mv_store::CatalogRow) -> CatalogRowDto {

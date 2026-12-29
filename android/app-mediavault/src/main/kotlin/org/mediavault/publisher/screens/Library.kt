@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -167,13 +168,17 @@ fun LibraryScreen(
                             .testTag("mv_library_search"),
                     )
 
+                    // Follow-up2 audit §6 P1.3: horizontally scrollable chip
+                    // row (narrow-width/large-font safe) with the release-
+                    // manager status vocabulary.
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        listOf("All", "Active", "Staged", "Withdrawn").forEach { f ->
+                        listOf("All", "Draft / Staged", "Publishing", "Published", "Needs attention", "Withdrawn").forEach { f ->
                             FilterChip(
                                 selected = state.filter == f,
                                 onClick = { vm.setFilter(f) },
@@ -183,17 +188,6 @@ fun LibraryScreen(
                         }
                     }
 
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.End,
-                    ) {
-                        TextButton(
-                            enabled = !state.busy,
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("publish_snapshot_button"),
-                            onClick = { vm.publishSnapshot() },
-                        ) { Text(if (state.busy) "Publishing snapshot…" else "Publish catalog snapshot") }
-                    }
-
                     state.infoLine?.let { Box(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) { InfoBanner(it, BannerTone.Ok) } }
                     state.error?.let {
                         Box(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
@@ -201,21 +195,10 @@ fun LibraryScreen(
                         }
                     }
 
-                    val visible = state.releases.filter { r ->
-                        val st = r.optString("status")
-                        val matchesFilter = when (state.filter) {
-                            "All" -> true
-                            "Active" -> st == "active" || st == "published"
-                            "Staged" -> st == "staged" || st == "publishing"
-                            "Withdrawn" -> st == "withdrawn"
-                            else -> true
-                        }
-                        val q = state.query.trim()
-                        val matchesQuery = q.isEmpty() ||
-                            r.optString("title").contains(q, ignoreCase = true) ||
-                            r.optString("release_id").contains(q, ignoreCase = true)
-                        matchesFilter && matchesQuery
-                    }
+                    // Follow-up2 audit §6 P1.1: filtering happens SERVER-SIDE
+                    // (libraryListPage) with debounced search in the ViewModel —
+                    // no full-list pass on recomposition.
+                    val visible = state.releases
 
                     if (state.loading && state.releases.isEmpty()) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -237,32 +220,56 @@ fun LibraryScreen(
                         ) {
                             items(visible, key = { it.optString("release_id") }) { r ->
                                 val rid = r.optString("release_id")
+                                // Follow-up2 audit §6 P1.2: compact, information-
+                                // dense asset row (title, size, status) instead of
+                                // a sparse generic box.
                                 Card(
                                     modifier = Modifier.fillMaxWidth().testTag("release_card_$rid"),
                                     onClick = {
                                         if (twoPane) selectedReleaseId = rid else onOpenRelease(rid)
                                     },
                                 ) {
-                                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text(
-                                            r.optString("title").ifBlank { rid },
-                                            style = MaterialTheme.typography.titleSmall,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                r.optString("title").ifBlank { rid },
+                                                style = MaterialTheme.typography.titleSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            val chip = when (r.optString("status")) {
+                                                "active", "published" -> "Published" to MvColors.StatusOk
+                                                "publishing" -> "Publishing" to MvColors.StatusBusy
+                                                "withdrawn" -> "Withdrawn" to MvColors.StatusFail
+                                                "failed" -> "Needs attention" to MvColors.StatusFail
+                                                else -> "Draft / Staged" to MvColors.StatusNeutral
+                                            }
+                                            StatusChip(chip.first, chip.second)
+                                        }
                                         Text(
                                             formatBytes(r.optLong("file_size")),
                                             style = tabularBodySmall(),
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
-                                        Spacer(Modifier.height(2.dp))
-                                        val chip = when (r.optString("status")) {
-                                            "active", "published" -> "Published" to MvColors.StatusOk
-                                            "publishing" -> "Publishing" to MvColors.StatusBusy
-                                            "withdrawn" -> "Withdrawn" to MvColors.StatusFail
-                                            else -> "Staged" to MvColors.StatusNeutral
-                                        }
-                                        StatusChip(chip.first, chip.second)
+                                    }
+                                }
+                            }
+                            if (state.hasMore) {
+                                item(span = { GridItemSpan(maxLineSpan) }) {
+                                    // Follow-up2 audit §6 P1.1: paged loading.
+                                    OutlinedButton(
+                                        enabled = !state.loadingMore,
+                                        onClick = { vm.loadMore() },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("mv_library_load_more"),
+                                    ) {
+                                        Text(
+                                            if (state.loadingMore) "Loading…" else
+                                                "Load more (${state.releases.size} of ${state.totalMatching})"
+                                        )
                                     }
                                 }
                             }

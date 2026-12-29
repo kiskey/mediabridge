@@ -286,8 +286,30 @@ fn fixture(tag: &str) -> PublisherFixture {
         [],
     )
     .unwrap();
+    // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        [],
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO channel(label, kind, invite_hash, verified) VALUES ('meta','metadata','t.me/+mock_meta',1)",
+        [],
+    )
+    .unwrap();
+    // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
         [],
     )
     .unwrap();
@@ -1614,6 +1636,17 @@ async fn p05_replica_uploads_identical_ciphertext() {
     fx.conn
         .execute(
             "INSERT INTO channel(label, kind, invite_hash, verified) VALUES ('store-b','storage','t.me/+mock_store_b',1)",
+            [],
+        )
+        .unwrap();
+        // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+        fx.conn.execute(
+            "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+            [],
+        )
+        .unwrap();
+        fx.conn.execute(
+            "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-b', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
             [],
         )
         .unwrap();

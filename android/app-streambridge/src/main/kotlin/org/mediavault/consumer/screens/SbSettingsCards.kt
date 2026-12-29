@@ -23,93 +23,65 @@ import java.util.Base64
  */
 @Composable
 fun SbTypedSettingsEditor(
-    configToml: String,
-    revealSensitive: Boolean,
+    /**
+     * Follow-up2 audit §4 P1.1/P1.5: typed values come from the SAFE
+     * `SettingsSnapshot` (raw config.toml is NOT loaded into Kotlin for the
+     * normal settings path). [snapshot] carries the revision used by
+     * [onCommit]; `secretConfigured` tells the UI a token is saved without
+     * revealing it.
+     */
+    values: org.json.JSONObject,
+    revision: Long,
+    lanTokenConfigured: Boolean,
     busy: Boolean,
     onError: (MvException) -> Unit,
-    /**
-     * Follow-up audit §6.1: the editor now emits a TYPED `{section.key: value}`
-     * patch handled by Rust (`settings_update`, validated + atomic write).
-     * `lanToken` (a secret) travels separately for the dedicated
-     * `lanSetToken` action — never inside the patch.
-     */
-    onCommit: (patch: org.json.JSONObject, lanToken: String?) -> Unit,
+    /** Typed `{section.key: value}` patch; `lanToken` = explicit Set (null = keep). */
+    onCommit: (patch: org.json.JSONObject, revision: Long, lanToken: String?) -> Unit,
+    /** Follow-up2 audit §4 P1.4: explicit Remove-saved-token action. */
+    onRemoveLanToken: () -> Unit,
 ) {
     WindowSecureEffect(enabled = true)
 
-    var partBytes by remember(configToml) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(configToml, "part_bytes", section = "download") ?: "524288")
-    }
-    var workers by remember(configToml) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(configToml, "workers", section = "download") ?: "4")
-    }
-    var timeoutSec by remember(configToml) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(configToml, "timeout_seconds", section = "download") ?: "30")
-    }
-    var port by remember(configToml) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(configToml, "port", section = "network") ?: "9750")
-    }
-    var advertiseHost by remember(configToml) {
-        mutableStateOf(ConfigSecretCodec.readTomlString(configToml, "advertise_host", section = "network") ?: "")
-    }
-    var lanEnabled by remember(configToml) {
-        mutableStateOf(
-            ConfigSecretCodec.readTomlScalar(configToml, "lan", section = "network")?.toBooleanStrictOrNull() ?: false
-        )
-    }
-    var lanToken by remember(configToml) {
-        mutableStateOf(ConfigSecretCodec.readTomlString(configToml, "lan_token", section = "network") ?: "")
-    }
+    // Snapshot-driven initial values (typed JSON, no TOML text parsing).
+    fun sec(name: String): org.json.JSONObject? =
+        values.optJSONObject(name)
 
-    var targetBufferBytes by remember(configToml) {
-        mutableStateOf(
-            ConfigSecretCodec.readTomlScalar(configToml, "target_buffer_bytes", section = "playback") ?: "16777216"
-        )
+    fun str(name: String, key: String, def: String): String {
+        val v = sec(name)?.opt(key) ?: return def
+        return if (v == org.json.JSONObject.NULL) def else v.toString()
     }
-    var sessionTtlHours by remember(configToml) {
-        mutableStateOf(
-            ConfigSecretCodec.readTomlScalar(configToml, "session_ttl_hours", section = "playback") ?: "12"
-        )
-    }
+    fun long(name: String, key: String, def: Long): Long =
+        (sec(name)?.opt(key) as? Number)?.toLong() ?: def
+    fun bool(name: String, key: String, def: Boolean): Boolean =
+        when (sec(name)?.opt(key)) { true -> true; false -> false; else -> def }
 
-    var diskEnabled by remember(configToml) {
-        mutableStateOf(
-            ConfigSecretCodec.readTomlScalar(configToml, "disk_enabled", section = "cache")?.toBooleanStrictOrNull() ?: true
-        )
-    }
-    var diskMib by remember(configToml) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(configToml, "disk_mib", section = "cache") ?: "1024")
-    }
-    var memoryMib by remember(configToml) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(configToml, "memory_mib", section = "cache") ?: "64")
-    }
+    var partBytes by remember(values) { mutableStateOf(str("download", "part_bytes", "524288")) }
+    var workers by remember(values) { mutableStateOf(str("download", "workers", "4")) }
+    var timeoutSec by remember(values) { mutableStateOf(str("download", "timeout_seconds", "30")) }
+    var port by remember(values) { mutableStateOf(str("network", "port", "9750")) }
+    var advertiseHost by remember(values) { mutableStateOf(str("network", "advertise_host", "")) }
+    var lanEnabled by remember(values) { mutableStateOf(bool("network", "lan", false)) }
+    // §4 P1.4/P1.5: the saved token never crosses into Kotlin; the field is
+    // a REPLACEMENT field (blank = keep). Removal is an explicit action.
+    var lanToken by remember(values) { mutableStateOf("") }
 
-    var discoveryOrder by remember(configToml) {
-        mutableStateOf(ConfigSecretCodec.readTomlString(configToml, "order", section = "discovery") ?: "directory-first")
-    }
-    var acceptPublishers by remember(configToml) {
-        mutableStateOf(
-            ConfigSecretCodec.readTomlString(configToml, "accept_publishers", section = "discovery") ?: "any"
-        )
-    }
-    var directoryEnabled by remember(configToml) {
-        mutableStateOf(
-            ConfigSecretCodec.readTomlScalar(configToml, "enabled", section = "directory")?.toBooleanStrictOrNull() ?: false
-        )
-    }
-    var directoryChannel by remember(configToml) {
-        mutableStateOf(ConfigSecretCodec.readTomlString(configToml, "channel", section = "directory") ?: "")
-    }
-    var nostrEnabled by remember(configToml) {
-        mutableStateOf(
-            ConfigSecretCodec.readTomlScalar(configToml, "enabled", section = "nostr")?.toBooleanStrictOrNull() ?: true
-        )
-    }
-    var eagerManifests by remember(configToml) {
-        mutableStateOf(
-            ConfigSecretCodec.readTomlScalar(configToml, "eager_manifests", section = "sync")?.toBooleanStrictOrNull() ?: false
-        )
-    }
+    var targetBufferBytes by remember(values) { mutableStateOf(str("playback", "target_buffer_bytes", "16777216")) }
+    var sessionTtlHours by remember(values) { mutableStateOf(str("playback", "session_ttl_hours", "12")) }
+
+    var diskEnabled by remember(values) { mutableStateOf(bool("cache", "disk_enabled", true)) }
+    var diskMib by remember(values) { mutableStateOf(str("cache", "disk_mib", "1024")) }
+    var memoryMib by remember(values) { mutableStateOf(str("cache", "memory_mib", "64")) }
+
+    var discoveryOrder by remember(values) { mutableStateOf(str("discovery", "order", "directory-first")) }
+    var acceptPublishers by remember(values) { mutableStateOf(str("discovery", "accept_publishers", "any")) }
+    var directoryEnabled by remember(values) { mutableStateOf(bool("directory", "enabled", false)) }
+    var directoryChannel by remember(values) { mutableStateOf(str("directory", "channel", "")) }
+    var nostrEnabled by remember(values) { mutableStateOf(bool("nostr", "enabled", true)) }
+    var eagerManifests by remember(values) { mutableStateOf(bool("sync", "eager_manifests", false)) }
+    // Follow-up2 audit §4 P2.1: expose the sync controls the discovery
+    // engine consumes (interval + bounded publisher parallelism).
+    var syncIntervalSec by remember(values) { mutableStateOf(str("sync", "interval_seconds", "900")) }
+    var syncParallelism by remember(values) { mutableStateOf(str("sync", "max_publishers_parallel", "4")) }
 
     Card(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -172,10 +144,26 @@ fun SbTypedSettingsEditor(
                     modifier = Modifier.testTag("sb_cfg_lan_switch"),
                 )
             }
+            if (lanTokenConfigured) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "LAN token: saved (masked)",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    // Follow-up2 audit §4 P1.4: explicit removal — blank field
+                    // means KEEP; this button is the only way to clear it.
+                    TextButton(
+                        enabled = !busy,
+                        onClick = onRemoveLanToken,
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("sb_cfg_remove_lan_token"),
+                    ) { Text("Remove saved token", color = MaterialTheme.colorScheme.error) }
+                }
+            }
             OutlinedTextField(
                 value = lanToken,
                 onValueChange = { lanToken = it },
-                label = { Text("lan_token (required if LAN enabled)") },
+                label = { Text("lan_token (replacement — leave empty to keep saved)") },
                 singleLine = true,
                 visualTransformation = if (revealSensitive) VisualTransformation.None else PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth().testTag("sb_cfg_lan_token"),
@@ -273,6 +261,23 @@ fun SbTypedSettingsEditor(
                 Text("Eager manifests during sync", modifier = Modifier.weight(1f))
                 Switch(checked = eagerManifests, onCheckedChange = { eagerManifests = it })
             }
+            // Follow-up2 audit §4 P2.1: sync controls the incremental engine uses.
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = syncIntervalSec,
+                    onValueChange = { syncIntervalSec = it.filter { c -> c.isDigit() } },
+                    label = { Text("sync.interval_seconds") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f).testTag("sb_cfg_sync_interval"),
+                )
+                OutlinedTextField(
+                    value = syncParallelism,
+                    onValueChange = { syncParallelism = it.filter { c -> c.isDigit() } },
+                    label = { Text("sync.max_publishers_parallel") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f).testTag("sb_cfg_sync_parallelism"),
+                )
+            }
 
             Button(
                 enabled = !busy,
@@ -281,15 +286,17 @@ fun SbTypedSettingsEditor(
                     val wk = workers.toIntOrNull() ?: 0
                     val pt = port.toIntOrNull() ?: 0
                     val buf = targetBufferBytes.toLongOrNull() ?: -1L
-                    val overlapSec = ConfigSecretCodec
-                        .readTomlScalar(configToml, "reconnect_overlap_seconds", section = "nostr")
-                        ?.toIntOrNull() ?: 30
+                    // §4 P1.5: no TOML text is loaded in the typed path — the
+                    // reconnect overlap validation input uses the field default.
+                    val overlapSec = 30
                     val errMsg = ConfigSecretCodec.validateStreamBridgeSettings(
                         partBytes = pb,
                         workers = wk,
                         port = pt,
                         lanEnabled = lanEnabled,
-                        lanToken = lanToken,
+                        // A saved token satisfies the LAN requirement even when
+                        // the replacement field is left empty (§4 P1.4).
+                        lanToken = if (lanToken.isBlank() && lanTokenConfigured) "saved" else lanToken,
                         targetBufferBytes = buf,
                         discoveryOrder = discoveryOrder,
                         acceptPublishers = acceptPublishers,
@@ -322,8 +329,11 @@ fun SbTypedSettingsEditor(
                     patch.put("directory.enabled", directoryEnabled)
                     patch.put("directory.channel", directoryChannel.trim())
                     patch.put("sync.eager_manifests", eagerManifests)
-                    // Secret travels via the dedicated action, never the patch.
-                    onCommit(patch, lanToken.trim().takeIf { it.isNotBlank() })
+                    syncIntervalSec.toLongOrNull()?.let { patch.put("sync.interval_seconds", it) }
+                    syncParallelism.toLongOrNull()?.let { patch.put("sync.max_publishers_parallel", it) }
+                    // Secret travels via the dedicated action, never the patch
+                    // (blank field = keep saved value; removal is explicit).
+                    onCommit(patch, revision, lanToken.trim().takeIf { it.isNotBlank() })
                 },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("sb_cfg_save_keys"),
             ) {

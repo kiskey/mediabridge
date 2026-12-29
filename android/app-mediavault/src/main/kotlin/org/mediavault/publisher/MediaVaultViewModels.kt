@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -21,9 +22,14 @@ import org.mediavault.shared.ffi
 import java.util.Locale
 
 data class MvLibraryUiState(
+    /** Follow-up2 audit §6 P1.1: PAGED rows — the full library is no longer
+     *  held in memory. Filtering/search are computed in the ViewModel. */
     val releases: List<JSONObject> = emptyList(),
     val status: JSONObject? = null,
     val loading: Boolean = true,
+    val loadingMore: Boolean = false,
+    val hasMore: Boolean = false,
+    val totalMatching: Int = 0,
     val busy: Boolean = false,
     val filter: String = "All",
     val query: String = "",
@@ -46,22 +52,70 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
 
     fun setFilter(filter: String) {
         _state.update { it.copy(filter = filter) }
+        refresh()
     }
 
+    /** Follow-up2 audit §6 P1.1: debounced paged search owned by the VM. */
     fun setQuery(query: String) {
         _state.update { it.copy(query = query) }
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(300)
+            if (isActive) refresh()
+        }
+    }
+
+    fun loadMore() {
+        val snap = _state.value
+        if (snap.loadingMore || !snap.hasMore) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(loadingMore = true) }
+            try {
+                val page = ffi {
+                    core.libraryListPage(snap.query, statusFilterFor(snap.filter), snap.releases.size.toLong(), PAGE_LIMIT)
+                }
+                _state.update {
+                    it.copy(
+                        releases = it.releases + page.rows,
+                        hasMore = page.hasMore,
+                        totalMatching = page.totalMatching,
+                        loadingMore = false,
+                    )
+                }
+            } catch (e: MvException) {
+                _state.update { it.copy(loadingMore = false, error = e) }
+            }
+        }
     }
 
     fun dismissBanner() {
         _state.update { it.copy(infoLine = null, error = null) }
     }
 
+    private var searchJob: kotlinx.coroutines.Job? = null
+
+    private fun statusFilterFor(filter: String): String = when (filter) {
+        "Draft / Staged" -> "staged"
+        "Publishing" -> "publishing"
+        "Published" -> "published"
+        "Needs attention" -> "failed"
+        "Withdrawn" -> "withdrawn"
+        else -> ""
+    }
+
+    private companion object {
+        const val PAGE_LIMIT = 100L
+    }
+
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(loading = true, error = null) }
             try {
-                val arr = JSONArray(ffi { core.libraryList() })
-                val list = (0 until arr.length()).map { arr.getJSONObject(it) }
+                val snap = _state.value
+                // Follow-up2 audit §6 P1.1: server-side filter+page query.
+                val page = ffi {
+                    core.libraryListPage(snap.query, statusFilterFor(snap.filter), 0L, PAGE_LIMIT)
+                }
                 val st = JSONObject(ffi { core.catalogStatus() })
                 val hasId = runCatching { core.identityExists() }.getOrDefault(false)
                 val tgAuth = runCatching { JSONObject(core.tgStatus()).optBoolean("authorized", false) }.getOrDefault(false)
@@ -69,7 +123,9 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
                 val chs = if (chArr != null) (0 until chArr.length()).map { chArr.getJSONObject(it) } else emptyList()
                 _state.update {
                     it.copy(
-                        releases = list,
+                        releases = page.rows,
+                        hasMore = page.hasMore,
+                        totalMatching = page.totalMatching,
                         status = st,
                         loading = false,
                         hasIdentity = hasId,

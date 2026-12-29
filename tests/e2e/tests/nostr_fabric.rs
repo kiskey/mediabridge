@@ -84,6 +84,17 @@ async fn publish_release(dir: &tempfile::TempDir, pool: &[&str], shard_count: u3
     mv_store::migrate(&conn, "mediavault").unwrap();
     conn.execute("INSERT INTO channel(label, kind, invite_hash, verified) VALUES ('store','storage','t.me/+mock_store',1)", []).unwrap();
     conn.execute("INSERT INTO channel(label, kind, invite_hash, verified) VALUES ('meta','metadata','t.me/+mock_meta',1)", []).unwrap();
+    // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        [],
+    )
+    .unwrap();
     let tport = tt.clone();
     let rs = 1_048_576u64;
     let data: Vec<u8> = (0..(rs + 100_000)).map(|i| (i % 253) as u8).collect();

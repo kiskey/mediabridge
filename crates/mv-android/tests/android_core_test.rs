@@ -621,3 +621,129 @@ fn sb_directory_status_reports_persisted_source_counters() {
     assert_eq!(n.last_records_seen, None);
     assert!(n.root_relays.is_empty()); // default pool
 }
+
+// ---- Follow-up2 audit P0.4/P1.1: legacy channel_access upgrade migration ----
+
+#[test]
+fn mv_channel_access_legacy_schema_migrates_and_resets_verified() {
+    let dir = tmpdir("acclegacy");
+    let db = dir.join("mediavault.db");
+    {
+        // EXACT prior-version schema (audit acceptance): old columns, a
+        // channel with legacy verified=1, and one old accessible/can_post row.
+        let conn = mv_store::open(&db).unwrap();
+        mv_store::migrate(&conn, "mediavault").unwrap();
+        conn.execute(
+            "CREATE TABLE channel_access(label TEXT PRIMARY KEY, accessible INTEGER NOT NULL, can_post INTEGER NOT NULL, checked_at TEXT NOT NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO channel(label, kind, invite_hash, tg_channel_id, verified) VALUES ('Legacy','storage','t.me/+legacy',NULL,1)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO channel_access(label, accessible, can_post, checked_at) VALUES ('Legacy',1,1,'2025-01-01T00:00:00Z')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO channel_access(label, accessible, can_post, checked_at) VALUES ('Legacy2',0,0,'2025-01-01T00:00:00Z')",
+            [],
+        ).unwrap();
+    }
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let list = core.channel_list().unwrap(); // triggers migration
+    assert_eq!(list.len(), 1);
+    // Audit P1.1: legacy verified=1 is untrusted after upgrade — cleared.
+    assert!(!list[0].verified, "legacy verified must be reset on upgrade");
+    // Prior positive remote evidence survives as can_post (stored evidence,
+    // marked 'migrated'); a failed/absent check does NOT become a permission.
+    assert_eq!(list[0].access_state, "can_post");
+    // Remove must also work on the migrated table (no legacy-column errors).
+    core.channel_remove("Legacy").unwrap();
+    let list = core.channel_list().unwrap();
+    assert!(list.is_empty());
+}
+
+// ---- Follow-up2 audit §5: title-level catalog aggregation ----
+
+#[test]
+fn sb_catalog_titles_aggregates_one_row_per_title() {
+    let dir = tmpdir("sb-titles");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let conn = mv_store::open(&dir.join("streambridge.db")).unwrap();
+    mv_store::migrate(&conn, "streambridge").unwrap();
+    let seed = |tid: &str, rid: &str, pub_id: &str, title: &str, kind: &str, res: &str, season: Option<i64>, ep: Option<i64>, size: i64| {
+        conn.execute(
+            "INSERT INTO catalog_entry(title_id, release_id, publisher_id, kind, primary_title, year, \
+             external_ids, search_blob, resolution, codec, hdr, size, season, episode, manifest_hash, status) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 2024, NULL, ?5, ?6, 'h264', NULL, ?7, ?8, ?9, 'h1', 'active')",
+            rusqlite::params![tid, rid, pub_id, kind, title, res, size, season, ep],
+        ).unwrap();
+    };
+    // Two publisher copies of the same movie + a 2-episode series:
+    seed("tt_1", "rl_1", "pub_1", "Demo Film", "movie", "720p", None, None, 1000);
+    seed("tt_1", "rl_2", "pub_2", "Demo Film", "movie", "1080p", None, None, 2000);
+    seed("tt_2", "rl_3", "pub_1", "Demo Series", "series", "1080p", Some(1), Some(1), 3000);
+    seed("tt_2", "rl_4", "pub_1", "Demo Series", "series", "1080p", Some(1), Some(2), 4000);
+    drop(conn);
+    // P1.1: one row per TITLE, not per release/episode.
+    let titles = core.catalog_titles("movie", 0).unwrap();
+    assert_eq!(titles.len(), 1, "copies must aggregate into one tile");
+    let t = &titles[0];
+    assert_eq!(t.title_id, "tt_1");
+    assert_eq!(t.release_count, 2);
+    assert_eq!(t.publisher_count, 2);
+    assert_eq!(t.total_size, 3000);
+    assert_eq!(t.best_resolution.as_deref(), Some("1080p"));
+    let series = core.catalog_titles("series", 0).unwrap();
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0].episode_count, 2, "episodes aggregate under the series");
+    // P1.5: deterministic order + tie-breaker (movies before series alphabetically).
+    assert!(t.primary_title <= series[0].primary_title);
+}
+
+// ---- Follow-up2 audit §6: paged/filtered MediaVault Library ----
+
+#[test]
+fn mv_library_list_page_filters_and_paginates() {
+    let dir = tmpdir("mv-page");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let conn = mv_store::open(&dir.join("mediavault.db")).unwrap();
+    for i in 0..7 {
+        conn.execute(
+            "INSERT INTO title(title_id, primary_title, kind) VALUES (?1, ?2, 'movie')",
+            rusqlite::params![format!("tt_{i}"), format!("Film {i}")],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO release(release_id, title_id, label, original_filename, file_size, encrypted_size, \
+             record_size, record_count, file_sha256, status, nonce_prefix, dek_envelope) \
+             VALUES (?1, ?2, ?3, ?4, 1000, 1024, 512, 1, ?5, ?6, X'000000000000000000000000', '{}')",
+            rusqlite::params![format!("rl_{i}"), format!("tt_{i}"), format!("Film {i}"),
+                format!("film{i}.mkv"), format!("{i:064x}"),
+                if i % 2 == 0 { "active" } else { "staged" }],
+        ).unwrap();
+    }
+    drop(conn);
+    let page = core.library_list_page("", "", 0, 100).unwrap();
+    assert_eq!(page.rows.len(), 7);
+    assert_eq!(page.total_matching, 7);
+    assert!(!page.has_more);
+    // Status filter (server-side).
+    let active = core.library_list_page("", "active", 0, 100).unwrap();
+    assert_eq!(active.rows.len(), 4);
+    // Substring query.
+    let hit = core.library_list_page("Film 3", "", 0, 100).unwrap();
+    assert_eq!(hit.rows.len(), 1);
+    assert_eq!(hit.rows[0].release_id, "rl_3");
+    // Pagination is deterministic (stable order + tie-breaker).
+    let p1 = core.library_list_page("", "", 0, 3).unwrap();
+    let p2 = core.library_list_page("", "", 3, 3).unwrap();
+    assert_eq!(p1.rows.len(), 3);
+    assert!(p1.has_more);
+    let ids: Vec<&str> = p1.rows.iter().chain(p2.rows.iter()).map(|r| r.release_id.as_str()).collect();
+    assert_eq!(ids.len(), 6);
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "pages must not repeat or skip rows");
+}

@@ -132,7 +132,8 @@ class DiscoverViewModel : ViewModel() {
 
 data class SbLibraryUiState(
     val kind: String = "movie",
-    val rows: List<JSONObject> = emptyList(),
+    /** Follow-up2 audit §5 P1.1: one entry per logical TITLE. */
+    val titles: List<org.mediavault.shared.SbCatalogTitle> = emptyList(),
     val skip: Long = 0L,
     val hasMore: Boolean = false,
     val searchOpen: Boolean = false,
@@ -182,35 +183,67 @@ class SbLibraryViewModel : ViewModel() {
         }
     }
 
+    // Follow-up2 audit P2.4: monotonic request generation — a slow reload
+    // whose query/kind no longer matches is DISCARDED, never applied.
+    private var reloadGen = 0L
+
+    /**
+     * Follow-up2 audit §5 P1.1/P1.5: loads TITLE-level rows via
+     * `catalogTitles` (deterministic order + tie-breaker). Search results
+     * (release rows from FTS) are de-duplicated per title in the ViewModel so
+     * a series/quality never renders as repeated tiles.
+     */
     fun reloadLocal(core: SbAndroidCore, append: Boolean = false) {
         val snap = _uiState.value
         val q = snap.searchQuery.trim()
+        val kindAtRequest = snap.kind
+        val searchAtRequest = snap.searchOpen
+        val gen = ++reloadGen
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(loading = true, error = null) }
             try {
-                if (snap.searchOpen && q.length >= 2) {
-                    val arr = JSONArray(ffi { core.catalogSearch(q) })
-                    val results = (0 until arr.length()).map { arr.getJSONObject(it) }
-                    _uiState.update {
-                        it.copy(rows = results, skip = 0L, hasMore = false, loading = false)
+                val titles: List<org.mediavault.shared.SbCatalogTitle> =
+                    if (searchAtRequest && q.length >= 2) {
+                        val arr = JSONArray(ffi { core.catalogSearch(q) })
+                        val seen = LinkedHashSet<String>()
+                        (0 until arr.length()).mapNotNull { i ->
+                            val o = arr.getJSONObject(i)
+                            val tid = o.optString("title_id")
+                            if (!seen.add(tid)) return@mapNotNull null
+                            org.mediavault.shared.SbCatalogTitle(
+                                titleId = tid,
+                                kind = o.optString("kind", "movie"),
+                                primaryTitle = o.optString("primary_title").ifBlank { tid },
+                                year = o.optInt("year", 0).takeIf { it > 0 },
+                                posterUrl = null,
+                                releaseCount = 1L,
+                                publisherCount = 1L,
+                                episodeCount = 0L,
+                                totalSize = o.optLong("size", 0L),
+                                bestResolution = o.optString("resolution").takeIf { it.isNotBlank() },
+                                isHdr = false,
+                            )
+                        }
+                    } else {
+                        val targetSkip = if (append) snap.skip else 0L
+                        ffi { core.catalogTitles(kindAtRequest, targetSkip) }
                     }
-                } else {
-                    val targetSkip = if (append) snap.skip + PAGE_SIZE else 0L
-                    val arr = JSONArray(ffi { core.catalogList(snap.kind, targetSkip) })
-                    val page = (0 until arr.length()).map { arr.getJSONObject(it) }
-                    // Review 3.0 §10.4: publisher counts are refreshed only by
-                    // import/remove/discovery — NOT on every local page or search.
+                // Audit P2.4: apply only if this is still the newest request.
+                if (gen == reloadGen) {
                     _uiState.update {
                         it.copy(
-                            rows = if (append) it.rows + page else page,
-                            skip = targetSkip,
-                            hasMore = page.size.toLong() >= PAGE_SIZE,
+                            titles = titles,
+                            skip = if (append) snap.skip + titles.size.toLong() else titles.size.toLong(),
+                            hasMore = titles.size.toLong() >= PAGE_SIZE,
                             loading = false,
+                            kind = kindAtRequest,
                         )
                     }
                 }
             } catch (e: MvException) {
-                _uiState.update { it.copy(loading = false, error = e) }
+                if (gen == reloadGen) {
+                    _uiState.update { it.copy(loading = false, error = e) }
+                }
             }
         }
     }

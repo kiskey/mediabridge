@@ -126,6 +126,10 @@ data class DiscoveryProgress(
     val stale: Int,
     val lastError: String?,
     val finished: Boolean,
+    /** Follow-up2 audit P1.6: new publishers accepted this run. */
+    val publishersChanged: Boolean,
+    /** Follow-up2 audit P1.5: cancel requested, still draining. */
+    val cancelling: Boolean,
     val finalReport: JSONObject?,
 )
 
@@ -268,6 +272,7 @@ class MvAndroidCore(dataDir: String) {
     // staging (A12) + library (A13) + withdraw (A14) + nostr (A15) + directory (A16) + doctor (A17) + governor (A26)
     external fun nativeStagingClean(days: Long, dryRun: Boolean): String?
     external fun nativeLibraryList(): String?
+    external fun nativeLibraryListPage(query: String, statusFilter: String, skip: Long, limit: Long): String?
     external fun nativeReleaseShow(releaseId: String): String?
     external fun nativeCatalogStatus(): String?
     external fun nativeCatalogSnapshot(): String?
@@ -275,8 +280,6 @@ class MvAndroidCore(dataDir: String) {
     external fun nativeNostrPublish(): String?
     external fun nativeNostrStatus(): String?
     external fun nativeNostrStatusDetail(): String?
-    external fun nativeSettingsSnapshot(): String?
-    external fun nativeSettingsUpdate(patchJson: String): String?
     external fun nativeDirectoryPublish(): String?
     external fun nativeDirectoryStatus(): String?
     external fun nativeGovernorDiagnostics(): String?
@@ -362,13 +365,35 @@ class MvAndroidCore(dataDir: String) {
         SettingsSnapshot.parse(reqStr("nativeSettingsSnapshot", nativeSettingsSnapshot()))
 
     /**
-     * §6.1: merge a `{section.key: value}` patch in Rust (validated + atomic
-     * write) and return the new snapshot. Send [SettingsSnapshot.revision]
-     * back for stale-write rejection. Secret keys are rejected here — use
-     * [tgUpdateCredentials] etc.
+     * Follow-up2 audit §4 P1.1: the revision is REQUIRED in every patch —
+     * Rust rejects stale/missing revisions (no silent lost updates).
      */
-    fun settingsUpdate(patch: JSONObject): SettingsSnapshot {
-        val payload = JSONObject().put("values", patch)
+    fun settingsUpdate(patch: JSONObject, revision: Long): SettingsSnapshot {
+        val payload = JSONObject().put("values", patch).put("revision", revision)
+        return SettingsSnapshot.parse(
+            reqStr("nativeSettingsUpdate", nativeSettingsUpdate(payload.toString())),
+        )
+    }
+
+    /**
+     * Follow-up2 audit §4 P1.3: ONE logical save — the secret and the patch
+     * are applied, validated and written atomically in Rust. [secretKind] is
+     * "ai_key" (MediaVault) or "lan_token" (StreamBridge); a blank value
+     * CLEARS the secret (explicit Remove action).
+     */
+    fun settingsUpdateWithSecrets(
+        patch: JSONObject,
+        revision: Long,
+        secretKind: String? = null,
+        secretValue: String? = null,
+    ): SettingsSnapshot {
+        val payload = JSONObject().put("values", patch).put("revision", revision)
+        if (secretKind != null && secretValue != null) {
+            payload.put(
+                "secret",
+                JSONObject().put("kind", secretKind).put("value", secretValue),
+            )
+        }
         return SettingsSnapshot.parse(
             reqStr("nativeSettingsUpdate", nativeSettingsUpdate(payload.toString())),
         )
@@ -441,6 +466,23 @@ class MvAndroidCore(dataDir: String) {
     fun stagingClean(days: Long, dryRun: Boolean): String =
         reqStr("nativeStagingClean", nativeStagingClean(days, dryRun))
     fun libraryList(): String = reqStr("nativeLibraryList", nativeLibraryList())
+
+    /** Follow-up2 audit §6 P1.1: paged + filtered MediaVault Library query. */
+    fun libraryListPage(
+        query: String = "",
+        statusFilter: String = "",
+        skip: Long = 0L,
+        limit: Long = 100L,
+    ): MvLibraryPage {
+        val o = JSONObject(reqStr("nativeLibraryListPage", nativeLibraryListPage(query, statusFilter, skip, limit)))
+        val arr = o.optJSONArray("rows") ?: JSONArray()
+        return MvLibraryPage(
+            rows = (0 until arr.length()).map { arr.getJSONObject(it) },
+            skip = o.optInt("skip", 0),
+            hasMore = o.optBoolean("has_more", false),
+            totalMatching = o.optInt("total_matching", 0),
+        )
+    }
     fun releaseShow(releaseId: String): String = reqStr("nativeReleaseShow", nativeReleaseShow(releaseId))
     fun catalogStatus(): String = reqStr("nativeCatalogStatus", nativeCatalogStatus())
     fun catalogSnapshot(): String = decodeJsonString(reqStr("nativeCatalogSnapshot", nativeCatalogSnapshot()))
@@ -516,6 +558,7 @@ class SbAndroidCore(dataDir: String) {
     external fun nativeServeStatus(): String?
     external fun nativeStremioTest(): String?
     external fun nativeCatalogList(kind: String, skip: Long): String?
+    external fun nativeCatalogTitles(kind: String, skip: Long): String?
     external fun nativeCatalogSearch(q: String): String?
     external fun nativeTitleDetail(titleId: String): String?
     external fun nativeStreamUrl(kind: String, id: String): String?
@@ -598,6 +641,8 @@ class SbAndroidCore(dataDir: String) {
             stale = o.optInt("stale", 0),
             lastError = o.optString("last_error").takeIf { !o.isNull("last_error") },
             finished = o.optBoolean("finished", false),
+            publishersChanged = o.optBoolean("publishers_changed", false),
+            cancelling = o.optBoolean("cancelling", false),
             finalReport = o.optJSONObject("final_report"),
         )
     }
@@ -630,9 +675,28 @@ class SbAndroidCore(dataDir: String) {
     fun settingsSnapshot(): SettingsSnapshot =
         SettingsSnapshot.parse(reqStr("nativeSettingsSnapshot", nativeSettingsSnapshot()))
 
-    /** §6.1: merge a typed patch in Rust; rejects stale revisions and secrets. */
-    fun settingsUpdate(patch: JSONObject): SettingsSnapshot {
-        val payload = JSONObject().put("values", patch)
+    /** Follow-up2 audit §4 P1.1: revision REQUIRED in every typed patch. */
+    fun settingsUpdate(patch: JSONObject, revision: Long): SettingsSnapshot {
+        val payload = JSONObject().put("values", patch).put("revision", revision)
+        return SettingsSnapshot.parse(
+            reqStr("nativeSettingsUpdate", nativeSettingsUpdate(payload.toString())),
+        )
+    }
+
+    /** §4 P1.3: single logical save incl. an optional secret ("lan_token"). */
+    fun settingsUpdateWithSecrets(
+        patch: JSONObject,
+        revision: Long,
+        secretKind: String? = null,
+        secretValue: String? = null,
+    ): SettingsSnapshot {
+        val payload = JSONObject().put("values", patch).put("revision", revision)
+        if (secretKind != null && secretValue != null) {
+            payload.put(
+                "secret",
+                JSONObject().put("kind", secretKind).put("value", secretValue),
+            )
+        }
         return SettingsSnapshot.parse(
             reqStr("nativeSettingsUpdate", nativeSettingsUpdate(payload.toString())),
         )
@@ -669,6 +733,27 @@ class SbAndroidCore(dataDir: String) {
     fun stremioTest(): String = reqStr("nativeStremioTest", nativeStremioTest())
     fun catalogList(kind: String, skip: Long = 0L): String =
         reqStr("nativeCatalogList", nativeCatalogList(kind, skip))
+
+    /** Follow-up2 audit §5 P1.1: one row per logical TITLE (Library cards). */
+    fun catalogTitles(kind: String, skip: Long = 0L): List<SbCatalogTitle> {
+        val arr = JSONArray(reqStr("nativeCatalogTitles", nativeCatalogTitles(kind, skip)))
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            SbCatalogTitle(
+                titleId = o.optString("title_id"),
+                kind = o.optString("kind"),
+                primaryTitle = o.optString("primary_title"),
+                year = o.optInt("year", 0).takeIf { !o.isNull("year") && o.optInt("year", 0) > 0 },
+                posterUrl = o.optString("poster_url").takeIf { !o.isNull("poster_url") },
+                releaseCount = o.optLong("release_count", 1L),
+                publisherCount = o.optLong("publisher_count", 1L),
+                episodeCount = o.optLong("episode_count", 0L),
+                totalSize = o.optLong("total_size", 0L),
+                bestResolution = o.optString("best_resolution").takeIf { !o.isNull("best_resolution") },
+                isHdr = o.optBoolean("is_hdr", false),
+            )
+        }
+    }
     fun catalogSearch(q: String): String = reqStr("nativeCatalogSearch", nativeCatalogSearch(q))
     fun titleDetail(titleId: String): String = reqStr("nativeTitleDetail", nativeTitleDetail(titleId))
     fun streamUrl(kind: String, id: String): String =

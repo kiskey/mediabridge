@@ -333,6 +333,9 @@ fun SettingsScreen(
     var channelSummary by remember { mutableStateOf<String?>(null) }
     var telegramConfigured by remember { mutableStateOf(false) }
     var advancedMode by remember { mutableStateOf(prefs.getBoolean("advanced_mode", false)) }
+    // Follow-up2 audit §4 P1.1/P1.5: typed path uses the SAFE snapshot;
+    // raw config.toml is fetched ONLY for the expert raw editor.
+    var snapshot by remember { mutableStateOf<org.mediavault.shared.SettingsSnapshot?>(null) }
     var config by remember { mutableStateOf("") }
     var editingRaw by remember { mutableStateOf(false) }
     var revealSecrets by remember { mutableStateOf(false) }
@@ -344,6 +347,14 @@ fun SettingsScreen(
 
     WindowSecureEffect(editingRaw)
 
+    fun loadSnapshot() {
+        scope.launch(Dispatchers.IO) {
+            runCatching { ffi { core.settingsSnapshot() } }.onSuccess { snap ->
+                withContext(Dispatchers.Main) { snapshot = snap }
+            }
+        }
+    }
+
     DisposableEffect(editingRaw) {
         onDispose {
             revealSecrets = false
@@ -351,10 +362,13 @@ fun SettingsScreen(
     }
 
     fun loadConfig() = scope.launch(Dispatchers.IO) {
-        runCatching { ffi { core.configGet() } }.onSuccess { txt ->
-            withContext(Dispatchers.Main) {
-                config = txt
-                draft = if (revealSecrets) txt else ConfigSecretCodec.redactTomlForDisplay(txt)
+        // §4 P1.5: raw TOML only enters Kotlin memory for the raw editor.
+        if (config.isBlank()) {
+            runCatching { ffi { core.configGet() } }.onSuccess { txt ->
+                withContext(Dispatchers.Main) {
+                    config = txt
+                    draft = if (revealSecrets) txt else ConfigSecretCodec.redactTomlForDisplay(txt)
+                }
             }
         }
     }
@@ -363,25 +377,65 @@ fun SettingsScreen(
      * Follow-up audit §6.1: typed patch path — Rust merges, validates and
      * writes atomically; the AI key goes through its dedicated secret action.
      */
+    /** Follow-up2 audit §4 P1.1/P1.3: revision echo + optional secret in ONE
+     *  atomic Rust save — no partial secret-then-patch sequence. */
     fun savePatch(patch: JSONObject, aiKey: String?) {
+        val snap = snapshot ?: run {
+            error = MvException(
+                """{"domain":"config","code":"E_SNAPSHOT","kind":"config","detail":"Settings not loaded yet — try again.","retriable":true}"""
+            )
+            return
+        }
         busy = true
         error = null
         savedLine = null
         scope.launch(Dispatchers.IO) {
             try {
-                if (aiKey != null) {
-                    ffi { core.aiSetKey(aiKey) }
+                val updated = ffi {
+                    core.settingsUpdateWithSecrets(
+                        patch,
+                        snap.revision,
+                        "ai_key".takeIf { aiKey != null },
+                        aiKey,
+                    )
                 }
-                ffi { core.settingsUpdate(patch) }
-                val refreshed = ffi { core.configGet() }
                 withContext(Dispatchers.Main) {
                     busy = false
-                    config = refreshed
-                    draft = if (revealSecrets) refreshed else ConfigSecretCodec.redactTomlForDisplay(refreshed)
+                    snapshot = updated
+                    if (editingRaw) {
+                        val refreshed = ffi { core.configGet() }
+                        config = refreshed
+                        draft = if (revealSecrets) refreshed else ConfigSecretCodec.redactTomlForDisplay(refreshed)
+                    }
                     savedLine = "Configuration validated and saved (typed settings patch)."
                 }
             } catch (e: MvException) {
-                withContext(Dispatchers.Main) { busy = false; error = e }
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    error = e
+                    loadSnapshot()
+                }
+            }
+        }
+    }
+
+    /** §4 P1.4: explicit Remove-saved-AI-key action. */
+    fun removeAiKey() {
+        val snap = snapshot ?: return
+        busy = true
+        error = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                val updated = ffi {
+                    core.settingsUpdateWithSecrets(JSONObject(), snap.revision, "ai_key", "")
+                }
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    snapshot = updated
+                    savedLine = "AI provider key removed."
+                }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { busy = false; error = e; loadSnapshot() }
             }
         }
     }
@@ -410,6 +464,7 @@ fun SettingsScreen(
     }
 
     LaunchedEffect(Unit) {
+        loadSnapshot()
         loadConfig()
         scope.launch(Dispatchers.IO) {
             val hasIdentity = runCatching { core.identityExists() }.getOrDefault(false)
@@ -514,10 +569,18 @@ fun SettingsScreen(
             ListRow("Diagnostics", "Doctor checks, budgets, upload governor", null, onClick = onDoctor)
             HorizontalDivider()
 
-            if (config.isNotEmpty()) {
+            if (snapshot != null) {
+                val snap = snapshot!!
+                val aiKeyConfigured = run {
+                    val k = snap.values.optJSONObject("ai")?.opt("api_key")
+                    k != null && k != org.json.JSONObject.NULL && k.toString() == "true"
+                }
                 MvTypedSettingsSection(
                     core = core,
-                    config = config,
+                    values = snap.values,
+                    revision = snap.revision,
+                    aiKeyConfigured = aiKeyConfigured,
+                    onRemoveAiKey = { removeAiKey() },
                     busy = busy,
                     onCommit = { patch, aiKey -> savePatch(patch, aiKey) },
                     onValidationError = { msg ->

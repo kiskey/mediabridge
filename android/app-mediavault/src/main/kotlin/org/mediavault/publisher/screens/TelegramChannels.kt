@@ -622,6 +622,10 @@ fun ChannelsScreen(core: MvAndroidCore) {
                                     onClick = null,
                                 )
                                 Row(Modifier.padding(horizontal = 16.dp)) {
+                                    // Follow-up2 audit P0.2: NO local "Confirm
+                                    // configured" bypass exists — publish
+                                    // eligibility comes ONLY from a positive
+                                    // "Check access" rights test.
                                     TextButton(
                                         onClick = {
                                             scope.launch(Dispatchers.IO) {
@@ -635,21 +639,6 @@ fun ChannelsScreen(core: MvAndroidCore) {
                                         },
                                         modifier = Modifier.heightIn(min = 48.dp).testTag("channel_check_access_$lbl"),
                                     ) { Text("Check access") }
-                                    if (!configured) {
-                                        TextButton(
-                                            onClick = {
-                                                scope.launch(Dispatchers.IO) {
-                                                    try {
-                                                        ffi { core.channelVerify(lbl) }
-                                                        refresh()
-                                                    } catch (e: MvException) {
-                                                        withContext(Dispatchers.Main) { error = e }
-                                                    }
-                                                }
-                                            },
-                                            modifier = Modifier.heightIn(min = 48.dp),
-                                        ) { Text("Confirm configured") }
-                                    }
                                     TextButton(
                                         onClick = { confirmRemove = lbl },
                                         modifier = Modifier.heightIn(min = 48.dp),

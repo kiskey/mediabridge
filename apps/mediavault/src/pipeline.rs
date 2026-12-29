@@ -75,16 +75,43 @@ pub struct Prepared {
 }
 
 /// Verified storage channels from the DB, in label order (§10.2).
+///
+/// Follow-up2 audit P0.3: eligibility requires CURRENT `channel_access`
+/// evidence (`state='can_post'`) for the channel's Telegram identity — a
+/// legacy `verified=1` bit alone is NOT sufficient (it can never be set by
+/// the Android UI, and upgrade migration resets it). The access table may
+/// not exist in old CLI databases; in that case no channel is eligible and
+/// publishing fails closed with an explicit readiness error.
 fn load_storage_channels(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let access_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_access')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    if !access_exists {
+        anyhow::bail!("no storage destination is publish-ready: run a positive 'Check access' rights test for at least one storage channel");
+    }
     let mut st = conn.prepare(
-        "SELECT label, \
-         CASE WHEN invite_hash IS NULL OR invite_hash='' THEN '#' || tg_channel_id \
-         ELSE invite_hash END \
-         FROM channel WHERE kind='storage' AND verified=1",
+        "SELECT c.label, \
+         CASE WHEN c.invite_hash IS NULL OR c.invite_hash='' THEN '#' || c.tg_channel_id \
+         ELSE c.invite_hash END \
+         FROM channel c JOIN channel_access a \
+           ON a.state='can_post' AND a.ch_key = \
+              CASE WHEN c.tg_channel_id IS NOT NULL AND c.tg_channel_id != 0 \
+                   THEN '#' || c.tg_channel_id ELSE 'L:' || c.label END \
+         WHERE c.kind='storage'",
     )?;
     let rows = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        anyhow::bail!(
+            "no storage destination is publish-ready: every storage channel needs a current positive write-permission check (can_post)"
+        );
+    }
     Ok(rows)
 }
 

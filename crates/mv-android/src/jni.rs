@@ -1346,3 +1346,32 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeLanSetToken<
     let t = to_rs(&mut env, &token);
     sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.lan_set_token(&t).map(|_| true))
 }
+
+/// Follow-up2 audit §5 P1.1: title-centric Library page (one row per title).
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCatalogTitles<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    kind: JString<'local>,
+    skip: jlong,
+) -> jstring {
+    let k = to_rs(&mut env, &kind);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.catalog_titles(&k, skip.max(0) as usize))
+}
+
+/// Follow-up2 audit §6 P1.1: paged/filtered MediaVault Library query.
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeLibraryListPage<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    query: JString<'local>,
+    status_filter: JString<'local>,
+    skip: jlong,
+    limit: jlong,
+) -> jstring {
+    let q = to_rs(&mut env, &query);
+    let f = to_rs(&mut env, &status_filter);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
+        core.library_list_page(&q, &f, skip.max(0) as usize, limit.max(1) as usize)
+    })
+}

@@ -21,85 +21,82 @@ import org.mediavault.shared.*
 @Composable
 fun MvTypedSettingsSection(
     core: MvAndroidCore,
-    config: String,
-    busy: Boolean,
     /**
-     * Follow-up audit §6.1: the editors emit a TYPED `{section.key: value}`
-     * patch (Rust merges/validates/atomically writes). `aiKey` (a secret)
-     * travels separately for the dedicated `aiSetKey` action — never inside
-     * the patch.
+     * Follow-up2 audit §4 P1.1/P1.5: values come from the SAFE snapshot —
+     * raw config.toml is NOT loaded into Kotlin for the typed path.
      */
+    values: org.json.JSONObject,
+    revision: Long,
+    aiKeyConfigured: Boolean,
+    onRemoveAiKey: () -> Unit,
+    busy: Boolean,
+    /** Typed patch; `aiKey` = explicit Set (null = keep saved). */
     onCommit: (patch: org.json.JSONObject, aiKey: String?) -> Unit,
     onValidationError: (String) -> Unit,
 ) {
+    // Snapshot-driven value accessors (typed JSON, no TOML parsing).
+    fun sec(name: String): org.json.JSONObject? = values.optJSONObject(name)
+    fun sVal(name: String, key: String, def: String): String {
+        val v = sec(name)?.opt(key) ?: return def
+        return if (v == org.json.JSONObject.NULL) def else v.toString()
+    }
+    fun bVal(name: String, key: String, def: Boolean): Boolean =
+        when (sec(name)?.opt(key)) { true -> true; false -> false; else -> def }
     // Review 3.0 §7.3: AI provider connection test (Settings → Metadata).
     val scope = rememberCoroutineScope()
     var aiTestLine by remember { mutableStateOf<String?>(null) }
     var aiTestOk by remember { mutableStateOf<Boolean?>(null) }
-    var recordMib by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "record_size_mib", "publish") ?: "1")
+    var recordMib by remember(values) { mutableStateOf(sVal("publish", "record_size_mib", "1")) }
+    var policy by remember(values) { mutableStateOf(sVal("publish", "distribution_policy", "spread")) }
+    var replicas by remember(values) { mutableStateOf(sVal("publish", "replica_count", "2")) }
+    var uploadPartBytes by remember(values) { mutableStateOf(sVal("publish", "upload_part_bytes", "524288")) }
+    var inflightParts by remember(values) { mutableStateOf(sVal("publish", "upload_inflight_parts", "3")) }
+    var globalInflight by remember(values) { mutableStateOf(sVal("publish", "upload_global_inflight_requests", "16")) }
+    var channelInflight by remember(values) { mutableStateOf(sVal("publish", "upload_channel_inflight_requests", "8")) }
+    var stagingQuotaGib by remember(values) {
+        mutableStateOf(sVal("publish", "staging_quota_gib", "50"))
     }
-    var policy by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlString(config, "distribution_policy", "publish") ?: "spread")
+    var keepStagedDays by remember(values) {
+        mutableStateOf(sVal("publish", "keep_staged_days", "7"))
     }
-    var replicas by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "replica_count", "publish") ?: "2")
-    }
-    var uploadPartBytes by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "upload_part_bytes", "publish") ?: "524288")
-    }
-    var inflightParts by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "upload_inflight_parts", "publish") ?: "3")
-    }
-    var globalInflight by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "upload_global_inflight_requests", "publish") ?: "16")
-    }
-    var channelInflight by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "upload_channel_inflight_requests", "publish") ?: "8")
-    }
-    var stagingQuotaGib by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "staging_quota_gib", "publish") ?: "50")
-    }
-    var keepStagedDays by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "keep_staged_days", "publish") ?: "7")
-    }
-    var verifyFullHash by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "verify_full_hash", "publish")?.toBooleanStrictOrNull() ?: false)
+    var verifyFullHash by remember(values) {
+        mutableStateOf(bVal("publish", "verify_full_hash", false))
     }
 
-    var nostrEnabled by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "enabled", "nostr")?.toBooleanStrictOrNull() ?: true)
+    var nostrEnabled by remember(values) {
+        mutableStateOf(bVal("nostr", "enabled", true))
     }
-    var dirEnabled by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "enabled", "directory")?.toBooleanStrictOrNull() ?: false)
+    var dirEnabled by remember(values) {
+        mutableStateOf(bVal("directory", "enabled", false))
     }
-    var dirChannel by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlString(config, "channel", "directory") ?: "")
+    var dirChannel by remember(values) {
+        mutableStateOf(sVal("directory", "channel", ""))
     }
-    var dirPublishOnRelease by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "publish_on_release", "directory")?.toBooleanStrictOrNull() ?: true)
+    var dirPublishOnRelease by remember(values) {
+        mutableStateOf(bVal("directory", "publish_on_release", true))
     }
 
-    var aiEnabled by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "enabled", "ai")?.toBooleanStrictOrNull() ?: false)
+    var aiEnabled by remember(values) {
+        mutableStateOf(bVal("ai", "enabled", false))
     }
-    var userToggledAi by remember(config) { mutableStateOf(false) }
-    var aiModel by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlString(config, "model", "ai") ?: "")
+    var userToggledAi by remember(values) { mutableStateOf(false) }
+    var aiModel by remember(values) {
+        mutableStateOf(sVal("ai", "model", ""))
     }
-    var aiBaseUrl by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlString(config, "base_url", "ai") ?: "https://openrouter.ai/api/v1")
+    var aiBaseUrl by remember(values) {
+        mutableStateOf(sVal("ai", "base_url", "https://openrouter.ai/api/v1"))
     }
-    var aiMode by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlString(config, "mode", "ai") ?: "fill_gaps")
+    var aiMode by remember(values) {
+        mutableStateOf(sVal("ai", "mode", "fill_gaps"))
     }
     var aiApiKeyDraft by remember { mutableStateOf("") }
-    val hasStoredAiKey = remember(config) {
-        !ConfigSecretCodec.readTomlString(config, "api_key", "ai").isNullOrBlank()
+    val hasStoredAiKey = remember(values) {
+        // Snapshot exposes only the "configured" flag for secrets (§4 P1.5).
+        aiKeyConfigured
     }
 
-    var logLevel by remember(config) {
-        mutableStateOf(ConfigSecretCodec.readTomlString(config, "level", "logging") ?: "info")
+    var logLevel by remember(values) {
+        mutableStateOf(sVal("logging", "level", "info"))
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -397,6 +394,22 @@ fun MvTypedSettingsSection(
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("mv_save_ai_settings"),
                 ) { Text("Save AI & logging") }
+                if (aiKeyConfigured) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "OpenRouter API key: saved (masked)",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        // Follow-up2 audit §4 P1.4: explicit removal — the blank
+                        // key field means KEEP; this button clears the secret.
+                        TextButton(
+                            enabled = !busy,
+                            onClick = onRemoveAiKey,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("mv_ai_remove_key"),
+                        ) { Text("Remove saved key", color = MaterialTheme.colorScheme.error) }
+                    }
+                }
                 OutlinedButton(
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("mv_ai_test_connection"),

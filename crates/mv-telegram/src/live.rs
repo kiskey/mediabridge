@@ -156,6 +156,13 @@ impl LiveTransport {
             .map_err(|e| Self::map_err(&e))
     }
 
+    /// Follow-up2 audit P0.6: cache an access hash learned by a NON-mutating
+    /// resolution (e.g. contacts.ResolveUsername) so the rights check can run
+    /// without joining. Hashes stay inside the transport.
+    pub fn cache_channel_hash(&self, channel_id: i64, hash: i64) {
+        self.channel_hashes.lock().unwrap().insert(channel_id, hash);
+    }
+
     /// Learn the access hash for `channel_id` by scanning the account's
     /// dialogs (used when a discovered channel was added by id).
     pub async fn learn_channel_hash(&self, channel_id: i64) -> Result<bool, TelegramError> {
@@ -376,7 +383,7 @@ impl LiveTransport {
     }
 
     /// Resolve a public channel by username and learn its access_hash (§9.2).
-    async fn resolve_public_channel(&self, username: &str) -> Result<(i64, i64), TelegramError> {
+    pub async fn resolve_public_channel(&self, username: &str) -> Result<(i64, i64), TelegramError> {
         let client = self.client()?;
         let res: tl::enums::contacts::ResolvedPeer = client
             .invoke(&tl::functions::contacts::ResolveUsername {

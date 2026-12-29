@@ -32,8 +32,30 @@ async fn full_publish_sync_serve_loop() {
         [],
     )
     .unwrap();
+    // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        [],
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO channel(label, kind, invite_hash, verified) VALUES ('meta','metadata','t.me/+mock_meta',1)",
+        [],
+    )
+    .unwrap();
+    // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
         [],
     )
     .unwrap();
@@ -250,10 +272,32 @@ async fn parallel_sync_two_publishers_matches_sequential() {
             [],
         )
         .unwrap();
+        // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+            [],
+        )
+        .unwrap();
         conn.execute(
             &format!(
                 "INSERT INTO channel(label, kind, invite_hash, verified) VALUES ('meta','metadata','t.me/+mock_meta_{n}',1)"
             ),
+            [],
+        )
+        .unwrap();
+        // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
             [],
         )
         .unwrap();
@@ -366,6 +410,17 @@ async fn metadata_channel_migration_rewinds_cursor() {
     mv_store::migrate(&pconn, "mediavault").unwrap();
     pconn.execute("INSERT INTO channel(label, kind, invite_hash, verified) VALUES ('store','storage','t.me/+mock_store',1)", []).unwrap();
     pconn.execute("INSERT INTO channel(label, kind, invite_hash, verified) VALUES ('meta','metadata','t.me/+mock_meta_v1',1)", []).unwrap();
+    // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+    pconn.execute(
+        "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+        [],
+    )
+    .unwrap();
+    pconn.execute(
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        [],
+    )
+    .unwrap();
 
     let data_len = 1_200_000u64;
     let data: Vec<u8> = (0..data_len).map(|i| (i % 253) as u8).collect();
@@ -446,8 +501,30 @@ async fn staged_publish_cli_path() {
         [],
     )
     .unwrap();
+    // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        [],
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO channel(label, kind, invite_hash, verified) VALUES ('meta','metadata','t.me/+mock_meta',1)",
+        [],
+    )
+    .unwrap();
+    // Follow-up2 audit P0.3: publishing requires CURRENT can_post evidence.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS channel_access(ch_key TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
         [],
     )
     .unwrap();

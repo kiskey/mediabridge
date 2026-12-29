@@ -6,7 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
@@ -124,6 +124,36 @@ fun LibraryScreen(
                     }
                 }
 
+                // Follow-up2 audit P2.2/P1.5: shared compact discovery status
+                // strip (same state as Discover) with a visible Cancel.
+                if (discovery.active) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            DiscoveryCoordinator.phaseLabel(discovery) +
+                                if (discovery.totalPublishers > 0) {
+                                    " • ${discovery.completedPublishers}/${discovery.totalPublishers}" +
+                                        (if (discovery.publishersFailed > 0) " • ${discovery.publishersFailed} failed" else "")
+                                } else "",
+                            style = tabularLabelSmall(),
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            enabled = !discovery.cancelling,
+                            onClick = { DiscoveryCoordinator.cancel(core) },
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("library_cancel_sync_button"),
+                        ) {
+                            Text(if (discovery.cancelling) "Cancelling…" else "Cancel")
+                        }
+                    }
+                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+                }
+
                 // Freshness / status banner (P1.9)
                 val checkedLabel = remember(state.lastCheckedAtMs, state.publisherCount) {
                     val time = if (state.lastCheckedAtMs > 0L) {
@@ -146,13 +176,6 @@ fun LibraryScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(
-                        enabled = !discovery.active,
-                        onClick = { viewModel.checkForUpdates(core, prefs) },
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("library_check_updates_text_button"),
-                    ) {
-                        Text(if (discovery.active) "Checking…" else "Check for updates")
-                    }
                 }
 
                 Row(
@@ -225,7 +248,7 @@ fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    if (state.loading && state.rows.isEmpty()) {
+                    if (state.loading && state.titles.isEmpty()) {
                         items(count = 6, key = { "skeleton_$it" }) {
                             Card(Modifier.fillMaxWidth()) {
                                 Column {
@@ -254,10 +277,16 @@ fun LibraryScreen(
                         }
                     }
 
-                    itemsIndexed(state.rows, key = { index, r -> "${index}_${r.optString("title_id")}" }) { _, r ->
-                        val titleId = r.optString("title_id")
-                        val title = r.optString("primary_title").ifBlank { titleId }
-                        val posterUrl = r.optString("poster_url").takeIf { it.isNotBlank() && it != "null" }
+                    // Follow-up2 audit §5 P1.4: stable unique keys (title_id)
+                    // and explicit contentType — no index-based keys.
+                    items(
+                        state.titles,
+                        key = { it.titleId },
+                        contentType = { "title" },
+                    ) { t ->
+                        val titleId = t.titleId
+                        val title = t.primaryTitle.ifBlank { titleId }
+                        val posterUrl = t.posterUrl
                         val initial = title.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
                         Card(
                             onClick = {
@@ -299,16 +328,33 @@ fun LibraryScreen(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    // Audit §5: title-level metadata — year +
+                                    // representative quality + availability line.
                                     val meta = listOfNotNull(
-                                        r.optInt("year").takeIf { it != 0 }?.toString(),
-                                        r.optString("resolution").takeIf { it.isNotBlank() && it != "null" },
+                                        t.year?.toString(),
+                                        t.bestResolution?.takeIf { it.isNotBlank() },
+                                        if (t.isHdr) "HDR" else null,
                                     ).joinToString(" • ")
                                     if (meta.isNotEmpty()) {
                                         Text(meta, style = tabularBodySmall())
                                     }
-                                    val sizeBytes = r.optLong("size", 0L)
-                                    if (sizeBytes > 0L) {
-                                        Text(formatBytes(sizeBytes), style = tabularBodySmall())
+                                    Text(
+                                        buildString {
+                                            append(
+                                                if (t.kind == "series") {
+                                                    "${'$'}{t.episodeCount} episode(s) • "
+                                                } else {
+                                                    ""
+                                                },
+                                            )
+                                            append("from ${'$'}{t.publisherCount} publisher(s)")
+                                            if (t.releaseCount > 1) append(" • ${'$'}{t.releaseCount} copy(s)")
+                                        },
+                                        style = tabularBodySmall(),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    if (t.totalSize > 0L) {
+                                        Text(formatBytes(t.totalSize), style = tabularBodySmall())
                                     }
                                 }
                             }
@@ -330,7 +376,7 @@ fun LibraryScreen(
                         }
                     }
 
-                    if (!state.loading && state.rows.isEmpty()) {
+                    if (!state.loading && state.titles.isEmpty()) {
                         item(key = "empty_library", span = { GridItemSpan(maxLineSpan) }) {
                             when {
                                 state.searchOpen && state.searchQuery.isNotBlank() -> EmptyState(

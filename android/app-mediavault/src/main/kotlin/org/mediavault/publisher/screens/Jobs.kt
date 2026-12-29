@@ -42,7 +42,10 @@ fun JobsScreen(core: MvAndroidCore, onOpen: (String) -> Unit) {
     val state by vm.state.collectAsStateWithLifecycle()
     val runtime by PublishCoordinator.state.collectAsStateWithLifecycle()
 
-    LaunchedEffect(runtime.activeReleaseId, runtime.phase) {
+    // Follow-up2 audit §6 P2.2: refresh aggregate groups only on MEANINGFUL
+    // transitions (which release is active) — not on every phase tick, which
+    // multiplied list/library queries while progress streamed.
+    LaunchedEffect(runtime.activeReleaseId) {
         vm.refresh()
     }
 

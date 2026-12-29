@@ -31,12 +31,20 @@ import org.mediavault.shared.ffi
 object DiscoveryCoordinator {
     private const val KEY_SYNC_REPORT_JSON = "last_sync_report_json"
     private const val KEY_SYNC_AT_MS = "last_sync_at_ms"
-    private const val POLL_MS = 500L
+    private const val POLL_MS_ACTIVE = 500L
+    // Follow-up2 audit P2.1: adaptive interval — fast while publisher batches
+    // are committing, relaxed during directory/Nostr waiting phases.
+    private const val POLL_MS_WAITING = 1000L
+    // Follow-up2 audit P2.3: coalesce catalog refreshes when several
+    // publisher commits land close together.
+    private const val CATALOG_DEBOUNCE_MS = 800L
 
     data class DiscoveryUiState(
         val active: Boolean = false,
         val operationId: Long = 0L,
         val phase: String = "",
+        /** Follow-up2 audit P1.5: cancel requested, batches still draining. */
+        val cancelling: Boolean = false,
         val totalPublishers: Int = 0,
         val completedPublishers: Int = 0,
         val currentPublisher: String = "",
@@ -101,10 +109,24 @@ object DiscoveryCoordinator {
                 val opId = start.operationId
                 _state.update { it.copy(operationId = opId) }
                 var lastCompleted = -1
+                var lastPublishersChanged = false
+                var catalogDirty = false
+                var lastCatalogBumpAt = 0L
                 while (isActive) {
                     val prog = ffi { core.discoverStatus(opId) }
                     val completedChanged = prog.completedPublishers != lastCompleted
                     lastCompleted = prog.completedPublishers
+                    if (completedChanged && prog.completedPublishers > 0) catalogDirty = true
+                    // Follow-up2 audit P1.6: new publishers accepted mid-run
+                    // refresh Discover's list immediately (not only at the end).
+                    val publishersChangedNow = prog.publishersChanged && !lastPublishersChanged
+                    lastPublishersChanged = prog.publishersChanged
+                    val now = System.currentTimeMillis()
+                    val bumpCatalog = catalogDirty && (now - lastCatalogBumpAt) >= CATALOG_DEBOUNCE_MS
+                    if (bumpCatalog) {
+                        catalogDirty = false
+                        lastCatalogBumpAt = now
+                    }
                     _state.update { st ->
                         st.copy(
                             phase = prog.phase,
@@ -117,14 +139,20 @@ object DiscoveryCoordinator {
                             publishersFailed = prog.publishersFailed,
                             stale = prog.stale,
                             lastError = prog.lastError,
-                            catalogRevision = if (completedChanged && prog.completedPublishers > 0) {
-                                st.catalogRevision + 1
-                            } else {
-                                st.catalogRevision
-                            },
+                            cancelling = prog.cancelling,
+                            catalogRevision = if (bumpCatalog) st.catalogRevision + 1 else st.catalogRevision,
+                            publishersRevision =
+                                if (publishersChangedNow) st.publishersRevision + 1 else st.publishersRevision,
                         )
                     }
                     if (prog.finished) {
+                        // Flush any coalesced catalog change on completion.
+                        _state.update { st ->
+                            st.copy(
+                                catalogRevision =
+                                    if (catalogDirty) st.catalogRevision + 1 else st.catalogRevision,
+                            )
+                        }
                         val now = System.currentTimeMillis()
                         prog.finalReport?.let { rep ->
                             prefs.edit()
@@ -143,7 +171,7 @@ object DiscoveryCoordinator {
                         }
                         return@launch
                     }
-                    delay(POLL_MS)
+                    delay(if (prog.phase == "syncing") POLL_MS_ACTIVE else POLL_MS_WAITING)
                 }
             } catch (e: MvException) {
                 _state.update {
