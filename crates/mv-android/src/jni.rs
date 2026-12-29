@@ -186,11 +186,13 @@ fn clone_mv(env: &mut JNIEnv, cls: &JObject) -> Result<Arc<MediaVaultCore>, FfiE
     if read_native_ptr(env, cls)? == 0 {
         return Err(FfiError::runtime("E_INIT", "core not initialized (nativePtr == 0)"));
     }
-    let guard = unsafe { env.get_rust_field::<_, _, Option<Arc<MediaVaultCore>>>(cls, "nativePtr") }
-        .map_err(|e| {
+    let guard = match unsafe { env.get_rust_field::<_, _, Option<Arc<MediaVaultCore>>>(cls, "nativePtr") } {
+        Ok(g) => g,
+        Err(e) => {
             clear_pending_exception(env);
-            FfiError::runtime("E_JNI", format!("get_rust_field(mv): {e}"))
-        })?;
+            return Err(FfiError::runtime("E_JNI", format!("get_rust_field(mv): {e}")));
+        }
+    };
     guard
         .as_ref()
         .cloned()
@@ -201,11 +203,13 @@ fn clone_sb(env: &mut JNIEnv, cls: &JObject) -> Result<Arc<StreamBridgeCore>, Ff
     if read_native_ptr(env, cls)? == 0 {
         return Err(FfiError::runtime("E_INIT", "core not initialized (nativePtr == 0)"));
     }
-    let guard = unsafe { env.get_rust_field::<_, _, Option<Arc<StreamBridgeCore>>>(cls, "nativePtr") }
-        .map_err(|e| {
+    let guard = match unsafe { env.get_rust_field::<_, _, Option<Arc<StreamBridgeCore>>>(cls, "nativePtr") } {
+        Ok(g) => g,
+        Err(e) => {
             clear_pending_exception(env);
-            FfiError::runtime("E_JNI", format!("get_rust_field(sb): {e}"))
-        })?;
+            return Err(FfiError::runtime("E_JNI", format!("get_rust_field(sb): {e}")));
+        }
+    };
     guard
         .as_ref()
         .cloned()
