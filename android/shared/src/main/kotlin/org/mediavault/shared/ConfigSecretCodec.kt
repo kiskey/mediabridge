@@ -8,7 +8,13 @@ package org.mediavault.shared
  * saves whenever the user leaves the placeholder untouched.
  */
 object ConfigSecretCodec {
-    const val REDACTED_PLACEHOLDER = "<stored securely>"
+    /**
+ * Editor placeholder for redacted secret values. Follow-up audit §6.2: the
+ * wording is deliberately factual — values with this placeholder are
+ * preserved on save; they remain in app-private `config.toml` and are
+ * MASKED, not encrypted at rest.
+ */
+const val REDACTED_PLACEHOLDER = "<saved — masked>"
     val SECRET_KEYS: Set<String> = setOf("api_hash", "api_key", "lan_token")
 
     private val sectionHeaderRe = Regex("""^\s*\[([^\[\]]+)]\s*(?:#.*)?$""")

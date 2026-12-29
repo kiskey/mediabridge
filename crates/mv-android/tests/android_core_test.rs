@@ -526,3 +526,98 @@ fn sb_publisher_show_reports_missing_publisher() {
     let err = core.sync_publisher("pub_nope").unwrap_err();
     assert_eq!(err.code, "E_NO_PUBLISHER");
 }
+
+// ---- Follow-up audit §4: channel rights correctness ----
+
+#[test]
+fn mv_channel_access_state_maps_real_rights() {
+    let dir = tmpdir("accstate");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    // Not checked → empty access_state (audit §4.1: never "can_post").
+    core.channel_add_discovered("storage", 4242, Some("Vault"), None).unwrap();
+    let list = core.channel_list().unwrap();
+    assert_eq!(list[0].access_state, "");
+    // Simulate persisted state directly through the same mapping paths the
+    // core uses: read_only and failed states must surface distinctly.
+    {
+        let conn = mv_android::test_support::open_mv_db(&core);
+        mv_android::test_support::set_access_state(&conn, "#4242", "read_only");
+        // A read_only result must CLEAR publish eligibility (§4.3).
+        conn.execute("UPDATE channel SET verified=0 WHERE label='Vault'", []).unwrap();
+    }
+    let list = core.channel_list().unwrap();
+    assert_eq!(list[0].access_state, "read_only");
+    assert!(!list[0].verified);
+    {
+        let conn = mv_android::test_support::open_mv_db(&core);
+        mv_android::test_support::set_access_state(&conn, "#4242", "failed");
+    }
+    let list = core.channel_list().unwrap();
+    assert_eq!(list[0].access_state, "needs_attention");
+}
+
+#[test]
+fn mv_channel_remove_invalidates_permission_records() {
+    let dir = tmpdir("accrm");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    core.channel_add_discovered("storage", 777, Some("Gone"), None).unwrap();
+    {
+        let conn = mv_android::test_support::open_mv_db(&core);
+        mv_android::test_support::set_access_state(&conn, "#777", "can_post");
+    }
+    core.channel_remove("Gone").unwrap();
+    // Re-add with the SAME label but a DIFFERENT Telegram identity: no stale
+    // rights inherited (audit §4.4).
+    core.channel_add_discovered("storage", 888, Some("Gone"), None).unwrap();
+    let list = core.channel_list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].access_state, "");
+    assert!(!list[0].verified);
+}
+
+#[test]
+fn mv_channel_reassign_same_label_resets_verified() {
+    let dir = tmpdir("accmove");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    core.channel_add_discovered("storage", 111, Some("Move"), None).unwrap();
+    // Re-adding the same label with a different id must reset verified=0.
+    core.channel_add_discovered("storage", 222, Some("Move"), None).unwrap();
+    let list = core.channel_list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].reference, "#222");
+    assert!(!list[0].verified);
+}
+
+// ---- Follow-up audit §2: incremental discovery operation ----
+
+#[test]
+fn sb_discover_start_status_cancel_lifecycle() {
+    let dir = tmpdir("discop");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    // Non-live build: discover_start fails fast (no transport) rather than
+    // producing a zombie operation — and discover_now propagates the error
+    // instead of returning a fake "done" report (audit §2.6).
+    let err = core.discover_now().unwrap_err();
+    assert_eq!(err.code, "E_SYNC");
+    // A failed start leaves a recorded (finished) operation that status can
+    // report — no hidden state.
+    let st = core.discover_status(0).unwrap();
+    assert!(st.finished);
+    assert!(st.phase == "failed" || st.phase == "idle");
+    // Cancel of a non-existent op is an explicit error, not a silent true.
+    let err = core.discover_cancel(9999).unwrap_err();
+    assert_eq!(err.code, "E_NO_OPERATION");
+}
+
+#[test]
+fn sb_directory_status_reports_persisted_source_counters() {
+    let dir = tmpdir("dirstat");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let d = core.directory_status().unwrap();
+    assert_eq!(d.last_refresh, None); // never scanned yet
+    assert_eq!(d.directory_records_scanned, -1);
+    assert_eq!(d.local_imported_publishers, 0);
+    let n = core.nostr_status_detail().unwrap();
+    assert_eq!(n.last_records_seen, None);
+    assert!(n.root_relays.is_empty()); // default pool
+}

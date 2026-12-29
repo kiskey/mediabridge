@@ -526,6 +526,34 @@ fun SettingsScreen(
         }
     }
 
+    /**
+     * Follow-up audit §6.1: typed patch path — Rust validates, merges and
+     * writes atomically; secrets go through their dedicated actions. Used by
+     * the typed editors; the raw TOML editor remains the expert escape hatch.
+     */
+    fun savePatch(patch: JSONObject, lanToken: String?) {
+        busy = true
+        error = null
+        savedLine = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                if (lanToken != null) {
+                    ffi { core.lanSetToken(lanToken) }
+                }
+                ffi { core.settingsUpdate(patch) }
+                val refreshed = ffi { core.configGet() }
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    config = refreshed
+                    draft = if (revealSensitive) refreshed else ConfigSecretCodec.redactTomlForDisplay(refreshed)
+                    savedLine = "Configuration validated and saved (typed settings patch)."
+                }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { busy = false; error = e }
+            }
+        }
+    }
+
     fun saveToml(updatedRaw: String, closeRaw: Boolean = false, closeTyped: Boolean = false) {
         busy = true
         error = null
@@ -637,7 +665,7 @@ fun SettingsScreen(
                     revealSensitive = revealSensitive,
                     busy = busy,
                     onError = { error = it },
-                    onSave = { updated -> saveToml(updated, closeTyped = true) },
+                    onCommit = { patch, lanToken -> savePatch(patch, lanToken) },
                 )
             }
 
@@ -670,7 +698,7 @@ fun SettingsScreen(
 
             if (editingRaw) {
                 InfoBanner(
-                    "Secrets shown as <stored securely> are preserved untouched unless you explicitly replace them.",
+                    "Secrets shown as "${'$'}{ConfigSecretCodec.REDACTED_PLACEHOLDER}" are preserved untouched unless you explicitly replace them. They are saved in app-private configuration and masked in this editor — this is redaction, not encryption at rest.",
                     BannerTone.Info,
                 )
                 OutlinedTextField(

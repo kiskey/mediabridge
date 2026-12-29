@@ -25,7 +25,10 @@
 pub mod error;
 pub mod mvcore;
 pub mod sbcore;
+#[doc(hidden)]
+pub mod test_support;
 pub mod types;
+pub mod settings_contract;
 
 #[cfg(feature = "jni")]
 pub mod jni;

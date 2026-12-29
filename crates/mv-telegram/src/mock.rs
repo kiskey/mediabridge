@@ -946,3 +946,37 @@ mod list_metadata_tests {
         assert!(matches!(err, TelegramError::ChannelAccessDenied));
     }
 }
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    /// Follow-up audit §3: focused test for dialog enumeration on the mock
+    /// transport (seeded, deterministic, no access hash in output).
+    #[tokio::test]
+    async fn list_dialog_channels_returns_seeded_safe_descriptors() {
+        let mt = Arc::new(MockTransport::new());
+        let id_a = mt.seed_dialog("Movie Vault", "broadcast", false);
+        let id_b = mt.seed_dialog("Team Supergroup", "supergroup", true);
+        // resolve_or_join also registers a dialog entry (can_post hint = true)
+        let joined = mt
+            .resolve_or_join_channel("t.me/+mock_joined_1")
+            .await
+            .unwrap();
+        let dialogs = mt.list_dialog_channels().await.unwrap();
+        assert_eq!(dialogs.len(), 3);
+        let a = dialogs.iter().find(|d| d.channel_id == id_a).unwrap();
+        assert_eq!(a.peer_type, "broadcast");
+        assert!(!a.can_post_hint);
+        let b = dialogs.iter().find(|d| d.channel_id == id_b).unwrap();
+        assert!(b.can_post_hint);
+        let j = dialogs
+            .iter()
+            .find(|d| d.channel_id == joined.channel_id.abs())
+            .unwrap();
+        assert_eq!(j.peer_type, "broadcast");
+        // No access-hash-like payload anywhere in the descriptor set.
+        let serialized = serde_json::to_string(&dialogs).unwrap();
+        assert!(!serialized.contains("access_hash"));
+    }
+}

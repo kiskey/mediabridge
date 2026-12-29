@@ -21,13 +21,19 @@ pub struct DialogChannel {
     pub can_post_hint: bool,
 }
 
-/// Review 3.0 §6.4: result of a real server-side rights check.
+/// Review 3.0 §6.4 / follow-up audit §4.2: result of a real server-side
+/// rights check. Fail-closed contract: `can_post` is only ever `true` after
+/// POSITIVE server-side evidence. `unknown = true` means the check itself
+/// failed (timeout, RPC error, unresolved peer) and must be shown as
+/// "needs attention" — never as a permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelRights {
     /// Telegram resolved the peer with the logged-in account.
     pub accessible: bool,
-    /// The account has the required write permission.
+    /// The account has the required write permission (positive evidence only).
     pub can_post: bool,
+    /// The check could not be completed — do not interpret as a permission.
+    pub unknown: bool,
 }
 
 /// A resolved-or-joined private channel.

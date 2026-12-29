@@ -53,9 +53,7 @@ class DiscoverViewModel : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(loading = true) }
             try {
-                val arr = JSONArray(ffi { core.publisherList() })
-                val parsed = (0 until arr.length()).map { arr.getJSONObject(it) }
-                _uiState.update { it.copy(publishers = parsed, loading = false, error = null) }
+                refreshPublishersInline(core)
             } catch (e: MvException) {
                 _uiState.update { it.copy(loading = false, error = e) }
             }
@@ -70,45 +68,20 @@ class DiscoverViewModel : ViewModel() {
         _uiState.update { it.copy(error = null) }
     }
 
+    /**
+     * Follow-up audit §2: global discovery is owned by [DiscoveryCoordinator]
+     * (single-flight, incremental). This ViewModel only refreshes the
+     * publisher list when the coordinator signals completion.
+     */
     fun checkNow(core: SbAndroidCore, prefs: SharedPreferences) {
-        if (_uiState.value.syncing) return
-        viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update {
-                it.copy(
-                    syncing = true,
-                    phaseLabel = "Checking directory & Nostr announcements…",
-                    error = null,
-                    statusMessage = null,
-                )
-            }
-            try {
-                val rep = JSONObject(ffi { core.discoverNow() })
-                val now = System.currentTimeMillis()
-                prefs.edit()
-                    .putString(KEY_SYNC_REPORT_JSON, rep.toString())
-                    .putLong(KEY_SYNC_AT_MS, now)
-                    .apply()
-                val arr = JSONArray(ffi { core.publisherList() })
-                val parsed = (0 until arr.length()).map { arr.getJSONObject(it) }
-                _uiState.update {
-                    it.copy(
-                        syncing = false,
-                        phaseLabel = "",
-                        syncReport = rep,
-                        lastSyncAtMs = now,
-                        publishers = parsed,
-                    )
-                }
-            } catch (e: MvException) {
-                _uiState.update {
-                    it.copy(
-                        syncing = false,
-                        phaseLabel = "",
-                        error = e,
-                    )
-                }
-            }
-        }
+        DiscoveryCoordinator.checkNow(core, prefs)
+    }
+
+    /** Awaitable publisher refresh used by per-publisher sync (audit §8.2). */
+    private suspend fun refreshPublishersInline(core: SbAndroidCore) {
+        val arr = JSONArray(ffi { core.publisherList() })
+        val parsed = (0 until arr.length()).map { arr.getJSONObject(it) }
+        _uiState.update { it.copy(publishers = parsed, loading = false, error = null) }
     }
 
     fun verifyPublisher(core: SbAndroidCore, publisherId: String) {
@@ -242,69 +215,34 @@ class SbLibraryViewModel : ViewModel() {
         }
     }
 
+    /**
+     * Follow-up audit §2: the global operation is owned by
+     * [DiscoveryCoordinator]; incremental catalog arrivals are observed via
+     * `DiscoveryCoordinator.state.catalogRevision` (see LibraryScreen), so
+     * this no longer performs an end-of-run-only refresh.
+     */
     fun checkForUpdates(core: SbAndroidCore, prefs: SharedPreferences) {
-        if (_uiState.value.syncingUpdates) return
-        // Review 3.0 §10.4: a SINGLE coroutine owns check-for-updates and
-        // AWAITS the post-sync catalog refresh before completing — the old
-        // version launched reloadLocal() as a separate coroutine and could
-        // mark syncing complete before the refresh finished.
-        viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(syncingUpdates = true, error = null, showingStaleCacheWarning = false) }
-            try {
-                val rep = JSONObject(ffi { core.discoverNow() })
-                val now = System.currentTimeMillis()
-                prefs.edit()
-                    .putString(KEY_SYNC_REPORT_JSON, rep.toString())
-                    .putLong(KEY_SYNC_AT_MS, now)
-                    .apply()
-                // In-place local refresh (no separate coroutine).
-                val snap = _uiState.value
-                val q = snap.searchQuery.trim()
-                val arr = if (snap.searchOpen && q.length >= 2) {
-                    JSONArray(ffi { core.catalogSearch(q) })
-                } else {
-                    JSONArray(ffi { core.catalogList(snap.kind, 0L) })
-                }
-                val rows = (0 until arr.length()).map { arr.getJSONObject(it) }
-                val pubs = runCatching { JSONArray(ffi { core.publisherList() }).length() }
-                    .getOrDefault(snap.publisherCount)
-                _uiState.update {
-                    it.copy(
-                        lastCheckedAtMs = now,
-                        syncingUpdates = false,
-                        rows = rows,
-                        skip = 0L,
-                        hasMore = rows.size.toLong() >= PAGE_SIZE,
-                        publisherCount = pubs,
-                    )
-                }
-            } catch (e: MvException) {
-                _uiState.update {
-                    it.copy(
-                        syncingUpdates = false,
-                        showingStaleCacheWarning = it.rows.isNotEmpty(),
-                        error = e,
-                    )
-                }
-            }
-        }
+        DiscoveryCoordinator.checkNow(core, prefs)
     }
 
-    /** §7.2: per-publisher sync (`sync --publisher` parity). */
+    /** §7.2 / audit §8.2: per-publisher sync that AWAITS the publisher-list
+     * refresh and notifies the shared catalog state (Library) BEFORE
+     * announcing completion. */
     fun syncPublisher(core: SbAndroidCore, publisherId: String) {
-        if (_uiState.value.syncing) return
+        if (_uiState.value.syncing || DiscoveryCoordinator.state.value.active) return
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update {
                 it.copy(syncing = true, phaseLabel = "Syncing $publisherId…", error = null)
             }
             try {
                 ffi { core.syncPublisher(publisherId) }
-                refreshPublishers(core)
+                refreshPublishersInline(core)
+                DiscoveryCoordinator.notifyDataChanged(publishersChanged = true)
                 _uiState.update {
                     it.copy(
                         syncing = false,
                         phaseLabel = "",
-                        statusMessage = "Synced $publisherId — catalog updated.",
+                        statusMessage = "Synced $publisherId — publisher list and catalog refreshed.",
                     )
                 }
             } catch (e: MvException) {

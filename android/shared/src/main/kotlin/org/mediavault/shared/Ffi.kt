@@ -89,6 +89,46 @@ data class PublisherDetail(
     val allowlisted: Boolean,
 )
 
+/**
+ * Follow-up audit §6.1: revisioned typed settings snapshot. Secret keys map
+ * to `{"configured": bool}` — never a value; set/clear goes through the
+ * dedicated credential APIs.
+ */
+data class SettingsSnapshot(val revision: Long, val values: JSONObject) {
+    companion object {
+        fun parse(json: String): SettingsSnapshot {
+            val o = JSONObject(json)
+            return SettingsSnapshot(
+                revision = o.optLong("revision", 0L),
+                values = o.optJSONObject("values") ?: JSONObject(),
+            )
+        }
+    }
+}
+
+/** Follow-up audit §2: start handle for the incremental discovery operation. */
+data class DiscoverStart(val operationId: Long, val started: Boolean)
+
+/**
+ * Follow-up audit §2: typed progress snapshot of the long-running discovery
+ * operation — updated by Rust after every committed publisher batch.
+ */
+data class DiscoveryProgress(
+    val operationId: Long,
+    val phase: String,
+    val totalPublishers: Int,
+    val completedPublishers: Int,
+    val currentPublisher: String,
+    val recordsSeen: Int,
+    val accepted: Int,
+    val appliedUpdates: Int,
+    val publishersFailed: Int,
+    val stale: Int,
+    val lastError: String?,
+    val finished: Boolean,
+    val finalReport: JSONObject?,
+)
+
 /** Review 3.0 §10.4: aggregate StreamBridge summary (one FFI round-trip). */
 data class SbHomeSnapshot(
     val publisherCount: Int,
@@ -197,6 +237,9 @@ class MvAndroidCore(dataDir: String) {
     external fun nativeChannelAddDiscovered(kind: String, tgChannelId: Long, title: String, label: String): String?
     external fun nativeChannelCheckAccess(label: String): String?
     external fun nativeAiConfigTest(): String?
+    external fun nativeAiSetKey(key: String): String?
+    external fun nativeSettingsSnapshot(): String?
+    external fun nativeSettingsUpdate(patchJson: String): String?
 
     // channels (A6)
     external fun nativeChannelAdd(kind: String, reference: String, byId: Long, label: String): String?
@@ -232,6 +275,8 @@ class MvAndroidCore(dataDir: String) {
     external fun nativeNostrPublish(): String?
     external fun nativeNostrStatus(): String?
     external fun nativeNostrStatusDetail(): String?
+    external fun nativeSettingsSnapshot(): String?
+    external fun nativeSettingsUpdate(patchJson: String): String?
     external fun nativeDirectoryPublish(): String?
     external fun nativeDirectoryStatus(): String?
     external fun nativeGovernorDiagnostics(): String?
@@ -311,6 +356,27 @@ class MvAndroidCore(dataDir: String) {
             checkedAt = o.optString("checked_at"),
         )
     }
+
+    /** Follow-up audit §6.1: revisioned typed settings snapshot. */
+    fun settingsSnapshot(): SettingsSnapshot =
+        SettingsSnapshot.parse(reqStr("nativeSettingsSnapshot", nativeSettingsSnapshot()))
+
+    /**
+     * §6.1: merge a `{section.key: value}` patch in Rust (validated + atomic
+     * write) and return the new snapshot. Send [SettingsSnapshot.revision]
+     * back for stale-write rejection. Secret keys are rejected here — use
+     * [tgUpdateCredentials] etc.
+     */
+    fun settingsUpdate(patch: JSONObject): SettingsSnapshot {
+        val payload = JSONObject().put("values", patch)
+        return SettingsSnapshot.parse(
+            reqStr("nativeSettingsUpdate", nativeSettingsUpdate(payload.toString())),
+        )
+    }
+
+    /** Follow-up audit §6.1: EXPLICIT secret action — blank clears the key. */
+    fun aiSetKey(key: String): Boolean =
+        reqStr("nativeAiSetKey", nativeAiSetKey(key)).trim() == "true"
 
     /** §7.3: AI provider connection test (Settings → Metadata). */
     fun aiConfigTest(): AiTestResult {
@@ -440,6 +506,9 @@ class SbAndroidCore(dataDir: String) {
     external fun nativePublisherVerify(publisherId: String): String?
     external fun nativePublisherRemove(publisherId: String): String?
     external fun nativeDiscoverNow(): String?
+    external fun nativeDiscoverStart(): String?
+    external fun nativeDiscoverStatus(operationId: Long): String?
+    external fun nativeDiscoverCancel(operationId: Long): String?
 
     // serve (A20) + catalog (A21) + integrity (A22) + cache (A23) + telemetry (A24) + doctor (A25)
     external fun nativeServeStart(port: Long): String?
@@ -458,6 +527,9 @@ class SbAndroidCore(dataDir: String) {
     external fun nativeTelemetry(): String?
     external fun nativeDoctor(): String?
     external fun nativeNostrStatusDetail(): String?
+    external fun nativeLanSetToken(token: String): String?
+    external fun nativeSettingsSnapshot(): String?
+    external fun nativeSettingsUpdate(patchJson: String): String?
     external fun nativeDirectoryStatus(): String?
     external fun nativeHomeSnapshot(): String?
 
@@ -501,6 +573,39 @@ class SbAndroidCore(dataDir: String) {
         reqStr("nativePublisherRemove", nativePublisherRemove(publisherId)).trim() == "true"
     fun discoverNow(): String = reqStr("nativeDiscoverNow", nativeDiscoverNow())
 
+    /** Follow-up audit §2: start (or focus) the incremental discovery operation. */
+    fun discoverStart(): DiscoverStart {
+        val o = JSONObject(reqStr("nativeDiscoverStart", nativeDiscoverStart()))
+        return DiscoverStart(
+            operationId = o.optLong("operation_id", 0L),
+            started = o.optBoolean("started", false),
+        )
+    }
+
+    /** §2: typed progress snapshot; [operationId] = 0 reads the latest operation. */
+    fun discoverStatus(operationId: Long = 0L): DiscoveryProgress {
+        val o = JSONObject(reqStr("nativeDiscoverStatus", nativeDiscoverStatus(operationId)))
+        return DiscoveryProgress(
+            operationId = o.optLong("operation_id", 0L),
+            phase = o.optString("phase", "idle"),
+            totalPublishers = o.optInt("total_publishers", 0),
+            completedPublishers = o.optInt("completed_publishers", 0),
+            currentPublisher = o.optString("current_publisher"),
+            recordsSeen = o.optInt("records_seen", 0),
+            accepted = o.optInt("accepted", 0),
+            appliedUpdates = o.optInt("applied_updates", 0),
+            publishersFailed = o.optInt("publishers_failed", 0),
+            stale = o.optInt("stale", 0),
+            lastError = o.optString("last_error").takeIf { !o.isNull("last_error") },
+            finished = o.optBoolean("finished", false),
+            finalReport = o.optJSONObject("final_report"),
+        )
+    }
+
+    /** §2: request cancellation of the active discovery operation. */
+    fun discoverCancel(operationId: Long): Boolean =
+        reqStr("nativeDiscoverCancel", nativeDiscoverCancel(operationId)).trim() == "true"
+
     /** §7.2: Publisher Details (`Publisher Show` parity). */
     fun publisherShow(publisherId: String): PublisherDetail {
         val o = JSONObject(reqStr("nativePublisherShow", nativePublisherShow(publisherId)))
@@ -520,6 +625,22 @@ class SbAndroidCore(dataDir: String) {
     /** §7.2: sync one publisher (`sync --publisher` parity). */
     fun syncPublisher(publisherId: String): String =
         reqStr("nativeSyncPublisher", nativeSyncPublisher(publisherId))
+
+    /** Follow-up audit §6.1: revisioned typed settings snapshot (StreamBridge). */
+    fun settingsSnapshot(): SettingsSnapshot =
+        SettingsSnapshot.parse(reqStr("nativeSettingsSnapshot", nativeSettingsSnapshot()))
+
+    /** §6.1: merge a typed patch in Rust; rejects stale revisions and secrets. */
+    fun settingsUpdate(patch: JSONObject): SettingsSnapshot {
+        val payload = JSONObject().put("values", patch)
+        return SettingsSnapshot.parse(
+            reqStr("nativeSettingsUpdate", nativeSettingsUpdate(payload.toString())),
+        )
+    }
+
+    /** Follow-up audit §6.1: EXPLICIT secret action — blank clears the token. */
+    fun lanSetToken(token: String): Boolean =
+        reqStr("nativeLanSetToken", nativeLanSetToken(token)).trim() == "true"
 
     /** §7.2: Nostr discovery status for StreamBridge. */
     fun nostrStatusDetail(): String = reqStr("nativeNostrStatusDetail", nativeNostrStatusDetail())

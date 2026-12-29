@@ -827,6 +827,11 @@ mod tests {
         async fn resolve_or_join_channel(&self, _invite: &str) -> Result<mv_telegram::ChannelRef, mv_telegram::TelegramError> {
             Ok(mv_telegram::ChannelRef { channel_id: -1, invite_hash: _invite.to_string(), label: None })
         }
+        async fn list_dialog_channels(
+            &self,
+        ) -> Result<Vec<mv_telegram::DialogChannel>, mv_telegram::TelegramError> {
+            Ok(Vec::new()) // dialog discovery is not exercised by range tests
+        }
         async fn begin_upload(
             &self,
             _file_id: i64,

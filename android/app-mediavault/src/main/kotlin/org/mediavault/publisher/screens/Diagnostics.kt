@@ -359,6 +359,33 @@ fun SettingsScreen(
         }
     }
 
+    /**
+     * Follow-up audit §6.1: typed patch path — Rust merges, validates and
+     * writes atomically; the AI key goes through its dedicated secret action.
+     */
+    fun savePatch(patch: JSONObject, aiKey: String?) {
+        busy = true
+        error = null
+        savedLine = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                if (aiKey != null) {
+                    ffi { core.aiSetKey(aiKey) }
+                }
+                ffi { core.settingsUpdate(patch) }
+                val refreshed = ffi { core.configGet() }
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    config = refreshed
+                    draft = if (revealSecrets) refreshed else ConfigSecretCodec.redactTomlForDisplay(refreshed)
+                    savedLine = "Configuration validated and saved (typed settings patch)."
+                }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { busy = false; error = e }
+            }
+        }
+    }
+
     fun saveToml(rawCandidate: String, closeRaw: Boolean = false) {
         busy = true
         error = null
@@ -492,7 +519,7 @@ fun SettingsScreen(
                     core = core,
                     config = config,
                     busy = busy,
-                    onSave = { updated -> saveToml(updated) },
+                    onCommit = { patch, aiKey -> savePatch(patch, aiKey) },
                     onValidationError = { msg ->
                         error = MvException("""{"domain":"config","code":"E_VALIDATE","kind":"config","detail":${escapeJsonString(msg)},"retriable":false}""")
                     },

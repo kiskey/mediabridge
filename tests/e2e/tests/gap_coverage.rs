@@ -17,7 +17,8 @@ use mediavault::config::Config as MvConfig;
 use mv_engine::{EngineConfig, RangeSource};
 use mv_identity::PublisherIdentity;
 use mv_telegram::{
-    engine::upload_engine, ChannelRef, DocumentRef, MockTransport, TelegramError, TelegramGovernor,
+    engine::upload_engine, ChannelRef, DialogChannel, DocumentRef, MockTransport, TelegramError,
+    TelegramGovernor,
     TelegramTransport, UploadedDocument, UploadJournalSink,
 };
 use mv_protocol::Bootstrap;
@@ -146,6 +147,9 @@ impl TelegramTransport for CountingTransport {
     }
     async fn resolve_or_join_channel(&self, invite: &str) -> Result<ChannelRef, TelegramError> {
         self.inner.resolve_or_join_channel(invite).await
+    }
+    async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
+        self.inner.list_dialog_channels().await
     }
     async fn begin_upload(
         &self,
@@ -1702,6 +1706,9 @@ impl TelegramTransport for StagingSnapshotTransport {
     }
     async fn resolve_or_join_channel(&self, invite: &str) -> Result<ChannelRef, TelegramError> {
         self.inner.resolve_or_join_channel(invite).await
+    }
+    async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
+        self.inner.list_dialog_channels().await
     }
     async fn begin_upload(
         &self,

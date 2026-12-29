@@ -49,14 +49,20 @@ pub struct TgChannelDto {
     pub can_post_hint: bool,
 }
 
-/// Review 3.0 §6.4: result of the real per-role rights test for a configured
-/// destination — distinct from local selection.
+/// Review 3.0 §6.4 / follow-up audit §4: result of the real per-role rights
+/// test for a configured destination — distinct from local selection.
+/// `state` is the authoritative vocabulary: `can_post` | `read_only` |
+/// `failed` (the check itself did not complete — never a permission).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelAccessDto {
     pub label: String,
     pub accessible: bool,
     pub can_post: bool,
     pub checked_at: String,
+    /// can_post | read_only | failed
+    pub state: String,
+    /// Human-readable detail (error message when state == failed).
+    pub detail: String,
 }
 
 /// Review 3.0 §7.3: AI provider connection test result.
@@ -310,21 +316,62 @@ pub struct PublisherDetailDto {
     pub allowlisted: bool,
 }
 
-/// Review 3.0 §7.2: Nostr discovery health for StreamBridge.
+/// Review 3.0 §7.2 + follow-up audit §6.3: Nostr discovery health for
+/// StreamBridge, with source-specific persisted counters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SbNostrStatusDto {
     pub enabled: bool,
     pub root_relays: Vec<String>,
     pub trusted_operator: Option<String>,
+    /// Records seen by the LAST completed fabric cycle (persisted).
+    pub last_records_seen: Option<i64>,
+    /// ISO-8601 time the last discovery cycle finished (any source).
+    pub last_finished: Option<String>,
 }
 
-/// Review 3.0 §7.2: Directory status for StreamBridge.
+/// Review 3.0 §7.2 + follow-up audit §6.3: Directory status for StreamBridge.
+/// `directory_records_scanned` counts records seen by the LAST directory scan
+/// (persisted per source); `local_imported_publishers` is the count of
+/// publishers imported on this device — deliberately reported separately.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SbDirectoryStatusDto {
     pub enabled: bool,
     pub channel: String,
+    /// ISO-8601 time of the last directory scan.
     pub last_refresh: Option<String>,
-    pub publishers_seen: i64,
+    /// Records scanned by the last directory scan (source-specific).
+    pub directory_records_scanned: i64,
+    /// Total rows in the local publisher table (NOT a directory count).
+    pub local_imported_publishers: i64,
+}
+
+/// Follow-up audit §2: start handle for the long-running incremental
+/// discovery operation. `started=false` means an operation was already active
+/// and this call focused the existing one (single-flight).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverStartDto {
+    pub operation_id: u64,
+    pub started: bool,
+}
+
+/// Follow-up audit §2: typed progress snapshot for the incremental discovery
+/// operation — updated after EVERY committed publisher batch.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DiscoveryProgressDto {
+    pub operation_id: u64,
+    /// idle | scanning_directory | discovering_nostr | syncing | done | failed | cancelled
+    pub phase: String,
+    pub total_publishers: usize,
+    pub completed_publishers: usize,
+    pub current_publisher: String,
+    pub records_seen: usize,
+    pub accepted: usize,
+    pub applied_updates: usize,
+    pub publishers_failed: usize,
+    pub stale: usize,
+    pub last_error: Option<String>,
+    pub finished: bool,
+    pub final_report: Option<SyncReport>,
 }
 
 /// Review 3.0 §10.4: aggregate snapshot so home/settings summaries cost one

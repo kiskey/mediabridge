@@ -5,12 +5,14 @@
 //! — the exact path Stremio uses (§K.1). The UI never reimplements streaming.
 
 use crate::error::{map_anyhow, FfiError, FfiResult};
+use crate::settings_contract::SettingsSnapshotDto;
 use crate::types::*;
 use mv_http::ServerCore;
 use mv_protocol::{Bootstrap, Manifest};
 use mv_store::SearchQuery;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use streambridge::config::DEFAULT_CONFIG;
 use streambridge::serve::BridgeCore;
@@ -23,9 +25,33 @@ struct ServeHandle {
     port: u16,
 }
 
+/// Follow-up audit §2: shared incremental progress for one discovery run.
+pub(crate) struct DiscoveryProgress {
+    pub id: u64,
+    pub phase: String,
+    pub total_publishers: usize,
+    pub completed_publishers: usize,
+    pub current_publisher: String,
+    pub records_seen: usize,
+    pub accepted: usize,
+    pub applied_updates: usize,
+    pub publishers_failed: usize,
+    pub stale: usize,
+    pub last_error: Option<String>,
+    pub finished: bool,
+    pub final_report: Option<SyncReport>,
+}
+
+pub(crate) struct DiscoveryRuntime {
+    pub progress: Arc<Mutex<DiscoveryProgress>>,
+    pub cancel: CancellationToken,
+}
+
 pub struct StreamBridgeCore {
     pub(crate) data_dir: PathBuf,
     rt: tokio::runtime::Runtime,
+    discovery: Mutex<Option<Arc<DiscoveryRuntime>>>,
+    next_discovery_id: std::sync::atomic::AtomicU64,
     #[cfg(feature = "live-telegram")]
     transport: Mutex<Option<Arc<mv_telegram::LiveTransport>>>,
     #[cfg(feature = "live-telegram")]
@@ -50,6 +76,219 @@ pub(crate) fn open_db(path: &Path) -> FfiResult<Connection> {
 pub(crate) fn load_cfg(data_dir: &Path) -> FfiResult<Config> {
     let path = data_dir.join("config.toml");
     Config::load(&path).map_err(|e| FfiError::config("E_CONFIG", e))
+}
+
+/// Follow-up audit §6.3: persisted source-specific discovery state
+/// (last scan time / counts), separate from the local publisher table.
+pub(crate) fn discovery_kv_set(conn: &Connection, key: &str, value: &str) {
+    let _ = conn.execute(
+        "CREATE TABLE IF NOT EXISTS discovery_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        [],
+    );
+    let _ = conn.execute(
+        "INSERT INTO discovery_state(key, value) VALUES (?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [key, value],
+    );
+}
+
+pub(crate) fn discovery_kv_get(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM discovery_state WHERE key=?1", [key], |r| r.get(0)).ok()
+}
+
+/// Follow-up audit §2: the INCREMENTAL discovery engine. Updates the shared
+/// progress snapshot after EVERY committed publisher batch so Android can
+/// render live progress and incremental catalog arrivals. Per-source and
+/// per-publisher failures are isolated and recorded; only catastrophic
+/// failures (no transport, DB errors) return Err.
+async fn streambridge_discovery_engine(
+    cfg: Config,
+    conn: Connection,
+    transport: Option<Arc<dyn mv_telegram::TelegramTransport>>,
+    progress: Arc<Mutex<DiscoveryProgress>>,
+    cancel: CancellationToken,
+) -> anyhow::Result<SyncReport> {
+    let start = std::time::Instant::now();
+    let mut lines: Vec<String> = Vec::new();
+    let mut records_seen = 0usize;
+    let mut accepted = 0usize;
+    let mut rejected: Vec<(String, String)> = Vec::new();
+    let mut stale: Vec<(String, u64, u64)> = Vec::new();
+    let mut last_error: Option<String> = None;
+    let now_str = crate::mvcore::iso8601_now_pub();
+
+    let t = match transport {
+        Some(t) => t,
+        None => {
+            let msg = "sync unavailable: telegram transport not configured".to_string();
+            {
+                let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.phase = "failed".into();
+                p.last_error = Some(msg.clone());
+                p.finished = true;
+            }
+            anyhow::bail!("{msg}");
+        }
+    };
+
+    // ---- phase 1: directory scan ----
+    if cfg.directory.enabled && cfg.discovery.order != "nostr-only" {
+        {
+            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.phase = "scanning_directory".into();
+        }
+        let rep = streambridge::directory::scan(&cfg, t.clone(), &conn, cancel.clone()).await;
+        discovery_kv_set(&conn, "last_directory_scan", &now_str);
+        discovery_kv_set(&conn, "directory_records_scanned", &rep.records_scanned.to_string());
+        match rep.error {
+            Some(e) => {
+                lines.push(format!("directory scan failed (retriable): {e}"));
+                last_error = Some(e);
+            }
+            None => lines.push(format!("directory scan: {} record(s)", rep.records_scanned)),
+        }
+    }
+
+    // ---- phase 2: nostr fabric ----
+    if cfg.nostr.enabled {
+        {
+            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.phase = "discovering_nostr".into();
+        }
+        match streambridge::nostr::fabric_transport() {
+            Ok(fab) => {
+                match streambridge::nostr::discover_fabric(&cfg, &fab, &conn, cancel.clone()).await {
+                    Ok(rep) => {
+                        records_seen = rep.records_seen;
+                        accepted = rep.accepted.len();
+                        rejected = rep.rejected.clone();
+                        stale = rep.stale.clone();
+                        discovery_kv_set(&conn, "last_nostr_records_seen", &rep.records_seen.to_string());
+                        {
+                            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                            p.records_seen = rep.records_seen;
+                            p.accepted = rep.accepted.len();
+                            p.stale = rep.stale.len();
+                        }
+                        lines.push(format!(
+                            "nostr: {} record(s) seen, {} publisher(s) accepted, {} rejected{}",
+                            rep.records_seen,
+                            rep.accepted.len(),
+                            rep.rejected.len(),
+                            if rep.shard_topology_ok { "" } else { " (topology degraded)" }
+                        ));
+                    }
+                    Err(e) => {
+                        lines.push(format!(
+                            "fabric cycle unavailable ({e}) — continuing with stored publishers"
+                        ));
+                        last_error = Some(format!("{e}"));
+                    }
+                }
+            }
+            Err(e) => lines.push(format!("fabric transport unavailable ({e})")),
+        }
+    }
+
+    // ---- phase 3: per-publisher incremental sync ----
+    let pubs: Vec<Bootstrap> = {
+        let mut st = conn
+            .prepare("SELECT envelope FROM bootstrap_cache ORDER BY publisher_id")
+            .map_err(|e| anyhow::anyhow!("db: {e}"))?;
+        let rows = st
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(|e| anyhow::anyhow!("db: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("db: {e}"))?;
+        rows.into_iter()
+            .filter_map(|b| Bootstrap::verify_from_bytes(&b).ok())
+            .collect()
+    };
+    {
+        let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+        p.phase = "syncing".into();
+        p.total_publishers = pubs.len();
+    }
+    let mut applied = 0usize;
+    let mut publishers_failed = 0usize;
+    for b in &pubs {
+        if cancel.is_cancelled() {
+            {
+                let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.phase = "cancelled".into();
+                p.finished = true;
+            }
+            let rep = SyncReport {
+                phase: "cancelled".into(),
+                lines,
+                records_seen,
+                accepted,
+                rejected,
+                publishers_failed,
+                applied_updates: applied,
+                stale,
+                duration_secs: start.elapsed().as_secs_f64(),
+            };
+            {
+                let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.final_report = Some(rep.clone());
+            }
+            return Ok(rep);
+        }
+        {
+            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.current_publisher = b.display_name.clone();
+        }
+        match streambridge::sync::sync_publisher(b, t.clone(), &conn, cancel.clone()).await {
+            Ok(n) => {
+                applied += n;
+                lines.push(format!("{} — {n} metadata update(s) applied", b.display_name));
+            }
+            Err(e) => {
+                publishers_failed += 1;
+                last_error = Some(format!("{e}"));
+                lines.push(format!("{} failed: {e}", b.display_name));
+            }
+        }
+        // Progress snapshot after EVERY committed publisher batch (§2).
+        {
+            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.completed_publishers += 1;
+            p.applied_updates = applied;
+            p.publishers_failed = publishers_failed;
+            p.last_error = last_error.clone();
+        }
+    }
+    discovery_kv_set(&conn, "last_discovery_finished", &now_str);
+    let phase = if publishers_failed > 0 && applied == 0 && !pubs.is_empty() {
+        "failed"
+    } else {
+        "done"
+    };
+    lines.push(format!(
+        "sync done — {applied} metadata updates applied, {} publisher(s) in {:.1}s",
+        pubs.len(),
+        start.elapsed().as_secs_f64()
+    ));
+    let rep = SyncReport {
+        phase: phase.into(),
+        lines,
+        records_seen,
+        accepted,
+        rejected,
+        publishers_failed,
+        applied_updates: applied,
+        stale,
+        duration_secs: start.elapsed().as_secs_f64(),
+    };
+    {
+        let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+        p.phase = phase.into();
+        p.current_publisher = String::new();
+        p.finished = true;
+        p.final_report = Some(rep.clone());
+    }
+    Ok(rep)
 }
 
 impl StreamBridgeCore {
@@ -128,6 +367,8 @@ impl StreamBridgeCore {
         Ok(Self {
             data_dir,
             rt,
+            discovery: Mutex::new(None),
+            next_discovery_id: std::sync::atomic::AtomicU64::new(1),
             #[cfg(feature = "live-telegram")]
             transport: Mutex::new(pre_transport),
             #[cfg(feature = "live-telegram")]
@@ -556,29 +797,52 @@ impl StreamBridgeCore {
         })
     }
 
-    /// Review 3.0 §7.2: Nostr discovery status (relay pool / operator).
+    /// Follow-up audit §6.1: EXPLICIT secret action for the LAN token —
+    /// secrets are never part of the generic settings patch. Blank clears.
+    pub fn lan_set_token(&self, token: &str) -> FfiResult<()> {
+        let mut cfg = self.cfg()?;
+        cfg.network.lan_token = token.trim().to_string();
+        let txt =
+            toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.config_save(&txt)
+    }
+
+    /// Review 3.0 §7.2 + audit §6.3: Nostr discovery status (relay pool /
+    /// operator + persisted last-cycle counters).
     pub fn nostr_status_detail(&self) -> FfiResult<SbNostrStatusDto> {
         let cfg = self.cfg()?;
+        let conn = self.conn()?;
+        let last_records_seen = discovery_kv_get(&conn, "last_nostr_records_seen")
+            .and_then(|v| v.parse::<i64>().ok());
+        let last_finished = discovery_kv_get(&conn, "last_discovery_finished");
         Ok(SbNostrStatusDto {
             enabled: cfg.nostr.enabled,
             root_relays: cfg.nostr.root_relays.clone(),
             trusted_operator: (!cfg.nostr.trusted_operator.is_empty())
                 .then(|| cfg.nostr.trusted_operator.clone()),
+            last_records_seen,
+            last_finished,
         })
     }
 
-    /// Review 3.0 §7.2: directory status for StreamBridge.
+    /// Review 3.0 §7.2 + audit §6.3: directory status for StreamBridge.
+    /// Last-scan time/records are persisted per source; the local imported
+    /// publisher count is labeled separately from directory records.
     pub fn directory_status(&self) -> FfiResult<SbDirectoryStatusDto> {
         let cfg = self.cfg()?;
         let conn = self.conn()?;
-        let publishers_seen: i64 = conn
+        let local_imported: i64 = conn
             .query_row("SELECT COUNT(*) FROM publisher", [], |r| r.get(0))
             .unwrap_or(0);
+        let scanned = discovery_kv_get(&conn, "directory_records_scanned")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(-1);
         Ok(SbDirectoryStatusDto {
             enabled: cfg.directory.enabled,
             channel: cfg.directory.channel.clone(),
-            last_refresh: None,
-            publishers_seen,
+            last_refresh: discovery_kv_get(&conn, "last_directory_scan"),
+            directory_records_scanned: scanned,
+            local_imported_publishers: local_imported,
         })
     }
 
@@ -605,96 +869,176 @@ impl StreamBridgeCore {
     }
 
     // ---------- A19: discovery + sync (L6 report struct) ----------
+    // Follow-up audit §2: the discovery engine is now INCREMENTAL and
+    // observable. One engine function updates a shared progress snapshot
+    // after every committed publisher batch; `discover_now` runs it to
+    // completion (CLI semantics) while `discover_start`/`discover_status`/
+    // `discover_cancel` expose it as a long-running operation for Android.
 
-    /// One merged discovery cycle (directory + fabric) + parallel sync.
-    pub fn discover_now(&self) -> FfiResult<SyncReport> {
-        let start = std::time::Instant::now();
+    fn discovery_progress_snapshot(
+        prog: &DiscoveryProgress,
+    ) -> DiscoveryProgressDto {
+        DiscoveryProgressDto {
+            operation_id: prog.id,
+            phase: prog.phase.clone(),
+            total_publishers: prog.total_publishers,
+            completed_publishers: prog.completed_publishers,
+            current_publisher: prog.current_publisher.clone(),
+            records_seen: prog.records_seen,
+            accepted: prog.accepted,
+            applied_updates: prog.applied_updates,
+            publishers_failed: prog.publishers_failed,
+            stale: prog.stale,
+            last_error: prog.last_error.clone(),
+            finished: prog.finished,
+            final_report: prog.final_report.clone(),
+        }
+    }
+
+    fn new_discovery_runtime(&self) -> Arc<DiscoveryRuntime> {
+        let id = self.next_discovery_id.fetch_add(1, Ordering::Relaxed);
+        let progress = Arc::new(Mutex::new(DiscoveryProgress {
+            id,
+            phase: "idle".into(),
+            total_publishers: 0,
+            completed_publishers: 0,
+            current_publisher: String::new(),
+            records_seen: 0,
+            accepted: 0,
+            applied_updates: 0,
+            publishers_failed: 0,
+            stale: 0,
+            last_error: None,
+            finished: false,
+            final_report: None,
+        }));
+        Arc::new(DiscoveryRuntime { progress, cancel: CancellationToken::new() })
+    }
+
+    /// Starts the global incremental discovery operation. Single-flight: if
+    /// an operation is already running, returns its id with `started=false`
+    /// so the UI can focus the existing run instead of starting a second
+    /// network scan (follow-up audit §2 / §8.3).
+    pub fn discover_start(&self) -> FfiResult<DiscoverStartDto> {
+        {
+            let guard = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = guard.as_ref() {
+                if !active.progress.lock().unwrap_or_else(|e| e.into_inner()).finished {
+                    let id = active.progress.lock().unwrap_or_else(|e| e.into_inner()).id;
+                    return Ok(DiscoverStartDto { operation_id: id, started: false });
+                }
+            }
+        }
         let cfg = self.cfg()?;
         let conn = self.conn()?;
-        let mut lines = Vec::new();
-        let mut records_seen = 0usize;
-        let mut accepted = 0usize;
-        let mut rejected: Vec<(String, String)> = Vec::new();
-        let mut stale = Vec::new();
-        let mut publishers_failed = 0usize;
-
-        if cfg.directory.enabled && cfg.discovery.order != "nostr-only" {
-            let scan = async {
-                let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?;
-                Ok::<_, anyhow::Error>(
-                    streambridge::directory::scan(&cfg, t, &conn, CancellationToken::new()).await,
-                )
-            };
-            match self.rt.block_on(scan) {
-                Ok(rep) => match rep.error {
-                    Some(e) => lines.push(format!("directory scan failed (retriable): {e}")),
-                    None => lines.push(format!("directory scan: {} record(s)", rep.records_scanned)),
-                },
-                Err(e) => lines.push(format!("directory scan failed (retriable): {e}")),
-            }
-        }
-
-        if cfg.nostr.enabled {
-            let fab = streambridge::nostr::fabric_transport()
-                .map_err(|e| FfiError::runtime("E_NOSTR", format!("{e}")))?;
-            match self.rt.block_on(streambridge::nostr::discover_fabric(
-                &cfg, &fab, &conn, CancellationToken::new(),
-            )) {
-                Ok(rep) => {
-                    records_seen = rep.records_seen;
-                    accepted = rep.accepted.len();
-                    rejected = rep.rejected.clone();
-                    stale = rep.stale.clone();
-                    lines.push(format!(
-                        "nostr: {} record(s) seen, {} publisher(s) accepted, {} rejected{}",
-                        rep.records_seen,
-                        rep.accepted.len(),
-                        rep.rejected.len(),
-                        if rep.shard_topology_ok { "" } else { " (topology degraded)" }
-                    ));
+        let runtime = self.new_discovery_runtime();
+        // Build the transport BEFORE spawning so a connect failure surfaces
+        // immediately to the caller (fail-fast, not a zombie operation).
+        #[cfg(feature = "live-telegram")]
+        let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?.clone();
+        #[cfg(not(feature = "live-telegram"))]
+        let t: Option<Arc<dyn mv_telegram::TelegramTransport>> = None;
+        #[cfg(feature = "live-telegram")]
+        let t: Option<Arc<dyn mv_telegram::TelegramTransport>> = Some(t);
+        *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime.clone());
+        let progress = Arc::clone(&runtime.progress);
+        let cancel = runtime.cancel.clone();
+        // rusqlite's Connection is Send but NOT Sync, so the engine cannot be
+        // a `Send` future on the multi-thread runtime (it holds &conn across
+        // awaits). Run it on a dedicated OS thread with its own single-thread
+        // runtime — a long-running background operation by design (§2).
+        std::thread::spawn(move || {
+            let local = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    p.phase = "failed".into();
+                    p.last_error = Some(format!("runtime: {e}"));
+                    p.finished = true;
+                    return;
                 }
-                Err(e) => lines.push(format!(
-                    "fabric cycle unavailable ({e}) — continuing with stored publishers"
-                )),
-            }
-        }
+            };
+            let _ = local.block_on(streambridge_discovery_engine(cfg, conn, t, progress, cancel));
+        });
+        let id = runtime.progress.lock().unwrap_or_else(|e| e.into_inner()).id;
+        Ok(DiscoverStartDto { operation_id: id, started: true })
+    }
 
-        let mut applied = 0usize;
-        match self.transport() {
-            Ok(t) => {
-                let t_dyn: Arc<dyn mv_telegram::TelegramTransport> = t;
-                let pubs = self.stored_publishers(&conn)?;
-                let (a, f) = self
-                    .rt
-                    .block_on(streambridge::sync::sync_publishers_parallel(
-                        &pubs,
-                        t_dyn,
-                        &conn,
-                        cfg.sync.max_publishers_parallel.max(1),
-                        CancellationToken::new(),
-                    ))
-                    .unwrap_or((0, pubs.len()));
-                applied = a;
-                publishers_failed = f;
-                lines.push(format!(
-                    "sync done — {a} metadata updates applied, {} publisher(s) in {:.1}s",
-                    pubs.len(),
-                    start.elapsed().as_secs_f64()
-                ));
-            }
-            Err(e) => lines.push(format!("sync skipped: {e}")),
+    /// Typed progress snapshot for a discovery operation. `operation_id = 0`
+    /// returns the most recent operation (finished or running).
+    pub fn discover_status(&self, operation_id: u64) -> FfiResult<DiscoveryProgressDto> {
+        let guard = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = guard
+            .as_ref()
+            .ok_or_else(|| FfiError::usage("E_NO_OPERATION", "no discovery operation has run"))?;
+        let prog = runtime.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if operation_id != 0 && prog.id != operation_id {
+            return Err(FfiError::usage(
+                "E_NO_OPERATION",
+                format!("unknown discovery operation {operation_id}"),
+            ));
         }
-        Ok(SyncReport {
-            phase: "done".into(),
-            lines,
-            records_seen,
-            accepted,
-            rejected,
-            publishers_failed,
-            applied_updates: applied,
-            stale,
-            duration_secs: start.elapsed().as_secs_f64(),
-        })
+        Ok(Self::discovery_progress_snapshot(&prog))
+    }
+
+    /// Requests cancellation of the active discovery operation. The engine
+    /// checks between publisher batches; the already-committed batches stay.
+    pub fn discover_cancel(&self, operation_id: u64) -> FfiResult<bool> {
+        let guard = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = guard
+            .as_ref()
+            .ok_or_else(|| FfiError::usage("E_NO_OPERATION", "no discovery operation has run"))?;
+        let id = runtime.progress.lock().unwrap_or_else(|e| e.into_inner()).id;
+        if operation_id != 0 && id != operation_id {
+            return Err(FfiError::usage(
+                "E_NO_OPERATION",
+                format!("unknown discovery operation {operation_id}"),
+            ));
+        }
+        runtime.cancel.cancel();
+        Ok(true)
+    }
+
+    /// One merged discovery cycle run to completion (CLI semantics). Uses the
+    /// SAME incremental engine; a top-level failure is now PROPAGATED
+    /// (follow-up audit §2.6) instead of being swallowed into a normal
+    /// "done" report.
+    pub fn discover_now(&self) -> FfiResult<SyncReport> {
+        let cfg = self.cfg()?;
+        let conn = self.conn()?;
+        let runtime = self.new_discovery_runtime();
+        *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime.clone());
+        #[cfg(feature = "live-telegram")]
+        let t: Option<Arc<dyn mv_telegram::TelegramTransport>> =
+            Some(self.transport()?.clone());
+        #[cfg(not(feature = "live-telegram"))]
+        let t: Option<Arc<dyn mv_telegram::TelegramTransport>> = None;
+        let report = self
+            .rt
+            .block_on(streambridge_discovery_engine(
+                cfg,
+                conn,
+                t,
+                Arc::clone(&runtime.progress),
+                runtime.cancel.clone(),
+            ))
+            .map_err(|e| FfiError::runtime("E_SYNC", format!("{e}")))?;
+        // The engine returns Ok(report) even when the run ended in a
+        // phase-failed state; a hard failure returns Err. Map a failed
+        // engine run to an error so callers cannot mistake it for success.
+        if report.phase == "failed" {
+            let detail = report
+                .lines
+                .iter()
+                .find(|l| l.contains("failed") || l.contains("error"))
+                .cloned()
+                .unwrap_or_else(|| "discovery failed".into());
+            return Err(FfiError::runtime("E_SYNC", detail));
+        }
+        Ok(report)
     }
 
     fn stored_publishers(&self, conn: &Connection) -> FfiResult<Vec<Bootstrap>> {
@@ -1264,6 +1608,43 @@ impl StreamBridgeCore {
         ];
 
         Ok(DoctorReport { checks, budgets })
+    }
+
+    // ---------- Follow-up audit §6.1: typed settings contract ----------
+
+    /// Revisioned, non-secret settings snapshot for the typed editors.
+    pub fn settings_snapshot(&self) -> FfiResult<SettingsSnapshotDto> {
+        let toml_text = self.config_get()?;
+        let values = crate::settings_contract::snapshot_values(&toml_text)
+            .map_err(|e| FfiError::config("E_CONFIG", e))?;
+        Ok(SettingsSnapshotDto {
+            revision: crate::settings_contract::read_revision(&self.data_dir),
+            values,
+        })
+    }
+
+    /// Merge a `{section.key: value}` patch (plus `revision` echo) into the
+    /// config, validate authoritatively, write atomically, return the new
+    /// snapshot. Rejects stale revisions and secret keys.
+    pub fn settings_update(&self, patch_json: &str) -> FfiResult<SettingsSnapshotDto> {
+        let current = self.config_get()?;
+        let merged = crate::settings_contract::apply_patch(&self.data_dir, &current, patch_json)
+            .map_err(|e| {
+                if e.contains("E_STALE_REVISION") {
+                    FfiError::config("E_STALE_REVISION", e)
+                } else {
+                    FfiError::config("E_PATCH", e)
+                }
+            })?;
+        let cfg: Config =
+            toml::from_str(&merged).map_err(|e| FfiError::config("E_PARSE", format!("{e}")))?;
+        cfg.validate().map_err(|e| FfiError::config("E_VALIDATE", e))?;
+        crate::settings_contract::write_config_atomic(&self.data_dir, &merged)
+            .map_err(|e| FfiError::config("E_WRITE", e))?;
+        let revision = crate::settings_contract::bump_revision(&self.data_dir);
+        let values = crate::settings_contract::snapshot_values(&merged)
+            .map_err(|e| FfiError::config("E_CONFIG", e))?;
+        Ok(SettingsSnapshotDto { revision, values })
     }
 }
 

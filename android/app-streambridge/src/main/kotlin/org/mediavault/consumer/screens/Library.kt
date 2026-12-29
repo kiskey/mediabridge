@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
+import org.mediavault.consumer.DiscoveryCoordinator
 import org.mediavault.consumer.SbLibraryViewModel
 import org.mediavault.core.SbAndroidCore
 import org.mediavault.shared.*
@@ -46,11 +47,28 @@ fun LibraryScreen(
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("sb_ui", Activity.MODE_PRIVATE) }
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    // Follow-up audit §2: observe the SHARED discovery operation. Library
+    // reloads local rows every time a publisher batch commits
+    // (catalogRevision) — new entries appear without leaving the screen.
+    val discovery by DiscoveryCoordinator.state.collectAsStateWithLifecycle()
     var selectedWideTitleId by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(core) {
+        DiscoveryCoordinator.hydrate(prefs)
         viewModel.refreshMetadataCounts(core, prefs)
         viewModel.reloadLocal(core, append = false)
+    }
+
+    LaunchedEffect(discovery.catalogRevision) {
+        if (discovery.catalogRevision > 0) {
+            viewModel.reloadLocal(core, append = false)
+        }
+    }
+
+    LaunchedEffect(discovery.publishersRevision) {
+        if (discovery.publishersRevision > 0) {
+            viewModel.refreshMetadataCounts(core, prefs)
+        }
     }
 
     // Debounced FTS search (300 ms) on local SQLite index only
@@ -98,7 +116,7 @@ fun LibraryScreen(
                         Icon(Icons.Default.Refresh, contentDescription = "Reload local library")
                     }
                     IconButton(
-                        enabled = !state.syncingUpdates,
+                        enabled = !discovery.active,
                         onClick = { viewModel.checkForUpdates(core, prefs) },
                         modifier = Modifier.testTag("library_sync_updates_button"),
                     ) {
@@ -129,11 +147,11 @@ fun LibraryScreen(
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(
-                        enabled = !state.syncingUpdates,
+                        enabled = !discovery.active,
                         onClick = { viewModel.checkForUpdates(core, prefs) },
                         modifier = Modifier.heightIn(min = 48.dp).testTag("library_check_updates_text_button"),
                     ) {
-                        Text(if (state.syncingUpdates) "Checking…" else "Check for updates")
+                        Text(if (discovery.active) "Checking…" else "Check for updates")
                     }
                 }
 
@@ -168,7 +186,7 @@ fun LibraryScreen(
                     )
                 }
 
-                if (state.loading || state.syncingUpdates) {
+                if (state.loading || discovery.active) {
                     LinearProgressIndicator(
                         Modifier
                             .fillMaxWidth()

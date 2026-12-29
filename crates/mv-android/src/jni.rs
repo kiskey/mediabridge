@@ -1256,3 +1256,93 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeHomeSnapshot
 ) -> jstring {
     sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.home_snapshot())
 }
+
+// ---- Follow-up audit §2: incremental discovery operation (StreamBridge) ----
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDiscoverStart<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.discover_start())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDiscoverStatus<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    operation_id: jlong,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.discover_status(operation_id.max(0) as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDiscoverCancel<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    operation_id: jlong,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| {
+        core.discover_cancel(operation_id.max(0) as u64).map(|_| true)
+    })
+}
+
+// ---- Follow-up audit §6.1: typed settings snapshot/patch contract ----
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeSettingsSnapshot<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.settings_snapshot())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeSettingsUpdate<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    patch_json: JString<'local>,
+) -> jstring {
+    let p = to_rs(&mut env, &patch_json);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.settings_update(&p))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeSettingsSnapshot<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.settings_snapshot())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeSettingsUpdate<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    patch_json: JString<'local>,
+) -> jstring {
+    let p = to_rs(&mut env, &patch_json);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.settings_update(&p))
+}
+
+// ---- Follow-up audit §6.1: explicit secret actions (never in patches) ----
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeAiSetKey<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    key: JString<'local>,
+) -> jstring {
+    let k = to_rs(&mut env, &key);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.ai_set_key(&k).map(|_| true))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeLanSetToken<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    token: JString<'local>,
+) -> jstring {
+    let t = to_rs(&mut env, &token);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.lan_set_token(&t).map(|_| true))
+}

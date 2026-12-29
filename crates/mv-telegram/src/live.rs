@@ -183,10 +183,11 @@ impl LiveTransport {
         }
     }
 
-    /// Review 3.0 §6.4: a REAL server-side rights test for a discovered
-    /// channel. Combines `channels.getChannels` (creator/admin/broadcast
-    /// flags) with `channels.getParticipant` (banned restrictions) for the
-    /// logged-in account. Never returns the access hash.
+    /// Review 3.0 §6.4 / follow-up audit §4.2: a REAL server-side rights test
+    /// for a discovered channel. FAIL-CLOSED: a positive `can_post` requires
+    /// explicit matching channel metadata or participant evidence; a missing
+    /// channel in the response, an RPC error or a timeout yields `unknown`
+    /// (or an error), never a permission.
     pub async fn check_can_post(&self, channel_id: i64) -> Result<ChannelRights, TelegramError> {
         let hash = self
             .channel_hashes
@@ -203,48 +204,61 @@ impl LiveTransport {
             })
             .await
             .map_err(|e| Self::map_err(&e))?;
-        let (broadcast, is_creator, is_admin) = match chats {
-            tl::enums::messages::Chats::Chats(list) => list
-                .chats
-                .iter()
-                .find_map(|c| match c {
-                    tl::enums::Chat::Channel(ch) if ch.id == channel_id => Some((
-                        ch.broadcast,
-                        ch.creator,
-                        ch.admin_rights
-                            .as_ref()
-                            .map(|r| match r {
-                                tl::enums::ChatAdminRights::Rights(rr) => rr.post_messages,
-                            })
-                            .unwrap_or(false),
-                    )),
-                    _ => None,
-                })
-                .unwrap_or((false, false, false)),
-            _ => (false, false, false),
+        // Fail closed: require an explicit matching channel object.
+        let channel_meta = match &chats {
+            tl::enums::messages::Chats::Chats(list) => list.chats.iter().find_map(|c| match c {
+                tl::enums::Chat::Channel(ch) if ch.id == channel_id => Some((ch.broadcast, ch.creator)),
+                _ => None,
+            }),
+            _ => None,
         };
-        // channels.getParticipant for the logged-in account surfaces bans.
-        let can_post = if is_creator || is_admin {
-            true
-        } else {
-            match client
-                .invoke(&tl::functions::channels::GetParticipant {
-                    channel: tl::enums::InputChannel::Channel(input),
-                    participant: tl::enums::InputPeer::PeerSelf,
-                })
-                .await
-            {
-                Ok(cp) => match cp {
-                tl::enums::channels::ChannelParticipant::Participant(p) => match p.participant {
-                    tl::enums::ChannelParticipant::Banned(b) => match &b.banned_rights {
-                        tl::enums::ChatBannedRights::Rights(rr) => !rr.send_messages,
-                    },
-                    _ => !broadcast,
-                } },
-                Err(_) => !broadcast,
+        let (broadcast, is_creator) = match channel_meta {
+            Some(m) => m,
+            None => {
+                // The response did not contain the requested channel — the
+                // check failed; never treat this as write permission.
+                return Ok(ChannelRights { accessible: false, can_post: false, unknown: true });
             }
         };
-        Ok(ChannelRights { accessible: true, can_post })
+        // Creator status is positive evidence of write permission.
+        if is_creator {
+            return Ok(ChannelRights { accessible: true, can_post: true, unknown: false });
+        }
+        // channels.getParticipant for the logged-in account: positive
+        // evidence (creator/admin) or a ban; ANY error is `unknown`, not a
+        // permission.
+        match client
+            .invoke(&tl::functions::channels::GetParticipant {
+                channel: tl::enums::InputChannel::Channel(input),
+                participant: tl::enums::InputPeer::PeerSelf,
+            })
+            .await
+        {
+            Ok(cp) => match cp {
+                tl::enums::channels::ChannelParticipant::Participant(p) => match p.participant {
+                    tl::enums::ChannelParticipant::Creator(_) => {
+                        Ok(ChannelRights { accessible: true, can_post: true, unknown: false })
+                    }
+                    tl::enums::ChannelParticipant::Admin(a) => {
+                        let post = match &a.admin_rights {
+                            tl::enums::ChatAdminRights::Rights(rr) => rr.post_messages,
+                        };
+                        Ok(ChannelRights { accessible: true, can_post: post, unknown: false })
+                    }
+                    tl::enums::ChannelParticipant::Banned(b) => {
+                        let can_post = match &b.banned_rights {
+                            tl::enums::ChatBannedRights::Rights(rr) => !rr.send_messages,
+                        };
+                        Ok(ChannelRights { accessible: true, can_post, unknown: false })
+                    }
+                    // Plain member: positive evidence for groups; subscribers
+                    // of a broadcast channel cannot post.
+                    _ => Ok(ChannelRights { accessible: true, can_post: !broadcast, unknown: false }),
+                },
+                _ => Ok(ChannelRights { accessible: false, can_post: false, unknown: true }),
+            },
+            Err(_) => Ok(ChannelRights { accessible: true, can_post: false, unknown: true }),
+        }
     }
 
     /// Sign out of the current session (TL auth.LogOut) and disconnect.

@@ -23,7 +23,13 @@ fun MvTypedSettingsSection(
     core: MvAndroidCore,
     config: String,
     busy: Boolean,
-    onSave: (String) -> Unit,
+    /**
+     * Follow-up audit §6.1: the editors emit a TYPED `{section.key: value}`
+     * patch (Rust merges/validates/atomically writes). `aiKey` (a secret)
+     * travels separately for the dedicated `aiSetKey` action — never inside
+     * the patch.
+     */
+    onCommit: (patch: org.json.JSONObject, aiKey: String?) -> Unit,
     onValidationError: (String) -> Unit,
 ) {
     // Review 3.0 §7.3: AI provider connection test (Settings → Metadata).
@@ -208,17 +214,19 @@ fun MvTypedSettingsSection(
                             return@Button
                         }
                         var updated = config
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "record_size_mib", recordMib, "publish")
-                        updated = ConfigSecretCodec.upsertTomlString(updated, "distribution_policy", policy, "publish")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "replica_count", replicas, "publish")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "upload_part_bytes", uploadPartBytes, "publish")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "upload_inflight_parts", inflightParts, "publish")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "upload_global_inflight_requests", globalInflight, "publish")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "upload_channel_inflight_requests", channelInflight, "publish")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "staging_quota_gib", stagingQuotaGib.ifBlank { "50" }, "publish")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "keep_staged_days", keepStagedDays.ifBlank { "7" }, "publish")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "verify_full_hash", verifyFullHash.toString(), "publish")
-                        onSave(updated)
+                        // §6.1: typed patch — Rust validates and writes atomically.
+                        val patch = org.json.JSONObject()
+                        patch.put("publish.record_size_mib", recordMib.toLongOrNull() ?: 1L)
+                        patch.put("publish.distribution_policy", policy)
+                        patch.put("publish.replica_count", replicas.toLongOrNull() ?: 2L)
+                        patch.put("publish.upload_part_bytes", uploadPartBytes.toLongOrNull() ?: 524288L)
+                        patch.put("publish.upload_inflight_parts", inflightParts.toLongOrNull() ?: 3L)
+                        patch.put("publish.upload_global_inflight_requests", globalInflight.toLongOrNull() ?: 16L)
+                        patch.put("publish.upload_channel_inflight_requests", channelInflight.toLongOrNull() ?: 8L)
+                        patch.put("publish.staging_quota_gib", stagingQuotaGib.ifBlank { "50" }.toLongOrNull() ?: 50L)
+                        patch.put("publish.keep_staged_days", keepStagedDays.ifBlank { "7" }.toLongOrNull() ?: 7L)
+                        patch.put("publish.verify_full_hash", verifyFullHash)
+                        onCommit(patch, null)
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("mv_save_publish_settings"),
                 ) { Text("Save upload settings") }
@@ -252,11 +260,12 @@ fun MvTypedSettingsSection(
                     enabled = !busy,
                     onClick = {
                         var updated = config
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "enabled", nostrEnabled.toString(), "nostr")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "enabled", dirEnabled.toString(), "directory")
-                        updated = ConfigSecretCodec.upsertTomlString(updated, "channel", dirChannel.trim(), "directory")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "publish_on_release", dirPublishOnRelease.toString(), "directory")
-                        onSave(updated)
+                        val patch = org.json.JSONObject()
+                        patch.put("nostr.enabled", nostrEnabled)
+                        patch.put("directory.enabled", dirEnabled)
+                        patch.put("directory.channel", dirChannel.trim())
+                        patch.put("directory.publish_on_release", dirPublishOnRelease)
+                        onCommit(patch, null)
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 ) { Text("Save discovery settings") }
@@ -374,17 +383,16 @@ fun MvTypedSettingsSection(
                             return@OutlinedButton
                         }
                         var updated = config
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "enabled", aiEnabled.toString(), "ai")
-                        updated = ConfigSecretCodec.upsertTomlString(updated, "provider", "openrouter", "ai")
-                        updated = ConfigSecretCodec.upsertTomlString(updated, "base_url", trimmedUrl, "ai")
-                        updated = ConfigSecretCodec.upsertTomlString(updated, "model", trimmedModel, "ai")
-                        updated = ConfigSecretCodec.upsertTomlString(updated, "mode", aiMode, "ai")
-                        if (trimmedKey.isNotEmpty()) {
-                            updated = ConfigSecretCodec.upsertTomlString(updated, "api_key", trimmedKey, "ai")
-                        }
-                        updated = ConfigSecretCodec.upsertTomlString(updated, "level", logLevel, "logging")
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "redact", "true", "logging")
-                        onSave(updated)
+                        val patch = org.json.JSONObject()
+                        patch.put("ai.enabled", aiEnabled)
+                        patch.put("ai.provider", "openrouter")
+                        patch.put("ai.base_url", trimmedUrl)
+                        patch.put("ai.model", trimmedModel)
+                        patch.put("ai.mode", aiMode)
+                        patch.put("logging.level", logLevel)
+                        patch.put("logging.redact", true)
+                        // §6.1: the API key is a secret — dedicated action, never the patch.
+                        onCommit(patch, trimmedKey.takeIf { it.isNotEmpty() })
                         aiApiKeyDraft = ""
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("mv_save_ai_settings"),

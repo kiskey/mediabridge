@@ -194,11 +194,15 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                     hashSaved = snap.apiHashConfigured
                 }
             }
+            // Follow-up audit §5.1: the SAFE SNAPSHOT is the authority for
+            // whether credentials are configured. Live tgStatus() is only a
+            // reachability/authorization signal — a temporary outage must
+            // never send the user back to a blank credential form.
             val status = runCatching {
                 JSONObject(ffi { core.tgStatus() })
-            }.getOrNull()
-            val isAuth = status?.optBoolean("authorized", false) == true
-            val isConfigured = status?.optBoolean("configured", false) == true
+            }
+            val isAuth = status.getOrNull()?.optBoolean("authorized", false) == true
+            val snapshotConfigured = snap != null && snap.sessionState != "not_configured"
             withContext(Dispatchers.Main) {
                 authorized = isAuth
                 when {
@@ -206,11 +210,19 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                         step = 4
                         doneLine = "Telegram connected. Your session stays on this device."
                     }
-                    isConfigured -> {
-                        doneLine = "API credentials saved" +
-                            (snap?.apiId?.takeIf { it != 0L }?.let { " (api_id $it)" } ?: "") +
-                            ". Sign in to activate the session."
+                    snapshotConfigured -> {
                         step = 1
+                        doneLine = if (status.isSuccess) {
+                            "API credentials saved" +
+                                (snap?.apiId?.takeIf { it != 0L }?.let { " (api_id $it)" } ?: "") +
+                                ". Sign in to activate the session."
+                        } else {
+                            "Credentials saved — Telegram status unavailable (network unreachable?). " +
+                                "Sign in will retry the connection; Replace API credentials is available below."
+                        }
+                    }
+                    else -> {
+                        step = 0
                     }
                 }
             }
@@ -566,16 +578,26 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                 busy = true
                 error = null
                 scope.launch(Dispatchers.IO) {
-                    runCatching { ffi { core.tgClearCredentials() } }
+                    // Follow-up audit §5.2: never claim removal unless Rust
+                    // confirms success; on failure keep the previous state.
+                    val result = runCatching { ffi { core.tgClearCredentials() } }
                     withContext(Dispatchers.Main) {
                         busy = false
-                        authorized = false
-                        apiId = ""
-                        apiHash = ""
-                        hashSaved = false
-                        replacing = false
-                        doneLine = "API credentials removed."
-                        step = 0
+                        result
+                            .onSuccess {
+                                authorized = false
+                                apiId = ""
+                                apiHash = ""
+                                hashSaved = false
+                                replacing = false
+                                doneLine = "API credentials removed."
+                                step = 0
+                            }
+                            .onFailure { e ->
+                                error = (e as? MvException) ?: MvException(
+                                    """{"domain":"mv","code":"E_REMOVE","kind":"runtime","detail":"Removing credentials failed (config write or session removal).","retriable":true}"""
+                                )
+                            }
                     }
                 }
             },

@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.mediavault.consumer.DiscoveryCoordinator
 import org.mediavault.consumer.DiscoverViewModel
 import org.mediavault.consumer.R
 import org.mediavault.consumer.StreamBridgeHelper
@@ -309,6 +310,8 @@ fun DiscoverScreen(
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("sb_ui", Activity.MODE_PRIVATE) }
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    // Follow-up audit §2: the shared, incremental discovery operation state.
+    val discovery by DiscoveryCoordinator.state.collectAsStateWithLifecycle()
     var confirmRemove by remember { mutableStateOf<Pair<String, String>?>(null) }
     val detailScope = rememberCoroutineScope()
     // Review 3.0 §7.2: Publisher Details page (Publisher Show parity).
@@ -332,8 +335,14 @@ fun DiscoverScreen(
     }
 
     LaunchedEffect(core) {
-        viewModel.hydrateSyncReport(prefs)
+        DiscoveryCoordinator.hydrate(prefs)
         viewModel.refreshPublishers(core)
+    }
+
+    // Audit §8.2: refresh publisher rows when the shared operation (or any
+    // single-publisher sync) changes them.
+    LaunchedEffect(discovery.publishersRevision) {
+        if (discovery.publishersRevision > 0) viewModel.refreshPublishers(core)
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -362,20 +371,29 @@ fun DiscoverScreen(
                 Text("Add")
             }
             Button(
-                enabled = !state.syncing,
+                // Audit §8.3: single shared operation — a second tap focuses
+                // the existing run (Rust enforces single-flight too).
+                enabled = !discovery.active && !state.syncing,
                 onClick = { viewModel.checkNow(core, prefs) },
                 modifier = Modifier.heightIn(min = 48.dp).testTag("discover_check_now_button"),
             ) {
-                Text(if (state.syncing) "Checking…" else "Check now")
+                Text(if (discovery.active) "Checking…" else "Check now")
             }
         }
-        if (state.syncing) {
+        if (discovery.active) {
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-            if (state.phaseLabel.isNotBlank()) {
+            Text(
+                DiscoveryCoordinator.phaseLabel(discovery),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            if (discovery.totalPublishers > 0) {
                 Text(
-                    state.phaseLabel,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    "${discovery.completedPublishers}/${discovery.totalPublishers} publishers • " +
+                        "${discovery.appliedUpdates} update(s) applied" +
+                        (if (discovery.publishersFailed > 0) " • ${discovery.publishersFailed} failed" else ""),
+                    style = tabularBodySmall(),
+                    modifier = Modifier.padding(horizontal = 16.dp),
                 )
             }
         }
@@ -384,7 +402,8 @@ fun DiscoverScreen(
                 InfoBanner(it, BannerTone.Ok)
             }
         }
-        state.syncReport?.let { rep ->
+        (discovery.finalReportJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+            ?: state.syncReport)?.let { rep ->
             Card(
                 Modifier
                     .fillMaxWidth()
@@ -393,17 +412,22 @@ fun DiscoverScreen(
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Last sync summary", style = MaterialTheme.typography.titleSmall)
-                    val checked = rep.optLong("publishers_checked", -1)
-                    val added = rep.optLong("entries_added", -1)
-                    val withdrawn = rep.optLong("entries_withdrawn", -1)
-                    val rejected = rep.optLong("rejected", rep.optLong("entries_rejected", -1))
-                    val stale = rep.optLong("stale", -1)
+                    // Follow-up audit §2.5: map the ACTUAL Rust SyncReport DTO:
+                    // records_seen, accepted, rejected (array of pairs),
+                    // publishers_failed, applied_updates, stale (array).
+                    val recordsSeen = rep.optInt("records_seen", 0)
+                    val acceptedN = rep.optInt("accepted", 0)
+                    val rejectedN = rep.optJSONArray("rejected")?.length() ?: 0
+                    val staleN = rep.optJSONArray("stale")?.length() ?: 0
+                    val failed = rep.optInt("publishers_failed", 0)
+                    val applied = rep.optInt("applied_updates", 0)
                     val summaryParts = buildList {
-                        if (checked >= 0) add("checked $checked")
-                        if (added >= 0) add("+$added added")
-                        if (withdrawn >= 0) add("$withdrawn withdrawn")
-                        if (rejected >= 0) add("$rejected rejected")
-                        if (stale >= 0) add("$stale stale")
+                        add("$recordsSeen record(s) seen")
+                        add("$acceptedN publisher(s) accepted")
+                        add("$applied update(s) applied")
+                        if (rejectedN > 0) add("$rejectedN rejected")
+                        if (staleN > 0) add("$staleN stale")
+                        if (failed > 0) add("$failed publisher(s) failed")
                     }
                     if (summaryParts.isNotEmpty()) {
                         Text(summaryParts.joinToString(" • "), style = tabularBodySmall())
@@ -426,6 +450,16 @@ fun DiscoverScreen(
                         viewModel.clearError()
                         viewModel.checkNow(core, prefs)
                     },
+                )
+            }
+        }
+        discovery.error?.let {
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                ErrorCard(
+                    it.headline,
+                    it.detail,
+                    it.retriable,
+                    onRetry = { viewModel.checkNow(core, prefs) },
                 )
             }
         }
@@ -460,28 +494,28 @@ fun DiscoverScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     TextButton(
-                        enabled = !state.syncing,
+                        enabled = !discovery.active && !state.syncing,
                         onClick = { loadDetail(pid) },
                         modifier = Modifier.heightIn(min = 48.dp).testTag("detail_publisher_$pid"),
                     ) {
                         Text("Details")
                     }
                     TextButton(
-                        enabled = !state.syncing,
+                        enabled = !discovery.active && !state.syncing,
                         onClick = { viewModel.syncPublisher(core, pid) },
                         modifier = Modifier.heightIn(min = 48.dp).testTag("sync_publisher_$pid"),
                     ) {
                         Text("Sync now")
                     }
                     TextButton(
-                        enabled = !state.syncing,
+                        enabled = !discovery.active && !state.syncing,
                         onClick = { viewModel.verifyPublisher(core, pid) },
                         modifier = Modifier.heightIn(min = 48.dp).testTag("verify_publisher_$pid"),
                     ) {
                         Text("Verify signature")
                     }
                     TextButton(
-                        enabled = !state.syncing,
+                        enabled = !discovery.active && !state.syncing,
                         onClick = { confirmRemove = pid to name },
                         modifier = Modifier.heightIn(min = 48.dp).testTag("remove_publisher_$pid"),
                     ) {

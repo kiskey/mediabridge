@@ -436,17 +436,28 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                 confirmRemoveCredentials = false
                 busy = true
                 error = null
+                infoLine = null
                 scope.launch(Dispatchers.IO) {
-                    runCatching { ffi { core.tgClearCredentials() } }
+                    // Follow-up audit §5.2: only clear local state and report
+                    // success AFTER Rust confirms the removal succeeded.
+                    val result = runCatching { ffi { core.tgClearCredentials() } }
                     withContext(Dispatchers.Main) {
                         busy = false
-                        apiId = ""
-                        apiHash = ""
-                        hashSaved = false
-                        replacing = false
-                        infoLine = "API credentials removed."
-                        limitsLine = null
-                        step = 0
+                        result
+                            .onSuccess {
+                                apiId = ""
+                                apiHash = ""
+                                hashSaved = false
+                                replacing = false
+                                infoLine = "API credentials removed."
+                                limitsLine = null
+                                step = 0
+                            }
+                            .onFailure { e ->
+                                error = (e as? MvException) ?: MvException(
+                                    """{"domain":"mv","code":"E_REMOVE","kind":"runtime","detail":"Removing credentials failed (config write or session removal).","retriable":true}"""
+                                )
+                            }
                     }
                 }
             },

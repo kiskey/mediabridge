@@ -27,7 +27,13 @@ fun SbTypedSettingsEditor(
     revealSensitive: Boolean,
     busy: Boolean,
     onError: (MvException) -> Unit,
-    onSave: (String) -> Unit,
+    /**
+     * Follow-up audit §6.1: the editor now emits a TYPED `{section.key: value}`
+     * patch handled by Rust (`settings_update`, validated + atomic write).
+     * `lanToken` (a secret) travels separately for the dedicated
+     * `lanSetToken` action — never inside the patch.
+     */
+    onCommit: (patch: org.json.JSONObject, lanToken: String?) -> Unit,
 ) {
     WindowSecureEffect(enabled = true)
 
@@ -297,36 +303,27 @@ fun SbTypedSettingsEditor(
                         )
                         return@Button
                     }
-                    var updated = configToml
-                    updated = ConfigSecretCodec.upsertTomlScalar(updated, "part_bytes", pb.toString(), section = "download")
-                    updated = ConfigSecretCodec.upsertTomlScalar(updated, "workers", wk.toString(), section = "download")
-                    timeoutSec.toLongOrNull()?.let {
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "timeout_seconds", it.toString(), section = "download")
-                    }
-                    updated = ConfigSecretCodec.upsertTomlScalar(updated, "port", pt.toString(), section = "network")
-                    updated = ConfigSecretCodec.upsertTomlString(updated, "advertise_host", advertiseHost.trim(), section = "network")
-                    updated = ConfigSecretCodec.upsertTomlScalar(updated, "lan", lanEnabled.toString(), section = "network")
-                    if (lanToken.isNotBlank()) {
-                        updated = ConfigSecretCodec.upsertTomlString(updated, "lan_token", lanToken.trim(), section = "network")
-                    }
-                    updated = ConfigSecretCodec.upsertTomlScalar(updated, "target_buffer_bytes", buf.toString(), section = "playback")
-                    sessionTtlHours.toLongOrNull()?.let {
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "session_ttl_hours", it.toString(), section = "playback")
-                    }
-                    updated = ConfigSecretCodec.upsertTomlScalar(updated, "disk_enabled", diskEnabled.toString(), section = "cache")
-                    diskMib.toLongOrNull()?.let {
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "disk_mib", it.toString(), section = "cache")
-                    }
-                    memoryMib.toLongOrNull()?.let {
-                        updated = ConfigSecretCodec.upsertTomlScalar(updated, "memory_mib", it.toString(), section = "cache")
-                    }
-                    updated = ConfigSecretCodec.upsertTomlString(updated, "order", discoveryOrder, section = "discovery")
-                    updated = ConfigSecretCodec.upsertTomlString(updated, "accept_publishers", acceptPublishers, section = "discovery")
-                    updated = ConfigSecretCodec.upsertTomlScalar(updated, "enabled", nostrEnabled.toString(), section = "nostr")
-                    updated = ConfigSecretCodec.upsertTomlScalar(updated, "enabled", directoryEnabled.toString(), section = "directory")
-                    updated = ConfigSecretCodec.upsertTomlString(updated, "channel", directoryChannel.trim(), section = "directory")
-                    updated = ConfigSecretCodec.upsertTomlScalar(updated, "eager_manifests", eagerManifests.toString(), section = "sync")
-                    onSave(updated)
+                    // §6.1: typed patch — Rust merges, validates, persists atomically.
+                    val patch = org.json.JSONObject()
+                    patch.put("download.part_bytes", pb)
+                    patch.put("download.workers", wk)
+                    timeoutSec.toLongOrNull()?.let { patch.put("download.timeout_seconds", it) }
+                    patch.put("network.port", pt)
+                    patch.put("network.advertise_host", advertiseHost.trim())
+                    patch.put("network.lan", lanEnabled)
+                    patch.put("playback.target_buffer_bytes", buf)
+                    sessionTtlHours.toLongOrNull()?.let { patch.put("playback.session_ttl_hours", it) }
+                    patch.put("cache.disk_enabled", diskEnabled)
+                    diskMib.toLongOrNull()?.let { patch.put("cache.disk_mib", it) }
+                    memoryMib.toLongOrNull()?.let { patch.put("cache.memory_mib", it) }
+                    patch.put("discovery.order", discoveryOrder)
+                    patch.put("discovery.accept_publishers", acceptPublishers)
+                    patch.put("nostr.enabled", nostrEnabled)
+                    patch.put("directory.enabled", directoryEnabled)
+                    patch.put("directory.channel", directoryChannel.trim())
+                    patch.put("sync.eager_manifests", eagerManifests)
+                    // Secret travels via the dedicated action, never the patch.
+                    onCommit(patch, lanToken.trim().takeIf { it.isNotBlank() })
                 },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("sb_cfg_save_keys"),
             ) {

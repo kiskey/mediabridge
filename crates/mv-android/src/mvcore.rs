@@ -6,6 +6,7 @@
 //! handles + a runtime + the live transport + cancellation tokens.
 
 use crate::error::{map_anyhow, FfiError, FfiResult};
+use crate::settings_contract::SettingsSnapshotDto;
 use crate::types::*;
 use mediavault::config::DEFAULT_CONFIG;
 use mediavault::pipeline;
@@ -121,6 +122,55 @@ fn identity_info(id: &PublisherIdentity) -> IdentityInfo {
         fingerprint: id.fingerprint(),
         key_history: id.key_history.len(),
     }
+}
+
+/// Follow-up audit §4.4: stable channel identity for permission records.
+/// By-id channels use `#<tg_channel_id>`; invite/reference channels use the
+/// label (their Telegram identity is the mutable invite reference, which the
+/// add path invalidates on change).
+pub(crate) fn channel_access_key(tg_channel_id: Option<i64>, label: &str) -> String {
+    match tg_channel_id.filter(|v| *v != 0) {
+        Some(id) => format!("#{id}"),
+        None => format!("L:{label}"),
+    }
+}
+
+pub(crate) fn ensure_channel_access_table(conn: &Connection) -> FfiResult<()> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS channel_access(
+            ch_key TEXT PRIMARY KEY,
+            state TEXT NOT NULL,
+            checked_at TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '')",
+        [],
+    )?;
+    // legacy layout (label-keyed, v3.0) → migrate into the keyed layout
+    let legacy: Vec<(String, i64, i64, String)> = conn
+        .prepare("SELECT label, accessible, can_post, checked_at FROM channel_access WHERE ch_key IS NULL AND state IS NULL")
+        .ok()
+        .and_then(|mut st| {
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .ok()
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>().ok())
+        })
+        .unwrap_or_default();
+    if !legacy.is_empty() {
+        for (label, accessible, can_post, at) in legacy {
+            let state = if accessible != 0 && can_post != 0 {
+                "can_post"
+            } else if accessible != 0 {
+                "read_only"
+            } else {
+                "failed"
+            };
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES (?1,?2,?3,'migrated')",
+                rusqlite::params![format!("L:{label}"), state, at],
+            );
+        }
+        let _ = conn.execute("DELETE FROM channel_access WHERE ch_key IS NULL AND state IS NULL", []);
+    }
+    Ok(())
 }
 
 /// RFC 3339 / ISO-8601 UTC timestamp for rights-check bookkeeping (§6.4).
@@ -600,10 +650,19 @@ impl MediaVaultCore {
             .or_else(|| title.map(|t| t.trim().to_string()))
             .unwrap_or_else(|| format!("ch-{tg_channel_id}"));
         let conn = self.conn()?;
+        ensure_channel_access_table(&conn)?;
         conn.execute(
             "INSERT INTO channel(label, kind, invite_hash, tg_channel_id, verified) VALUES (?1,?2,'',?3,0)
-             ON CONFLICT(label) DO UPDATE SET invite_hash=excluded.invite_hash, kind=excluded.kind, tg_channel_id=excluded.tg_channel_id",
+             ON CONFLICT(label) DO UPDATE SET
+                invite_hash=excluded.invite_hash, kind=excluded.kind,
+                tg_channel_id=excluded.tg_channel_id, verified=0",
             rusqlite::params![label, kind, tg_channel_id],
+        )?;
+        // Follow-up audit §4.4: the destination's Telegram identity or role may
+        // have changed — drop any stale permission record for the old identity.
+        conn.execute(
+            "DELETE FROM channel_access WHERE ch_key=?1 OR ch_key=?2",
+            rusqlite::params![format!("L:{label}"), format!("#{tg_channel_id}")],
         )?;
         Ok(ChannelInfo {
             label,
@@ -616,12 +675,15 @@ impl MediaVaultCore {
         })
     }
 
-    /// Review 3.0 §6.4: a REAL server-side write-permission check for a
-    /// configured destination. Persists the outcome so `channel_list` can
-    /// report `access_state` / `checked_at` distinctly from local selection.
+    /// Review 3.0 §6.4 / follow-up audit §4: a REAL server-side
+    /// write-permission check for a configured destination. Fail-closed:
+    /// `state == "can_post"` requires positive server-side evidence, and it is
+    /// the ONLY path (from Android) that marks a destination publish-eligible
+    /// (`verified=1`); a `read_only` or `failed` result clears eligibility.
     #[cfg(feature = "live-telegram")]
     pub fn channel_check_access(&self, label: &str) -> FfiResult<ChannelAccessDto> {
         let conn = self.conn()?;
+        ensure_channel_access_table(&conn)?;
         let (invite_hash, tg_channel_id): (Option<String>, Option<i64>) = conn
             .query_row(
                 "SELECT invite_hash, tg_channel_id FROM channel WHERE label=?1",
@@ -629,40 +691,58 @@ impl MediaVaultCore {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|_| FfiError::usage("E_NO_CHANNEL", format!("no channel named '{label}'")))?;
+        let key = channel_access_key(tg_channel_id, label);
         let t = self.transport()?;
-        let rights = if let Some(id) = tg_channel_id.filter(|v| *v != 0) {
-            self.rt
-                .block_on(async {
+        let checked_at = iso8601_now();
+        // The transport call itself may fail (network, resolution, rights
+        // evidence missing). That is a FAILED check — persisted and reported
+        // as such, never as success.
+        let outcome: std::result::Result<mv_telegram::ChannelRights, mv_telegram::TelegramError> =
+            if let Some(id) = tg_channel_id.filter(|v| *v != 0) {
+                self.rt.block_on(async {
                     if t.learn_channel_hash(id).await? {
                         t.check_can_post(id).await
                     } else {
                         Err(mv_telegram::TelegramError::ChannelAccessDenied)
                     }
                 })
-                .map_err(FfiError::from)?
-        } else {
-            let invite = invite_hash.unwrap_or_default();
-            let ch = self.rt.block_on(t.resolve_or_join_channel(&invite)).map_err(FfiError::from)?;
-            self.rt
-                .block_on(t.check_can_post(ch.channel_id))
-                .map_err(FfiError::from)?
+            } else {
+                let invite = invite_hash.clone().unwrap_or_default();
+                match self.rt.block_on(t.resolve_or_join_channel(&invite)) {
+                    Ok(ch) => self.rt.block_on(t.check_can_post(ch.channel_id)),
+                    Err(e) => Err(e),
+                }
+            };
+        let (state, accessible, can_post, detail) = match outcome {
+            Ok(rights) => {
+                if rights.unknown {
+                    ("failed".to_string(), false, false, "check could not be completed (network/RPC); permission unknown".to_string())
+                } else if rights.can_post {
+                    ("can_post".to_string(), true, true, "server confirmed write permission".to_string())
+                } else {
+                    ("read_only".to_string(), true, false, "resolved, but this account cannot post".to_string())
+                }
+            }
+            Err(e) => ("failed".to_string(), false, false, format!("{e}")),
         };
-        let checked_at = iso8601_now();
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS channel_access(
-                label TEXT PRIMARY KEY, accessible INTEGER NOT NULL, can_post INTEGER NOT NULL, checked_at TEXT NOT NULL)",
-            [],
+            "INSERT INTO channel_access(ch_key, state, checked_at, detail) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(ch_key) DO UPDATE SET state=excluded.state, checked_at=excluded.checked_at, detail=excluded.detail",
+            rusqlite::params![key, state, checked_at, detail],
         )?;
+        // Follow-up audit §4.3: only a POSITIVE rights check converges with
+        // publish eligibility; read_only/failed remove it.
         conn.execute(
-            "INSERT INTO channel_access(label, accessible, can_post, checked_at) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(label) DO UPDATE SET accessible=excluded.accessible, can_post=excluded.can_post, checked_at=excluded.checked_at",
-            rusqlite::params![label, rights.accessible as i64, rights.can_post as i64, checked_at],
+            "UPDATE channel SET verified=?2 WHERE label=?1",
+            rusqlite::params![label, (state == "can_post") as i64],
         )?;
         Ok(ChannelAccessDto {
             label: label.to_string(),
-            accessible: rights.accessible,
-            can_post: rights.can_post,
+            accessible,
+            can_post,
             checked_at,
+            state,
+            detail,
         })
     }
 
@@ -675,6 +755,16 @@ impl MediaVaultCore {
     #[cfg(feature = "live-telegram")]
     pub fn ai_config_test(&self) -> FfiResult<AiTestResultDto> {
         self.ai_config_test_impl()
+    }
+
+    /// Follow-up audit §6.1: EXPLICIT secret action for the AI provider key —
+    /// secrets are never part of the generic settings patch. Blank clears.
+    pub fn ai_set_key(&self, key: &str) -> FfiResult<()> {
+        let mut cfg = self.cfg()?;
+        cfg.ai.api_key = key.trim().to_string();
+        let txt =
+            toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
+        self.config_save(&txt)
     }
 
     #[cfg(not(feature = "live-telegram"))]
@@ -745,10 +835,18 @@ impl MediaVaultCore {
                 ),
             });
         let conn = self.conn()?;
+        ensure_channel_access_table(&conn)?;
         conn.execute(
             "INSERT INTO channel(label, kind, invite_hash, tg_channel_id, verified) VALUES (?1,?2,?3,?4,0)
-             ON CONFLICT(label) DO UPDATE SET invite_hash=excluded.invite_hash, kind=excluded.kind, tg_channel_id=excluded.tg_channel_id",
+             ON CONFLICT(label) DO UPDATE SET invite_hash=excluded.invite_hash, kind=excluded.kind,
+                tg_channel_id=excluded.tg_channel_id, verified=0",
             rusqlite::params![label, kind, stored, by_id],
+        )?;
+        // Follow-up audit §4.4: a changed reference/identity must not inherit
+        // a stale permission record or local approval.
+        conn.execute(
+            "DELETE FROM channel_access WHERE ch_key=?1 OR ch_key=?2",
+            rusqlite::params![format!("L:{label}"), channel_access_key(by_id, &label)],
         )?;
         Ok(ChannelInfo {
             label,
@@ -763,15 +861,13 @@ impl MediaVaultCore {
 
     pub fn channel_list(&self) -> FfiResult<Vec<ChannelInfo>> {
         let conn = self.conn()?;
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS channel_access(
-                label TEXT PRIMARY KEY, accessible INTEGER NOT NULL, can_post INTEGER NOT NULL, checked_at TEXT NOT NULL)",
-            [],
-        )?;
+        ensure_channel_access_table(&conn)?;
         let mut st = conn.prepare(
-            "SELECT c.label, c.kind, c.invite_hash, c.tg_channel_id, c.verified, \
-                    COALESCE(a.accessible, -1), a.checked_at \
-             FROM channel c LEFT JOIN channel_access a ON a.label = c.label ORDER BY c.label",
+            "SELECT c.label, c.kind, c.invite_hash, c.tg_channel_id, c.verified, a.state, a.checked_at \
+             FROM channel c LEFT JOIN channel_access a \
+               ON a.ch_key = CASE WHEN c.tg_channel_id IS NOT NULL AND c.tg_channel_id != 0 \
+                                  THEN '#' || c.tg_channel_id ELSE 'L:' || c.label END \
+             ORDER BY c.label",
         )?;
         let rows = st
             .query_map([], |r| {
@@ -780,7 +876,7 @@ impl MediaVaultCore {
                 let invite: Option<String> = r.get(2)?;
                 let id: Option<i64> = r.get(3)?;
                 let verified: i64 = r.get(4)?;
-                let accessible: i64 = r.get(5)?;
+                let state: Option<String> = r.get(5)?;
                 let checked_at: Option<String> = r.get(6)?;
                 let vis = if invite
                     .as_deref()
@@ -797,12 +893,14 @@ impl MediaVaultCore {
                     .filter(|s| !s.is_empty())
                     .or_else(|| id.map(|v| format!("#{v}")))
                     .unwrap_or_default();
-                // §6.4 state vocabulary: "" (never checked), "read_only",
-                // "can_post" (accessible implied by can_post).
-                let access_state = match accessible {
-                    -1 => String::new(),
-                    0 => "needs_attention".to_string(),
-                    _ => "can_post".to_string(),
+                // Follow-up audit §4.1: map the ACTUAL persisted state:
+                // "" not checked | can_post | read_only | needs_attention
+                // (a failed check is never a permission).
+                let access_state = match state.as_deref() {
+                    None | Some("") => String::new(),
+                    Some("can_post") => "can_post".to_string(),
+                    Some("read_only") => "read_only".to_string(),
+                    _ => "needs_attention".to_string(),
                 };
                 Ok(ChannelInfo {
                     label,
@@ -818,6 +916,11 @@ impl MediaVaultCore {
         Ok(rows)
     }
 
+    /// CLI-parity local confirmation. NOTE (follow-up audit §4.3): this is a
+    /// LOCAL operator confirmation used by the CLI workflow. The Android UI
+    /// deliberately does NOT expose it — from Android, `verified` can only be
+    /// set by a POSITIVE `channel_check_access` result, so a local action can
+    /// never bypass remote permission validation.
     pub fn channel_verify(&self, label: &str) -> FfiResult<()> {
         let conn = self.conn()?;
         let n = conn.execute("UPDATE channel SET verified=1 WHERE label=?1", [label])?;
@@ -829,6 +932,16 @@ impl MediaVaultCore {
 
     pub fn channel_remove(&self, label: &str) -> FfiResult<()> {
         let conn = self.conn()?;
+        ensure_channel_access_table(&conn)?;
+        // Follow-up audit §4.4: remove permission records for BOTH identities
+        // of this label so a later re-add cannot inherit stale rights.
+        let tg_channel_id: Option<i64> = conn
+            .query_row("SELECT tg_channel_id FROM channel WHERE label=?1", [label], |r| r.get(0))
+            .unwrap_or(None);
+        conn.execute(
+            "DELETE FROM channel_access WHERE ch_key=?1 OR ch_key=?2",
+            rusqlite::params![format!("L:{label}"), channel_access_key(tg_channel_id, label)],
+        )?;
         let n = conn.execute("DELETE FROM channel WHERE label=?1", [label])?;
         if n == 0 {
             return Err(FfiError::usage("E_NO_CHANNEL", format!("no channel named '{label}'")));
@@ -1536,6 +1649,43 @@ impl MediaVaultCore {
     pub fn doctor(&self) -> FfiResult<DoctorReport> {
         Ok(mv_doctor(&self.data_dir, &self.conn()?, &self.cfg()?))
     }
+
+    // ---------- Follow-up audit §6.1: typed settings contract ----------
+
+    /// Revisioned, non-secret settings snapshot for the typed editors.
+    pub fn settings_snapshot(&self) -> FfiResult<SettingsSnapshotDto> {
+        let toml_text = self.config_get()?;
+        let values = crate::settings_contract::snapshot_values(&toml_text)
+            .map_err(|e| FfiError::config("E_CONFIG", e))?;
+        Ok(SettingsSnapshotDto {
+            revision: crate::settings_contract::read_revision(&self.data_dir),
+            values,
+        })
+    }
+
+    /// Merge a `{section.key: value}` patch (plus `revision` echo) into the
+    /// config, validate authoritatively, write atomically, return the new
+    /// snapshot. Rejects stale revisions and secret keys.
+    pub fn settings_update(&self, patch_json: &str) -> FfiResult<SettingsSnapshotDto> {
+        let current = self.config_get()?;
+        let merged = crate::settings_contract::apply_patch(&self.data_dir, &current, patch_json)
+            .map_err(|e| {
+                if e.contains("E_STALE_REVISION") {
+                    FfiError::config("E_STALE_REVISION", e)
+                } else {
+                    FfiError::config("E_PATCH", e)
+                }
+            })?;
+        let cfg: Config =
+            toml::from_str(&merged).map_err(|e| FfiError::config("E_PARSE", format!("{e}")))?;
+        cfg.validate().map_err(|e| FfiError::config("E_VALIDATE", e))?;
+        crate::settings_contract::write_config_atomic(&self.data_dir, &merged)
+            .map_err(|e| FfiError::config("E_WRITE", e))?;
+        let revision = crate::settings_contract::bump_revision(&self.data_dir);
+        let values = crate::settings_contract::snapshot_values(&merged)
+            .map_err(|e| FfiError::config("E_CONFIG", e))?;
+        Ok(SettingsSnapshotDto { revision, values })
+    }
 }
 
 /// Doctor checks shared with StreamBridgeCore (gap L5).
@@ -1640,3 +1790,8 @@ pub(crate) fn effective_release_id(raw_rid: &str, object_id: &str) -> String {
     String::new()
 }
 
+
+/// Public re-export for sibling modules (sbcore discovery persistence).
+pub(crate) fn iso8601_now_pub() -> String {
+    iso8601_now()
+}
