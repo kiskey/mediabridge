@@ -35,9 +35,15 @@ pub struct StreamBridgeCore {
 }
 
 pub(crate) fn open_db(path: &Path) -> FfiResult<Connection> {
-    let conn = mv_store::open(path).map_err(|e| FfiError::runtime("E_DB", format!("{e}")))?;
-    mv_store::migrate(&conn, "streambridge")
-        .map_err(|e| FfiError::runtime("E_DB", format!("migrate: {e}")))?;
+    let conn = mv_store::open(path)
+        .map_err(|e| FfiError::runtime("E_DB", format!("open {}: {e}", path.display())))?;
+    if let Err(e) = mv_store::migrate(&conn, "streambridge") {
+        let (ver, fts5) = crate::mvcore::sqlite_diag(&conn);
+        return Err(FfiError::runtime(
+            "E_DB",
+            format!("migrate {} (sqlite={ver}, fts5={fts5}): {e}", path.display()),
+        ));
+    }
     Ok(conn)
 }
 
@@ -139,11 +145,11 @@ impl StreamBridgeCore {
 
     #[cfg(feature = "live-telegram")]
     fn transport(&self) -> FfiResult<Arc<mv_telegram::LiveTransport>> {
-        if let Some(t) = self.transport.lock().unwrap().as_ref() {
+        if let Some(t) = self.transport.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(t.clone());
         }
-        let _connect_guard = self.transport_connect_lock.lock().unwrap();
-        if let Some(t) = self.transport.lock().unwrap().as_ref() {
+        let _connect_guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = self.transport.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(t.clone());
         }
         let cfg = self.cfg()?;
@@ -162,7 +168,7 @@ impl StreamBridgeCore {
         self.rt.block_on(t.connect()).map_err(FfiError::from)?;
         crate::mark_libsql_initialized_first();
         let arc = Arc::new(t);
-        *self.transport.lock().unwrap() = Some(arc.clone());
+        *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = Some(arc.clone());
         Ok(arc)
     }
 
@@ -237,7 +243,7 @@ impl StreamBridgeCore {
     pub fn tg_logout(&self) -> FfiResult<()> {
         #[cfg(feature = "live-telegram")]
         {
-            let taken = self.transport.lock().unwrap().take();
+            let taken = self.transport.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(t) = taken {
                 self.rt.block_on(t.logout()).map_err(FfiError::from)?;
             }
@@ -441,7 +447,7 @@ impl StreamBridgeCore {
     // ---------- BridgeCore access (lazy; transport-first ordering) ----------
 
     fn bridge(&self) -> FfiResult<Arc<BridgeCore>> {
-        if let Some(c) = self.bridge.lock().unwrap().as_ref() {
+        if let Some(c) = self.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(c.clone());
         }
         let cfg = self.cfg()?;
@@ -458,7 +464,7 @@ impl StreamBridgeCore {
             BridgeCore::new(cfg.clone(), self.data_dir.join("streambridge.db"))
                 .map_err(FfiError::from)?,
         );
-        let mut guard = self.bridge.lock().unwrap();
+        let mut guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.as_ref() {
             return Ok(existing.clone());
         }
@@ -471,7 +477,7 @@ impl StreamBridgeCore {
     /// serve_start — acquires BridgeCore BEFORE locking `self.serve` so
     /// `serve_status()` never blocks during transport init (B-6).
     pub fn serve_start(&self, port_override: Option<u16>) -> FfiResult<ServeStatus> {
-        if let Some(h) = self.serve.lock().unwrap().as_ref() {
+        if let Some(h) = self.serve.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(self.serve_status_inner(h));
         }
         let cfg = self.cfg()?;
@@ -490,7 +496,7 @@ impl StreamBridgeCore {
             .block_on(tokio::net::TcpListener::bind(&bind_addr))
             .map_err(|e| FfiError::runtime("E_BIND", format!("bind {bind_addr}: {e}")))?;
 
-        let mut guard = self.serve.lock().unwrap();
+        let mut guard = self.serve.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(h) = guard.as_ref() {
             return Ok(self.serve_status_inner(h));
         }
@@ -509,9 +515,9 @@ impl StreamBridgeCore {
     }
 
     pub fn serve_stop(&self) -> FfiResult<()> {
-        if let Some(h) = self.serve.lock().unwrap().take() {
+        if let Some(h) = self.serve.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.shutdown.cancel();
-            *self.bridge.lock().unwrap() = None;
+            *self.bridge.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         Ok(())
     }
@@ -533,7 +539,7 @@ impl StreamBridgeCore {
     }
 
     pub fn serve_status(&self) -> ServeStatus {
-        match self.serve.lock().unwrap().as_ref() {
+        match self.serve.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(h) => self.serve_status_inner(h),
             None => {
                 let cfg = self.cfg().ok();
@@ -761,7 +767,7 @@ impl StreamBridgeCore {
         let active_port = self
             .serve
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|h| h.port)
             .unwrap_or(cfg.network.port);
@@ -842,13 +848,13 @@ impl StreamBridgeCore {
         }
         // Evict in-memory engine LRU (zeroizing DEKs and record caches) and
         // sessions even if the HTTP server holds an Arc<BridgeCore>.
-        let server_running = self.serve.lock().unwrap().is_some();
-        if let Some(core) = self.bridge.lock().unwrap().as_ref() {
-            core.engines.lock().unwrap().clear();
-            core.sessions.lock().unwrap().clear();
+        let server_running = self.serve.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if let Some(core) = self.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            core.engines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            core.sessions.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if !server_running {
-            *self.bridge.lock().unwrap() = None;
+            *self.bridge.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         Ok(())
     }
@@ -890,6 +896,12 @@ impl StreamBridgeCore {
             detail: if kat { "ok".into() } else { "FAIL".into() },
         });
         let conn = self.conn()?;
+        let (sqlite_ver, fts5_opt) = crate::mvcore::sqlite_diag(&conn);
+        checks.push(DoctorCheck {
+            name: "sqlite engine".into(),
+            ok: sqlite_ver != "unknown",
+            detail: format!("sqlite={sqlite_ver}, fts5={fts5_opt}"),
+        });
         let fts = mv_store::fts_self_check(&conn).unwrap_or(false);
         checks.push(DoctorCheck { name: "FTS5".into(), ok: fts, detail: if fts { "ok".into() } else { "FAIL".into() } });
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM publisher", [], |r| r.get(0)).unwrap_or(0);

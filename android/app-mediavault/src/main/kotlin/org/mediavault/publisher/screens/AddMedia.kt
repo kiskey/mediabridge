@@ -262,11 +262,12 @@ fun AddMediaScreen(
                     enabled = !busy,
                     modifier = Modifier.heightIn(min = 48.dp).testTag("stage_and_publish_button"),
                     onClick = {
+                        val path = pickedPath ?: return@Button
                         busy = true
                         error = null
                         scope.launch(Dispatchers.IO) {
                             try {
-                                val raw = ffi { core.stageAdd(pickedPath!!, buildEditedMeta()) }
+                                val raw = ffi { core.stageAdd(path, buildEditedMeta()) }
                                 val dto = JSONObject(raw)
                                 withContext(Dispatchers.Main) {
                                     busy = false
@@ -282,11 +283,12 @@ fun AddMediaScreen(
                     enabled = !busy,
                     modifier = Modifier.heightIn(min = 48.dp).testTag("prepare_only_button"),
                     onClick = {
+                        val path = pickedPath ?: return@Button
                         busy = true
                         error = null
                         scope.launch(Dispatchers.IO) {
                             try {
-                                ffi { core.stageAdd(pickedPath!!, buildEditedMeta()) }
+                                ffi { core.stageAdd(path, buildEditedMeta()) }
                                 withContext(Dispatchers.Main) { busy = false; onStaged() }
                             } catch (e: MvException) {
                                 withContext(Dispatchers.Main) { busy = false; error = e }

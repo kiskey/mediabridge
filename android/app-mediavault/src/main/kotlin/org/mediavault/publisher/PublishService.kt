@@ -31,7 +31,12 @@ class PublishService : Service() {
         val total = intent?.getLongExtra(EXTRA_BYTES_TOTAL, -1L) ?: -1L
         val statusText = intent?.getStringExtra(EXTRA_STATUS) ?: "Encrypting and uploading…"
         val notification = buildNotification(this, release, statusText, done, total, ongoing = true)
-        startForeground(NOTIFICATION_ID, notification)
+        val started = runCatching {
+            startForeground(NOTIFICATION_ID, notification)
+        }.isSuccess
+        if (!started) {
+            stopSelf()
+        }
         return START_NOT_STICKY
     }
 
@@ -60,7 +65,7 @@ class PublishService : Service() {
         }
 
         private fun jobPendingIntent(ctx: Context, releaseId: String): PendingIntent {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("mediavault://job/$releaseId")).apply {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("mediavault://job/${Uri.encode(releaseId)}")).apply {
                 setPackage(ctx.packageName)
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
@@ -100,7 +105,9 @@ class PublishService : Service() {
 
         fun start(ctx: Context, releaseId: String) {
             val i = Intent(ctx, PublishService::class.java).putExtra(EXTRA_RELEASE, releaseId)
-            ContextCompat.startForegroundService(ctx, i)
+            runCatching {
+                ContextCompat.startForegroundService(ctx, i)
+            }
         }
 
         fun updateProgress(ctx: Context, releaseId: String, text: String, done: Long, total: Long) {

@@ -360,21 +360,33 @@ fun DiagnosticsScreen(core: SbAndroidCore) {
                         modifier = Modifier.padding(top = 12.dp),
                     )
                 }
-                items(count = budgets.length(), key = { i -> "bgt_${i}_${budgets.getJSONObject(i).optString("name")}" }) { i ->
+                items(count = budgets.length(), key = { i ->
                     val b = budgets.getJSONObject(i)
-                    val ok = b.optBoolean("ok", true)
-                    val measured = b.optString("measured").ifBlank { b.optString("value", "—") }
-                    val limit = b.optString("limit").ifBlank { b.optString("budget", "—") }
-                    val statusLabel = b.optString("status").ifBlank { if (ok) "ok" else "OVER" }
+                    "bgt_${i}_${b.optString("label").ifBlank { b.optString("name") }}"
+                }) { i ->
+                    val b = budgets.getJSONObject(i)
+                    val title = b.optString("label").ifBlank { b.optString("name") }
+                    val subtitle = b.optString("value").ifBlank {
+                        val measured = b.optString("measured", "—")
+                        val limit = b.optString("limit").ifBlank { b.optString("budget", "—") }
+                        "measured $measured • budget $limit"
+                    }
+                    val hasStatus = b.has("status") || b.has("ok")
+                    val statusLabel = if (hasStatus) {
+                        val ok = b.optBoolean("ok", true)
+                        b.optString("status").ifBlank { if (ok) "ok" else "OVER" }
+                    } else {
+                        null
+                    }
                     ListRow(
-                        title = b.optString("name"),
-                        subtitle = "measured $measured • budget $limit",
+                        title = title,
+                        subtitle = subtitle,
                         chip = statusLabel,
-                        chipColor = when (statusLabel.lowercase()) {
+                        chipColor = when (statusLabel?.lowercase()) {
                             "ok", "pass" -> MvColors.StatusOk
                             "warn", "near" -> MvColors.StatusWarn
-                            "n/a", "unmeasured" -> MvColors.StatusNeutral
-                            else -> if (ok) MvColors.StatusOk else MvColors.StatusFail
+                            "n/a", "unmeasured", null -> MvColors.StatusNeutral
+                            else -> if (b.optBoolean("ok", true)) MvColors.StatusOk else MvColors.StatusFail
                         },
                     )
                     HorizontalDivider()

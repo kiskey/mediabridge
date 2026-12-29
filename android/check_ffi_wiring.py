@@ -64,7 +64,9 @@ def check_app_calls(src_dir: Path, allowed: set, label: str, errors: list):
 
 
 def check_jni_exports(mv_ext: set, sb_ext: set, jni_text: str, errors: list):
-    export_re = re.compile(r"fn\s+Java_org_mediavault_core_(MvAndroidCore|SbAndroidCore)_(\w+)\s*\(")
+    export_re = re.compile(
+        r"fn\s+Java_org_mediavault_core_(MvAndroidCore|SbAndroidCore)_(\w+)\s*(?:<[^>]+>)?\s*\("
+    )
     found = {"MvAndroidCore": set(), "SbAndroidCore": set()}
     for cls, fn_name in export_re.findall(jni_text):
         found[cls].add(fn_name)
@@ -137,7 +139,54 @@ def main() -> int:
         if snippet.count("read_byte_array(") > 1:
             errors.append("[B-22] nativePublisherImport calls read_byte_array more than once")
 
+    # Validate all XML files in android/ (catches leading whitespace before <?xml ...?>)
+    import xml.etree.ElementTree as ET
+    xml_count = 0
+    for xml_path in sorted((ROOT / "android").rglob("*.xml")):
+        if any(part in (".gradle", "build") for part in xml_path.parts):
+            continue
+        xml_count += 1
+        raw_xml = xml_path.read_text(encoding="utf-8")
+        try:
+            ET.fromstring(raw_xml)
+        except ET.ParseError as exc:
+            errors.append(f"[XML] Malformed XML in {xml_path.relative_to(ROOT)}: {exc}")
+    print(f"Validated {xml_count} XML resource/manifest files")
+
     check_sb_copy(errors)
+
+    # Check JNI ABI contract (jni 0.21.1): extern "system" fns must take JNIEnv by value
+    if "fn JNI_OnLoad(" not in jni_text:
+        errors.append("[JNI] Missing JNI_OnLoad in crates/mv-android/src/jni.rs")
+    bad_env_re = re.compile(r"pub\s+extern\s+\"system\"\s+fn\s+(\w+)[^{]*\benv\s*:\s*&mut\s+JNIEnv")
+    for fn_name in bad_env_re.findall(jni_text):
+        errors.append(f"[JNI-ABI] {fn_name} takes env: &mut JNIEnv instead of mut env: JNIEnv<'local>")
+
+    # Check Rust core shims have no panicking .lock().unwrap() calls
+    for rs_name in ("mvcore.rs", "sbcore.rs"):
+        rs_path = ROOT / "crates/mv-android/src" / rs_name
+        rs_text = rs_path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(rs_text.splitlines(), 1):
+            if ".lock().unwrap()" in line:
+                errors.append(f"[RUST] Panicking .lock().unwrap() in {rs_name}:{lineno}")
+
+    # Check Ffi.kt declares nullable external fun return types (except nativeDrop(): Unit)
+    for cls_name, block in [("MvAndroidCore", mv_block), ("SbAndroidCore", sb_block)]:
+        for m in re.finditer(r"\bexternal\s+fun\s+(\w+)\s*\([^)]*\)\s*:\s*([^\s{=]+)", block):
+            fn_name, ret_type = m.group(1), m.group(2)
+            if not ret_type.endswith("?"):
+                errors.append(f"[FFI-NULL] {cls_name}.{fn_name} returns non-null {ret_type}; expected nullable {ret_type}?")
+        if "nativePtr == 0L" not in block:
+            errors.append(f"[FFI-INIT] {cls_name} does not verify nativePtr != 0L after nativeInit")
+
+    # Check Application classes capture initError instead of crashing in onCreate()
+    for app_rel in (
+        "android/app-mediavault/src/main/kotlin/org/mediavault/publisher/MvApp.kt",
+        "android/app-streambridge/src/main/kotlin/org/mediavault/consumer/SbApp.kt",
+    ):
+        app_text = (ROOT / app_rel).read_text(encoding="utf-8")
+        if "initError" not in app_text or "catch" not in app_text:
+            errors.append(f"[STARTUP] {app_rel} must catch core init failures into initError")
 
     if errors:
         print("\nSTATIC CHECK FAILED:")

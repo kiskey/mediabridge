@@ -61,8 +61,8 @@ class QrScanContract : ActivityResultContract<Void?, String?>() {
 
 class QrScanActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
         setContent {
             MvTheme(MvColors.StreamBridgeAccent) {
                 Surface(Modifier.fillMaxSize()) {
@@ -145,14 +145,14 @@ private fun QrCamera(onResult: (String) -> Unit, onCancel: () -> Unit) {
     }
 
     val previewView = remember { PreviewView(context) }
-    val scanner = remember {
+    val scanner = remember(lifecycleOwner, granted) {
         BarcodeScanning.getClient(
             BarcodeScannerOptions.Builder()
                 .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
                 .build()
         )
     }
-    val delivered = remember { AtomicBoolean(false) }
+    val delivered = remember(lifecycleOwner, granted) { AtomicBoolean(false) }
 
     DisposableEffect(lifecycleOwner, granted) {
         var boundProvider: ProcessCameraProvider? = null

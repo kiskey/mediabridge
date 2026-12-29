@@ -7,95 +7,219 @@
 //! blocking operations never block `job_cancel`, `job_list`, `job_show`,
 //! `serve_status`, or `telemetry` (B-6).
 //!
+//! ABI contract (`jni` 0.21.1): every exported `extern "system"` function
+//! takes `mut env: JNIEnv<'local>` BY VALUE (not `&mut JNIEnv`), matching the
+//! JVM's `JNIEnv *` parameter.
+//!
 //! Errors cross as `{"domain":…, "code":…, "kind":…, "detail":…, "retriable":…}`
-//! JSON in a thrown `org.mediavault.shared.MvException` (B-4 / K.7).
+//! JSON in a thrown `org.mediavault.shared.MvException` (B-4 / K.7). A `GlobalRef`
+//! to `MvException` is cached in `JNI_OnLoad` / `nativeInit` so exception
+//! throwing remains reliable across threads and classloaders.
 
+use crate::error::FfiError;
 use crate::mvcore::MediaVaultCore;
 use crate::sbcore::StreamBridgeCore;
-use jni::objects::{JByteArray, JObject, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
-use jni::JNIEnv;
-use std::sync::Arc;
+use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JavaVM as SysJavaVM, JNI_VERSION_1_6};
+use jni::{JNIEnv, JavaVM};
+use std::any::Any;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, OnceLock};
+
+static MV_EXCEPTION_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+
+fn clear_pending_exception(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+fn cache_mv_exception(env: &mut JNIEnv) {
+    if MV_EXCEPTION_CLASS.get().is_some() {
+        return;
+    }
+    clear_pending_exception(env);
+    match env.find_class("org/mediavault/shared/MvException") {
+        Ok(cls) => {
+            if let Ok(gref) = env.new_global_ref(cls) {
+                let _ = MV_EXCEPTION_CLASS.set(gref);
+            } else {
+                clear_pending_exception(env);
+            }
+        }
+        Err(_) => {
+            clear_pending_exception(env);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(vm: *mut SysJavaVM, _reserved: *mut std::ffi::c_void) -> jint {
+    if !vm.is_null() {
+        if let Ok(java_vm) = unsafe { JavaVM::from_raw(vm) } {
+            if let Ok(mut env) = java_vm.get_env() {
+                cache_mv_exception(&mut env);
+            }
+        }
+    }
+    JNI_VERSION_1_6
+}
+
+fn panic_to_error(payload: Box<dyn Any + Send>) -> FfiError {
+    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "native core panicked".to_string()
+    };
+    FfiError::runtime("E_PANIC", msg)
+}
 
 fn to_rs(env: &mut JNIEnv, s: &JString) -> String {
-    env.get_string(s).map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()
+    if s.is_null() {
+        return String::new();
+    }
+    match env.get_string(s) {
+        Ok(x) => x.to_string_lossy().into_owned(),
+        Err(_) => {
+            clear_pending_exception(env);
+            String::new()
+        }
+    }
 }
 
 fn to_json<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
 }
 
-fn err_json(e: &crate::error::FfiError) -> String {
+fn err_json(e: &FfiError) -> String {
     serde_json::json!({
-        "domain": e.domain, "code": e.code, "kind": e.kind,
-        "detail": e.detail, "retriable": e.retriable
+        "domain": e.domain,
+        "code": e.code,
+        "kind": e.kind,
+        "detail": e.detail,
+        "retriable": e.retriable,
     })
     .to_string()
 }
 
 /// Copy a Java byte[] into a Rust Vec (backup restore / envelope import).
-fn read_byte_array(env: &mut JNIEnv, raw: jbyteArray) -> Result<Vec<u8>, crate::error::FfiError> {
+fn read_byte_array(env: &mut JNIEnv, raw: jbyteArray) -> Result<Vec<u8>, FfiError> {
     if raw.is_null() {
-        return Err(crate::error::FfiError::usage("E_NULL", "byte array argument is null"));
+        return Err(FfiError::usage("E_NULL", "byte array argument is null"));
     }
     unsafe {
         let arr = JByteArray::from_raw(raw);
         let len = env
             .get_array_length(&arr)
-            .map_err(|e| crate::error::FfiError::runtime("E_JNI", format!("{e}")))? as usize;
+            .map_err(|e| {
+                clear_pending_exception(env);
+                FfiError::runtime("E_JNI", format!("get_array_length: {e}"))
+            })? as usize;
         let mut buf = vec![0i8; len];
-        env.get_byte_array_region(&arr, 0, &mut buf)
-            .map_err(|e| crate::error::FfiError::runtime("E_JNI", format!("{e}")))?;
+        if len > 0 {
+            env.get_byte_array_region(&arr, 0, &mut buf).map_err(|e| {
+                clear_pending_exception(env);
+                FfiError::runtime("E_JNI", format!("get_byte_array_region: {e}"))
+            })?;
+        }
         Ok(buf.into_iter().map(|b| b as u8).collect())
     }
 }
 
-fn throw_null<T>(env: &mut JNIEnv, e: &crate::error::FfiError) -> *mut T {
+fn throw_null<T>(env: &mut JNIEnv, e: &FfiError) -> *mut T {
     let msg = err_json(e);
-    // B-4: match Kotlin package org.mediavault.shared.MvException
-    let cls = env.find_class("org/mediavault/shared/MvException").ok();
-    if let Some(c) = cls {
-        let _ = env.throw_new(c, &msg);
-    } else if let Ok(c) = env.find_class("java/lang/RuntimeException") {
-        let _ = env.throw_new(c, &msg);
+    clear_pending_exception(env);
+
+    // Prefer cached GlobalRef so throwing works reliably across all threads.
+    let threw_cached = if let Some(gref) = MV_EXCEPTION_CLASS.get() {
+        match env.new_local_ref(gref.as_obj()) {
+            Ok(local) => env.throw_new(JClass::from(local), &msg).is_ok(),
+            Err(_) => {
+                clear_pending_exception(env);
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    if !threw_cached {
+        clear_pending_exception(env);
+        // B-4: match Kotlin package org.mediavault.shared.MvException
+        let thrown_mv = match env.find_class("org/mediavault/shared/MvException") {
+            Ok(c) => env.throw_new(c, &msg).is_ok(),
+            Err(_) => false,
+        };
+        if !thrown_mv {
+            clear_pending_exception(env);
+            if let Ok(c) = env.find_class("java/lang/RuntimeException") {
+                let _ = env.throw_new(c, &msg);
+            }
+        }
     }
     std::ptr::null_mut()
 }
 
-fn throw(env: &mut JNIEnv, e: &crate::error::FfiError) -> jstring {
+fn throw(env: &mut JNIEnv, e: &FfiError) -> jstring {
     throw_null(env, e)
 }
 
 fn ret(env: &mut JNIEnv, s: String) -> jstring {
-    match env.new_string(s) {
+    match env.new_string(&s) {
         Ok(j) => j.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(e) => throw(env, &FfiError::runtime("E_JNI", format!("new_string: {e}"))),
     }
 }
 
-fn clone_mv(env: &mut JNIEnv, cls: &JObject) -> Result<Arc<MediaVaultCore>, crate::error::FfiError> {
-    let guard = unsafe { env.get_rust_field::<_, _, Option<Arc<MediaVaultCore>>>(cls, "nativePtr") }
-        .map_err(|e| crate::error::FfiError::runtime("E_JNI", format!("{e}")))?;
-    guard
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| crate::error::FfiError::runtime("E_INIT", "core not initialized"))
+fn read_native_ptr(env: &mut JNIEnv, cls: &JObject) -> Result<jlong, FfiError> {
+    env.get_field(cls, "nativePtr", "J")
+        .and_then(|v| v.j())
+        .map_err(|e| {
+            clear_pending_exception(env);
+            FfiError::runtime("E_JNI", format!("read nativePtr: {e}"))
+        })
 }
 
-fn clone_sb(env: &mut JNIEnv, cls: &JObject) -> Result<Arc<StreamBridgeCore>, crate::error::FfiError> {
-    let guard = unsafe { env.get_rust_field::<_, _, Option<Arc<StreamBridgeCore>>>(cls, "nativePtr") }
-        .map_err(|e| crate::error::FfiError::runtime("E_JNI", format!("{e}")))?;
+fn clone_mv(env: &mut JNIEnv, cls: &JObject) -> Result<Arc<MediaVaultCore>, FfiError> {
+    if read_native_ptr(env, cls)? == 0 {
+        return Err(FfiError::runtime("E_INIT", "core not initialized (nativePtr == 0)"));
+    }
+    let guard = unsafe { env.get_rust_field::<_, _, Option<Arc<MediaVaultCore>>>(cls, "nativePtr") }
+        .map_err(|e| {
+            clear_pending_exception(env);
+            FfiError::runtime("E_JNI", format!("get_rust_field(mv): {e}"))
+        })?;
     guard
         .as_ref()
         .cloned()
-        .ok_or_else(|| crate::error::FfiError::runtime("E_INIT", "core not initialized"))
+        .ok_or_else(|| FfiError::runtime("E_INIT", "core not initialized"))
+}
+
+fn clone_sb(env: &mut JNIEnv, cls: &JObject) -> Result<Arc<StreamBridgeCore>, FfiError> {
+    if read_native_ptr(env, cls)? == 0 {
+        return Err(FfiError::runtime("E_INIT", "core not initialized (nativePtr == 0)"));
+    }
+    let guard = unsafe { env.get_rust_field::<_, _, Option<Arc<StreamBridgeCore>>>(cls, "nativePtr") }
+        .map_err(|e| {
+            clear_pending_exception(env);
+            FfiError::runtime("E_JNI", format!("get_rust_field(sb): {e}"))
+        })?;
+    guard
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| FfiError::runtime("E_INIT", "core not initialized"))
 }
 
 macro_rules! mv_call {
     ($env:expr, $cls:expr, $body:expr) => {{
         // B-6: clone Arc and drop the rust_field MutexGuard BEFORE invoking $body.
-        let outcome: Result<String, crate::error::FfiError> = match clone_mv($env, &$cls) {
-            Ok(core) => ($body)(core.as_ref()).map(|v| to_json(&v)),
+        let outcome: Result<String, FfiError> = match clone_mv($env, &$cls) {
+            Ok(core) => match catch_unwind(AssertUnwindSafe(|| ($body)(core.as_ref()))) {
+                Ok(res) => res.map(|v| to_json(&v)),
+                Err(p) => Err(panic_to_error(p)),
+            },
             Err(e) => Err(e),
         };
         match outcome {
@@ -108,8 +232,11 @@ macro_rules! mv_call {
 macro_rules! sb_call {
     ($env:expr, $cls:expr, $body:expr) => {{
         // B-6: clone Arc and drop the rust_field MutexGuard BEFORE invoking $body.
-        let outcome: Result<String, crate::error::FfiError> = match clone_sb($env, &$cls) {
-            Ok(core) => ($body)(core.as_ref()).map(|v| to_json(&v)),
+        let outcome: Result<String, FfiError> = match clone_sb($env, &$cls) {
+            Ok(core) => match catch_unwind(AssertUnwindSafe(|| ($body)(core.as_ref()))) {
+                Ok(res) => res.map(|v| to_json(&v)),
+                Err(p) => Err(panic_to_error(p)),
+            },
             Err(e) => Err(e),
         };
         match outcome {
@@ -122,13 +249,24 @@ macro_rules! sb_call {
 // ================= lifecycle =================
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeInit(
-    env: &mut JNIEnv,
-    cls: JObject,
-    data_dir: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeInit<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    data_dir: JString<'local>,
 ) -> jstring {
-    let dir = to_rs(env, &data_dir);
-    match MediaVaultCore::init(&dir) {
+    cache_mv_exception(&mut env);
+    let dir = to_rs(&mut env, &data_dir);
+    if dir.trim().is_empty() {
+        return throw(&mut env, &FfiError::usage("E_INIT", "data_dir is empty"));
+    }
+    if let Ok(existing) = read_native_ptr(&mut env, &cls) {
+        if existing != 0 {
+            return ret(&mut env, serde_json::json!({"data_dir": dir.replace('\\', "/"), "reused": true}).to_string());
+        }
+    }
+    let init_res = catch_unwind(AssertUnwindSafe(|| MediaVaultCore::init(&dir)))
+        .unwrap_or_else(|p| Err(panic_to_error(p)));
+    match init_res {
         Ok(core) => {
             if let Err(e) = unsafe {
                 env.set_rust_field::<_, _, Option<Arc<MediaVaultCore>>>(
@@ -137,73 +275,86 @@ pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeInit(
                     Some(Arc::new(core)),
                 )
             } {
-                return throw(env, &crate::error::FfiError::runtime("E_JNI", format!("{e}")));
+                clear_pending_exception(&mut env);
+                return throw(&mut env, &FfiError::runtime("E_JNI", format!("set_rust_field(mv): {e}")));
             }
-            ret(env, serde_json::json!({"data_dir": dir.replace('\\', "/")}).to_string())
+            ret(&mut env, serde_json::json!({"data_dir": dir.replace('\\', "/")}).to_string())
         }
-        Err(e) => throw(env, &e),
+        Err(e) => throw(&mut env, &e),
     }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeDrop(
-    env: &mut JNIEnv,
-    cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeDrop<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) {
-    let _ = unsafe { env.take_rust_field::<_, _, Option<Arc<MediaVaultCore>>>(&cls, "nativePtr") };
+    if read_native_ptr(&mut env, &cls).unwrap_or(0) != 0 {
+        let _ = unsafe { env.take_rust_field::<_, _, Option<Arc<MediaVaultCore>>>(&cls, "nativePtr") };
+        clear_pending_exception(&mut env);
+    }
 }
 
 // ---- MediaVault (org.mediavault.core.MvAndroidCore) ----
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeConfigGet(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeConfigGet<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.config_get())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.config_get())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeConfigValidate(
-    env: &mut JNIEnv, cls: JObject, toml: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeConfigValidate<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    toml: JString<'local>,
 ) -> jstring {
-    let t = to_rs(env, &toml);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.config_validate(&t).map(|_| true))
+    let t = to_rs(&mut env, &toml);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.config_validate(&t).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeConfigSave(
-    env: &mut JNIEnv, cls: JObject, toml: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeConfigSave<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    toml: JString<'local>,
 ) -> jstring {
-    let t = to_rs(env, &toml);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.config_save(&t).map(|_| true))
+    let t = to_rs(&mut env, &toml);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.config_save(&t).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityExists(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityExists<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| Ok::<_, crate::error::FfiError>(core.identity_exists()))
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| Ok::<_, FfiError>(core.identity_exists()))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityCreate(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityCreate<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.identity_create())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.identity_create())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityShow(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityShow<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.identity_show())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.identity_show())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityRotate(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityRotate<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| {
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
         core.identity_rotate()
             .map(|(info, stmt)| serde_json::json!({"identity": info, "statement_b64": stmt}))
     })
@@ -211,325 +362,418 @@ pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityRota
 
 /// B-5: throws MvException on failure instead of returning null.
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityBackup(
-    env: &mut JNIEnv, cls: JObject, passphrase: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityBackup<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    passphrase: JString<'local>,
 ) -> jbyteArray {
-    let pw = to_rs(env, &passphrase);
-    let outcome = clone_mv(env, &cls).and_then(|core| core.identity_backup(&pw));
+    let pw = to_rs(&mut env, &passphrase);
+    let outcome = clone_mv(&mut env, &cls).and_then(|core| {
+        catch_unwind(AssertUnwindSafe(|| core.identity_backup(&pw)))
+            .unwrap_or_else(|p| Err(panic_to_error(p)))
+    });
     match outcome {
         Ok(b) => match env.byte_array_from_slice(&b) {
             Ok(a) => a.into_raw(),
-            Err(e) => throw_null(env, &crate::error::FfiError::runtime("E_JNI", format!("{e}"))),
+            Err(e) => throw_null(&mut env, &FfiError::runtime("E_JNI", format!("byte_array_from_slice: {e}"))),
         },
-        Err(e) => throw_null(env, &e),
+        Err(e) => throw_null(&mut env, &e),
     }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityRestore(
-    env: &mut JNIEnv, cls: JObject, bytes: jbyteArray, passphrase: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityRestore<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    bytes: jbyteArray,
+    passphrase: JString<'local>,
 ) -> jstring {
-    let pw = to_rs(env, &passphrase);
-    let data = match read_byte_array(env, bytes) {
+    let pw = to_rs(&mut env, &passphrase);
+    let data = match read_byte_array(&mut env, bytes) {
         Ok(v) => v,
-        Err(e) => return throw(env, &e),
+        Err(e) => return throw(&mut env, &e),
     };
-    mv_call!(env, cls, |core: &MediaVaultCore| core.identity_restore(&data, &pw))
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.identity_restore(&data, &pw))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgStatus(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgStatus<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.tg_status())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.tg_status())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgSetup(
-    env: &mut JNIEnv, cls: JObject, api_id: jlong, api_hash: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgSetup<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    api_id: jlong,
+    api_hash: JString<'local>,
 ) -> jstring {
-    let h = to_rs(env, &api_hash);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.tg_setup(api_id, &h).map(|_| true))
+    let h = to_rs(&mut env, &api_hash);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.tg_setup(api_id, &h).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgRequestCode(
-    env: &mut JNIEnv, cls: JObject, phone: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgRequestCode<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    phone: JString<'local>,
 ) -> jstring {
-    let p = to_rs(env, &phone);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.tg_request_code(&p).map(|_| true))
+    let p = to_rs(&mut env, &phone);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.tg_request_code(&p).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgSignIn(
-    env: &mut JNIEnv, cls: JObject, code: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgSignIn<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    code: JString<'local>,
 ) -> jstring {
-    let c = to_rs(env, &code);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.tg_sign_in(&c))
+    let c = to_rs(&mut env, &code);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.tg_sign_in(&c))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgCheckPassword(
-    env: &mut JNIEnv, cls: JObject, password: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgCheckPassword<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    password: JString<'local>,
 ) -> jstring {
-    let p = to_rs(env, &password);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.tg_check_password(&p).map(|_| true))
+    let p = to_rs(&mut env, &password);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.tg_check_password(&p).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgLogout(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgLogout<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.tg_logout().map(|_| true))
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.tg_logout().map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgFetchLimits(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeTgFetchLimits<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.tg_fetch_limits())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.tg_fetch_limits())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelAdd(
-    env: &mut JNIEnv, cls: JObject, kind: JString, reference: JString, by_id: jlong, label: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelAdd<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    kind: JString<'local>,
+    reference: JString<'local>,
+    by_id: jlong,
+    label: JString<'local>,
 ) -> jstring {
-    let k = to_rs(env, &kind);
-    let r = to_rs(env, &reference);
-    let l = to_rs(env, &label);
+    let k = to_rs(&mut env, &kind);
+    let r = to_rs(&mut env, &reference);
+    let l = to_rs(&mut env, &label);
     let label_opt = if l.is_empty() { None } else { Some(l.as_str()) };
     let id_opt = if by_id == 0 { None } else { Some(by_id) };
-    mv_call!(env, cls, |core: &MediaVaultCore| core.channel_add(&k, &r, id_opt, label_opt))
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.channel_add(&k, &r, id_opt, label_opt))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelList(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelList<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.channel_list())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.channel_list())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelVerify(
-    env: &mut JNIEnv, cls: JObject, label: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelVerify<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    label: JString<'local>,
 ) -> jstring {
-    let l = to_rs(env, &label);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.channel_verify(&l).map(|_| true))
+    let l = to_rs(&mut env, &label);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.channel_verify(&l).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelRemove(
-    env: &mut JNIEnv, cls: JObject, label: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelRemove<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    label: JString<'local>,
 ) -> jstring {
-    let l = to_rs(env, &label);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.channel_remove(&l).map(|_| true))
+    let l = to_rs(&mut env, &label);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.channel_remove(&l).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeRegistryUpdate(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeRegistryUpdate<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.registry_update())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.registry_update())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelSetPolicy(
-    env: &mut JNIEnv, cls: JObject, policy: JString, replicas: jlong,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeChannelSetPolicy<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    policy: JString<'local>,
+    replicas: jlong,
 ) -> jstring {
-    let p = to_rs(env, &policy);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.channel_set_policy(&p, replicas.max(1) as usize).map(|_| true))
+    let p = to_rs(&mut env, &policy);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
+        core.channel_set_policy(&p, replicas.max(1) as usize).map(|_| true)
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeMetaParse(
-    env: &mut JNIEnv, cls: JObject, filename: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeMetaParse<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    filename: JString<'local>,
 ) -> jstring {
-    let f = to_rs(env, &filename);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.meta_parse(&f))
+    let f = to_rs(&mut env, &filename);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.meta_parse(&f))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeAiExtract(
-    env: &mut JNIEnv, cls: JObject, filename: JString, folder: JString, hints: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeAiExtract<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    filename: JString<'local>,
+    folder: JString<'local>,
+    hints: JString<'local>,
 ) -> jstring {
-    let f = to_rs(env, &filename);
-    let dir = to_rs(env, &folder);
-    let h = to_rs(env, &hints);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.ai_extract(&f, &dir, &h))
+    let f = to_rs(&mut env, &filename);
+    let dir = to_rs(&mut env, &folder);
+    let h = to_rs(&mut env, &hints);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.ai_extract(&f, &dir, &h))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeSafCopy(
-    env: &mut JNIEnv, cls: JObject, name: JString, read_fd: jint,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeSafCopy<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    name: JString<'local>,
+    read_fd: jint,
 ) -> jstring {
-    let n = to_rs(env, &name);
+    if read_fd < 0 {
+        return throw(&mut env, &FfiError::usage("E_IO", format!("invalid file descriptor: {read_fd}")));
+    }
+    let n = to_rs(&mut env, &name);
     // SAF-provided detached file descriptor: Rust takes ownership and closes it.
     use std::os::fd::FromRawFd;
     let file = unsafe { std::fs::File::from_raw_fd(read_fd) };
-    mv_call!(env, cls, |core: &MediaVaultCore| {
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
         core.saf_copy(&n, file, None)
             .map(|(path, size, hash)| serde_json::json!({"path": path, "size": size, "sha256": hash}))
     })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeStageAdd(
-    env: &mut JNIEnv, cls: JObject, path: JString, metadata_json: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeStageAdd<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    path: JString<'local>,
+    metadata_json: JString<'local>,
 ) -> jstring {
-    let p = to_rs(env, &path);
-    let m = to_rs(env, &metadata_json);
+    let p = to_rs(&mut env, &path);
+    let m = to_rs(&mut env, &metadata_json);
     let m_opt = if m.is_empty() { None } else { Some(m.as_str()) };
-    mv_call!(env, cls, |core: &MediaVaultCore| core.stage_add(&p, m_opt))
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.stage_add(&p, m_opt))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativePublishStart(
-    env: &mut JNIEnv, cls: JObject, release_id: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativePublishStart<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    release_id: JString<'local>,
 ) -> jstring {
-    let r = to_rs(env, &release_id);
+    let r = to_rs(&mut env, &release_id);
     let r_opt = if r.is_empty() { None } else { Some(r.as_str()) };
-    mv_call!(env, cls, |core: &MediaVaultCore| core.publish_start(r_opt))
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.publish_start(r_opt))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobCancel(
-    env: &mut JNIEnv, cls: JObject, release_id: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobCancel<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    release_id: JString<'local>,
 ) -> jstring {
-    let r = to_rs(env, &release_id);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.job_cancel(&r).map(|_| true))
+    let r = to_rs(&mut env, &release_id);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.job_cancel(&r).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobRetry(
-    env: &mut JNIEnv, cls: JObject, release_id: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobRetry<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    release_id: JString<'local>,
 ) -> jstring {
-    let r = to_rs(env, &release_id);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.job_retry(&r).map(|_| true))
+    let r = to_rs(&mut env, &release_id);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.job_retry(&r).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobList(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobList<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.job_list())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.job_list())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobShow(
-    env: &mut JNIEnv, cls: JObject, release_id: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobShow<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    release_id: JString<'local>,
 ) -> jstring {
-    let r = to_rs(env, &release_id);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.job_show(&r))
+    let r = to_rs(&mut env, &release_id);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.job_show(&r))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobClean(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeJobClean<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.job_clean())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.job_clean())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeStagingClean(
-    env: &mut JNIEnv, cls: JObject, days: jlong, dry_run: jboolean,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeStagingClean<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    days: jlong,
+    dry_run: jboolean,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.staging_clean(days.max(0) as u64, dry_run != 0))
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
+        core.staging_clean(days.max(0) as u64, dry_run != 0)
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeLibraryList(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeLibraryList<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.library_list())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.library_list())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeReleaseShow(
-    env: &mut JNIEnv, cls: JObject, release_id: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeReleaseShow<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    release_id: JString<'local>,
 ) -> jstring {
-    let r = to_rs(env, &release_id);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.release_show(&r))
+    let r = to_rs(&mut env, &release_id);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.release_show(&r))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeCatalogStatus(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeCatalogStatus<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.catalog_status())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.catalog_status())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeCatalogSnapshot(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeCatalogSnapshot<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.catalog_snapshot())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.catalog_snapshot())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeWithdraw(
-    env: &mut JNIEnv, cls: JObject, release_id: JString,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeWithdraw<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    release_id: JString<'local>,
 ) -> jstring {
-    let r = to_rs(env, &release_id);
-    mv_call!(env, cls, |core: &MediaVaultCore| core.withdraw(&r).map(|_| true))
+    let r = to_rs(&mut env, &release_id);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.withdraw(&r).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeNostrPublish(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeNostrPublish<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.nostr_publish())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.nostr_publish())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeNostrStatus(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeNostrStatus<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.nostr_status())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.nostr_status())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeNostrStatusDetail(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeNostrStatusDetail<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.nostr_status_detail())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.nostr_status_detail())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeDirectoryPublish(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeDirectoryPublish<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.directory_publish())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.directory_publish())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeDirectoryStatus(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeDirectoryStatus<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.directory_status())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.directory_status())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeGovernorDiagnostics(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeGovernorDiagnostics<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.governor_diagnostics())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.governor_diagnostics())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeDoctor(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeDoctor<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    mv_call!(env, cls, |core: &MediaVaultCore| core.doctor())
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.doctor())
 }
 
 // ---- StreamBridge (org.mediavault.core.SbAndroidCore) ----
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeInit(
-    env: &mut JNIEnv, cls: JObject, data_dir: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeInit<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    data_dir: JString<'local>,
 ) -> jstring {
-    let dir = to_rs(env, &data_dir);
-    match StreamBridgeCore::init(&dir) {
+    cache_mv_exception(&mut env);
+    let dir = to_rs(&mut env, &data_dir);
+    if dir.trim().is_empty() {
+        return throw(&mut env, &FfiError::usage("E_INIT", "data_dir is empty"));
+    }
+    if let Ok(existing) = read_native_ptr(&mut env, &cls) {
+        if existing != 0 {
+            return ret(&mut env, serde_json::json!({"data_dir": dir.replace('\\', "/"), "reused": true}).to_string());
+        }
+    }
+    let init_res = catch_unwind(AssertUnwindSafe(|| StreamBridgeCore::init(&dir)))
+        .unwrap_or_else(|p| Err(panic_to_error(p)));
+    match init_res {
         Ok(core) => {
             if let Err(e) = unsafe {
                 env.set_rust_field::<_, _, Option<Arc<StreamBridgeCore>>>(
@@ -538,233 +782,284 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeInit(
                     Some(Arc::new(core)),
                 )
             } {
-                return throw(env, &crate::error::FfiError::runtime("E_JNI", format!("{e}")));
+                clear_pending_exception(&mut env);
+                return throw(&mut env, &FfiError::runtime("E_JNI", format!("set_rust_field(sb): {e}")));
             }
-            ret(env, serde_json::json!({"data_dir": dir.replace('\\', "/")}).to_string())
+            ret(&mut env, serde_json::json!({"data_dir": dir.replace('\\', "/")}).to_string())
         }
-        Err(e) => throw(env, &e),
+        Err(e) => throw(&mut env, &e),
     }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDrop(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDrop<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) {
-    let _ = unsafe { env.take_rust_field::<_, _, Option<Arc<StreamBridgeCore>>>(&cls, "nativePtr") };
+    if read_native_ptr(&mut env, &cls).unwrap_or(0) != 0 {
+        let _ = unsafe { env.take_rust_field::<_, _, Option<Arc<StreamBridgeCore>>>(&cls, "nativePtr") };
+        clear_pending_exception(&mut env);
+    }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeConfigGet(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeConfigGet<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.config_get())
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.config_get())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeConfigValidate(
-    env: &mut JNIEnv, cls: JObject, toml: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeConfigValidate<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    toml: JString<'local>,
 ) -> jstring {
-    let t = to_rs(env, &toml);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.config_validate(&t).map(|_| true))
+    let t = to_rs(&mut env, &toml);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.config_validate(&t).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeConfigSave(
-    env: &mut JNIEnv, cls: JObject, toml: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeConfigSave<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    toml: JString<'local>,
 ) -> jstring {
-    let t = to_rs(env, &toml);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.config_save(&t).map(|_| true))
+    let t = to_rs(&mut env, &toml);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.config_save(&t).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgStatus(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgStatus<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.tg_status())
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.tg_status())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgSetup(
-    env: &mut JNIEnv, cls: JObject, api_id: jlong, api_hash: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgSetup<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    api_id: jlong,
+    api_hash: JString<'local>,
 ) -> jstring {
-    let h = to_rs(env, &api_hash);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.tg_setup(api_id, &h).map(|_| true))
+    let h = to_rs(&mut env, &api_hash);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.tg_setup(api_id, &h).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgRequestCode(
-    env: &mut JNIEnv, cls: JObject, phone: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgRequestCode<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    phone: JString<'local>,
 ) -> jstring {
-    let p = to_rs(env, &phone);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.tg_request_code(&p).map(|_| true))
+    let p = to_rs(&mut env, &phone);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.tg_request_code(&p).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgSignIn(
-    env: &mut JNIEnv, cls: JObject, code: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgSignIn<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    code: JString<'local>,
 ) -> jstring {
-    let c = to_rs(env, &code);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.tg_sign_in(&c))
+    let c = to_rs(&mut env, &code);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.tg_sign_in(&c))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgCheckPassword(
-    env: &mut JNIEnv, cls: JObject, password: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgCheckPassword<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    password: JString<'local>,
 ) -> jstring {
-    let p = to_rs(env, &password);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.tg_check_password(&p).map(|_| true))
+    let p = to_rs(&mut env, &password);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.tg_check_password(&p).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgLogout(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTgLogout<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.tg_logout().map(|_| true))
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.tg_logout().map(|_| true))
 }
 
 /// B-22: single read_byte_array call (removed duplicate local-ref wrapper).
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativePublisherImport(
-    env: &mut JNIEnv, cls: JObject, bytes: jbyteArray,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativePublisherImport<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    bytes: jbyteArray,
 ) -> jstring {
-    let data = match read_byte_array(env, bytes) {
+    let data = match read_byte_array(&mut env, bytes) {
         Ok(v) => v,
-        Err(e) => return throw(env, &e),
+        Err(e) => return throw(&mut env, &e),
     };
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.publisher_import(&data))
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.publisher_import(&data))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativePublisherList(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativePublisherList<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.publisher_list())
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.publisher_list())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativePublisherVerify(
-    env: &mut JNIEnv, cls: JObject, publisher_id: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativePublisherVerify<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    publisher_id: JString<'local>,
 ) -> jstring {
-    let p = to_rs(env, &publisher_id);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.publisher_verify(&p))
+    let p = to_rs(&mut env, &publisher_id);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.publisher_verify(&p))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativePublisherRemove(
-    env: &mut JNIEnv, cls: JObject, publisher_id: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativePublisherRemove<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    publisher_id: JString<'local>,
 ) -> jstring {
-    let p = to_rs(env, &publisher_id);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.publisher_remove(&p).map(|_| true))
+    let p = to_rs(&mut env, &publisher_id);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.publisher_remove(&p).map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDiscoverNow(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDiscoverNow<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.discover_now())
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.discover_now())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeServeStart(
-    env: &mut JNIEnv, cls: JObject, port: jlong,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeServeStart<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    port: jlong,
 ) -> jstring {
     let port = if port == 0 { None } else { Some(port as u16) };
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.serve_start(port))
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.serve_start(port))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeServeStop(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeServeStop<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.serve_stop().map(|_| true))
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.serve_stop().map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeServeStatus(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeServeStatus<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| Ok::<_, crate::error::FfiError>(core.serve_status()))
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| Ok::<_, FfiError>(core.serve_status()))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeStremioTest(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeStremioTest<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.stremio_test())
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.stremio_test())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCatalogList(
-    env: &mut JNIEnv, cls: JObject, kind: JString, skip: jlong,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCatalogList<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    kind: JString<'local>,
+    skip: jlong,
 ) -> jstring {
-    let k = to_rs(env, &kind);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.catalog_list(&k, skip.max(0) as usize))
+    let k = to_rs(&mut env, &kind);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.catalog_list(&k, skip.max(0) as usize))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCatalogSearch(
-    env: &mut JNIEnv, cls: JObject, q: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCatalogSearch<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    q: JString<'local>,
 ) -> jstring {
-    let q = to_rs(env, &q);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.catalog_search(&q))
+    let q = to_rs(&mut env, &q);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.catalog_search(&q))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTitleDetail(
-    env: &mut JNIEnv, cls: JObject, title_id: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTitleDetail<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    title_id: JString<'local>,
 ) -> jstring {
-    let t = to_rs(env, &title_id);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.title_detail(&t))
+    let t = to_rs(&mut env, &title_id);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.title_detail(&t))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeStreamUrl(
-    env: &mut JNIEnv, cls: JObject, kind: JString, id: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeStreamUrl<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    kind: JString<'local>,
+    id: JString<'local>,
 ) -> jstring {
-    let k = to_rs(env, &kind);
-    let i = to_rs(env, &id);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.stream_url(&k, &i))
+    let k = to_rs(&mut env, &kind);
+    let i = to_rs(&mut env, &id);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.stream_url(&k, &i))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeVerifyRelease(
-    env: &mut JNIEnv, cls: JObject, release_id: JString,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeVerifyRelease<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    release_id: JString<'local>,
 ) -> jstring {
-    let r = to_rs(env, &release_id);
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.verify_release(&r))
+    let r = to_rs(&mut env, &release_id);
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.verify_release(&r))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCacheStatus(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCacheStatus<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.cache_status())
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.cache_status())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCacheClear(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCacheClear<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.cache_clear().map(|_| true))
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.cache_clear().map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCacheReindex(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeCacheReindex<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.cache_reindex().map(|_| true))
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.cache_reindex().map(|_| true))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTelemetry(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeTelemetry<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.telemetry())
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.telemetry())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDoctor(
-    env: &mut JNIEnv, cls: JObject,
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeDoctor<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
 ) -> jstring {
-    sb_call!(env, cls, |core: &StreamBridgeCore| core.doctor())
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.doctor())
 }

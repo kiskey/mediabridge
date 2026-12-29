@@ -185,6 +185,9 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
         if (uri != null) scope.launch(Dispatchers.IO) {
             try {
                 val data = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+                if (data.isEmpty()) {
+                    throw MvException("""{"domain":"mv","code":"E_IO","kind":"usage","detail":"Selected backup file is empty or unreadable.","retriable":false}""")
+                }
                 val json = ffi { core.identityRestore(data, passphrase) }
                 withContext(Dispatchers.Main) {
                     info = JSONObject(json)
@@ -293,8 +296,8 @@ fun IdentityScreen(core: MvAndroidCore, onDone: () -> Unit, startOnRestore: Bool
                                 scope.launch(Dispatchers.IO) {
                                     try {
                                         val bytes = ffi { core.identityBackup(passphrase) }
-                                        pendingBackup.value = bytes
                                         withContext(Dispatchers.Main) {
+                                            pendingBackup.value = bytes
                                             busy = false
                                             saveBackup.launch("identity-backup.json")
                                         }

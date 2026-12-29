@@ -241,8 +241,8 @@ fun TitleDetailScreen(
         }
     }
 
-    if (showIntegrity && integrity != null) {
-        val rep = integrity!!
+    if (showIntegrity) {
+        integrity?.let { rep ->
         val ok = rep.optBoolean("root_matches")
         AlertDialog(
             onDismissRequest = { showIntegrity = false },
@@ -268,5 +268,6 @@ fun TitleDetailScreen(
                 }
             },
         )
+        }
     }
 }

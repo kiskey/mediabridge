@@ -137,11 +137,12 @@ fun StagingScreen(core: MvAndroidCore) {
     var msg by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<MvException?>(null) }
 
-    fun runClean(dryRun: Boolean) = scope.launch(Dispatchers.IO) {
+    fun runClean(dryRun: Boolean) {
         busy = true
         error = null
-        try {
-            val days = daysText.toLongOrNull()?.coerceAtLeast(0L) ?: 7L
+        scope.launch(Dispatchers.IO) {
+            try {
+                val days = daysText.toLongOrNull()?.coerceAtLeast(0L) ?: 7L
             val r = JSONObject(ffi { core.stagingClean(days, dryRun) })
             withContext(Dispatchers.Main) {
                 report = r
@@ -152,8 +153,9 @@ fun StagingScreen(core: MvAndroidCore) {
                     "Reclaimed ${formatBytes(r.optLong("reclaimable_bytes", 0L))}."
                 }
             }
-        } catch (e: MvException) {
-            withContext(Dispatchers.Main) { busy = false; error = e }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { busy = false; error = e }
+            }
         }
     }
 
@@ -202,14 +204,17 @@ fun DoctorScreen(core: MvAndroidCore) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<MvException?>(null) }
 
-    fun run() = scope.launch(Dispatchers.IO) {
+    fun run() {
         busy = true
-        try {
-            val r = JSONObject(ffi { core.doctor() })
-            val g = runCatching { JSONObject(core.governorDiagnostics()) }.getOrNull()
-            withContext(Dispatchers.Main) { report = r; governor = g; busy = false }
-        } catch (e: MvException) {
-            withContext(Dispatchers.Main) { busy = false; error = e }
+        error = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                val r = JSONObject(ffi { core.doctor() })
+                val g = runCatching { JSONObject(core.governorDiagnostics()) }.getOrNull()
+                withContext(Dispatchers.Main) { report = r; governor = g; busy = false }
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { busy = false; error = e }
+            }
         }
     }
 

@@ -37,10 +37,17 @@ class ServeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel(this)
-        startForeground(NOTIFICATION_ID, buildNotification(this, "Local add-on server active"))
+        val started = runCatching {
+            startForeground(NOTIFICATION_ID, buildNotification(this, "Local add-on server active"))
+        }.isSuccess
+        if (!started) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         serviceScope.launch {
             runCatching {
-                val st = ffi { (application as SbApp).core.serveStatusInfo() }
+                val core = (application as SbApp).core ?: return@runCatching
+                val st = ffi { core.serveStatusInfo() }
                 if (canPostNotifications(this@ServeService)) {
                     val nm = getSystemService(NotificationManager::class.java)
                     nm.notify(NOTIFICATION_ID, buildNotification(this@ServeService, st.stremioUrl))
@@ -93,7 +100,9 @@ class ServeService : Service() {
         }
 
         fun start(ctx: Context) {
-            ContextCompat.startForegroundService(ctx, Intent(ctx, ServeService::class.java))
+            runCatching {
+                ContextCompat.startForegroundService(ctx, Intent(ctx, ServeService::class.java))
+            }
         }
 
         fun stop(ctx: Context) {

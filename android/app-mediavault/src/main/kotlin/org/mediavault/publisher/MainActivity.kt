@@ -1,6 +1,7 @@
 package org.mediavault.publisher
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -15,10 +16,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.navigation.NavController
+import androidx.navigation.NavType
 import androidx.navigation.compose.*
+import androidx.navigation.navArgument
+import org.mediavault.core.MvAndroidCore
 import org.mediavault.publisher.screens.*
 import org.mediavault.shared.MvColors
+import org.mediavault.shared.MvException
 import org.mediavault.shared.MvTheme
+import org.mediavault.shared.StartupErrorScreen
 
 /**
  * Single-activity Compose Navigation shell (Library / Jobs / Settings).
@@ -35,11 +41,27 @@ class MainActivity : ComponentActivity() {
         val app = application as MvApp
         setContent {
             MvTheme(MvColors.MediaVaultAccent) {
-                MvRoot(
-                    app = app,
-                    deepLinkJobId = pendingDeepLink.value,
-                    onDeepLinkConsumed = { pendingDeepLink.value = null },
-                )
+                var retryToken by remember { mutableIntStateOf(0) }
+                val core = remember(retryToken) { app.core ?: app.ensureInitialized() }
+                if (core == null) {
+                    val err = app.initError ?: MvException(
+                        """{"domain":"mv","code":"E_INIT","kind":"runtime","detail":"MediaVaultCore not initialized","retriable":true}"""
+                    )
+                    StartupErrorScreen(
+                        appName = "MediaVault",
+                        error = err,
+                        onRetry = {
+                            app.ensureInitialized()
+                            retryToken++
+                        },
+                    )
+                } else {
+                    MvRoot(
+                        core = core,
+                        deepLinkJobId = pendingDeepLink.value,
+                        onDeepLinkConsumed = { pendingDeepLink.value = null },
+                    )
+                }
             }
         }
     }
@@ -60,7 +82,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun MvRoot(
-    app: MvApp,
+    core: MvAndroidCore,
     deepLinkJobId: String?,
     onDeepLinkConsumed: () -> Unit,
 ) {
@@ -71,7 +93,7 @@ fun MvRoot(
 
     LaunchedEffect(deepLinkJobId) {
         if (!deepLinkJobId.isNullOrBlank()) {
-            nav.navigate("job/$deepLinkJobId") {
+            nav.navigate("job/${Uri.encode(deepLinkJobId)}") {
                 launchSingleTop = true
             }
             onDeepLinkConsumed()
@@ -114,75 +136,90 @@ fun MvRoot(
         ) {
             composable("onboarding") {
                 OnboardingScreen(
-                    core = app.core,
+                    core = core,
                     onDoneIdentity = { nav.navigate("identity") },
                     onRestoreBackup = { nav.navigate("identity/restore") },
                     onDoneLibrary = { nav.enterLibrary() },
                 )
             }
             composable("identity") {
-                IdentityScreen(app.core, onDone = { nav.enterLibrary() })
+                IdentityScreen(core, onDone = { nav.enterLibrary() })
             }
             composable("identity/restore") {
-                IdentityScreen(app.core, onDone = { nav.enterLibrary() }, startOnRestore = true)
+                IdentityScreen(core, onDone = { nav.enterLibrary() }, startOnRestore = true)
             }
             composable("telegram") {
-                TelegramSignInScreen(app.core, onDone = { nav.popBackStack() })
+                TelegramSignInScreen(core, onDone = { nav.popBackStack() })
             }
             composable("channels") {
-                ChannelsScreen(app.core)
+                ChannelsScreen(core)
             }
             composable("library") {
                 LibraryScreen(
-                    core = app.core,
+                    core = core,
                     onAddMedia = { nav.navigate("add") },
-                    onOpenRelease = { rid -> nav.navigate("release/$rid") },
+                    onOpenRelease = { rid -> nav.navigate("release/${Uri.encode(rid)}") },
                     onOpenIdentity = { nav.navigate("identity") },
                     onOpenSettings = { nav.navigateTab("settings") },
                 )
             }
-            composable("release/{id}") { entry ->
+            composable(
+                route = "release/{id}",
+                arguments = listOf(navArgument("id") { type = NavType.StringType }),
+            ) { entry ->
                 ReleaseDetailScreen(
-                    core = app.core,
-                    releaseId = entry.arguments?.getString("id") ?: "",
+                    core = core,
+                    releaseId = Uri.decode(entry.arguments?.getString("id") ?: ""),
                     onBack = { nav.popBackStack() },
-                    onOpenJob = { rid -> nav.navigate("job/$rid") },
+                    onOpenJob = { rid -> nav.navigate("job/${Uri.encode(rid)}") },
                 )
             }
             composable("add") {
                 AddMediaScreen(
-                    core = app.core,
+                    core = core,
                     onStaged = { nav.navigateTab("jobs") },
                     onPublishNow = { rid ->
-                        nav.navigate("job/$rid?autostart=true") {
+                        nav.navigate("job/${Uri.encode(rid)}?autostart=true") {
                             popUpTo("library") { inclusive = false }
                         }
                     },
                 )
             }
             composable("jobs") {
-                JobsScreen(app.core, onOpen = { nav.navigate("job/$it") })
+                JobsScreen(core, onOpen = { nav.navigate("job/${Uri.encode(it)}") })
             }
-            composable("job/{id}?autostart={autostart}") { entry ->
-                val rid = entry.arguments?.getString("id") ?: ""
+            composable(
+                route = "job/{id}?autostart={autostart}",
+                arguments = listOf(
+                    navArgument("id") { type = NavType.StringType },
+                    navArgument("autostart") {
+                        type = NavType.StringType
+                        defaultValue = "false"
+                    },
+                ),
+            ) { entry ->
+                val rid = Uri.decode(entry.arguments?.getString("id") ?: "")
                 val autostart = entry.arguments?.getString("autostart") == "true"
-                JobDetailScreen(app.core, rid, autoStart = autostart)
+                JobDetailScreen(core, rid, autoStart = autostart)
             }
-            composable("job/{id}") { entry ->
-                JobDetailScreen(app.core, entry.arguments?.getString("id") ?: "")
+            composable(
+                route = "job/{id}",
+                arguments = listOf(navArgument("id") { type = NavType.StringType }),
+            ) { entry ->
+                JobDetailScreen(core, Uri.decode(entry.arguments?.getString("id") ?: ""))
             }
             composable("nostr") {
-                NostrScreen(app.core)
+                NostrScreen(core)
             }
             composable("staging") {
-                StagingScreen(app.core)
+                StagingScreen(core)
             }
             composable("doctor") {
-                DoctorScreen(app.core)
+                DoctorScreen(core)
             }
             composable("settings") {
                 SettingsScreen(
-                    core = app.core,
+                    core = core,
                     onIdentity = { nav.navigate("identity") },
                     onTelegram = { nav.navigate("telegram") },
                     onChannels = { nav.navigate("channels") },

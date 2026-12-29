@@ -80,10 +80,31 @@ pub(crate) fn save_identity(data_dir: &Path, id: &PublisherIdentity) -> anyhow::
     Ok(())
 }
 
+pub(crate) fn sqlite_diag(conn: &Connection) -> (String, bool) {
+    let ver: String = conn
+        .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+        .unwrap_or_else(|_| "unknown".to_string());
+    let fts5: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_compile_options WHERE compile_options LIKE 'ENABLE_FTS5%')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    (ver, fts5)
+}
+
 pub(crate) fn open_db(path: &Path) -> FfiResult<Connection> {
-    let conn = mv_store::open(path).map_err(|e| FfiError::runtime("E_DB", format!("{e}")))?;
-    mv_store::migrate(&conn, "mediavault")
-        .map_err(|e| FfiError::runtime("E_DB", format!("migrate: {e}")))?;
+    let conn = mv_store::open(path)
+        .map_err(|e| FfiError::runtime("E_DB", format!("open {}: {e}", path.display())))?;
+    if let Err(e) = mv_store::migrate(&conn, "mediavault") {
+        let (ver, fts5) = sqlite_diag(&conn);
+        return Err(FfiError::runtime(
+            "E_DB",
+            format!("migrate {} (sqlite={ver}, fts5={fts5}): {e}", path.display()),
+        ));
+    }
     Ok(conn)
 }
 
@@ -253,11 +274,11 @@ impl MediaVaultCore {
     /// mutex across async connect (B-6).
     #[cfg(feature = "live-telegram")]
     fn transport(&self) -> FfiResult<Arc<mv_telegram::LiveTransport>> {
-        if let Some(t) = self.transport.lock().unwrap().as_ref() {
+        if let Some(t) = self.transport.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(t.clone());
         }
-        let _connect_guard = self.transport_connect_lock.lock().unwrap();
-        if let Some(t) = self.transport.lock().unwrap().as_ref() {
+        let _connect_guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = self.transport.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(t.clone());
         }
         let cfg = self.cfg()?;
@@ -276,7 +297,7 @@ impl MediaVaultCore {
         self.rt.block_on(t.connect()).map_err(FfiError::from)?;
         crate::mark_libsql_initialized_first();
         let arc = Arc::new(t);
-        *self.transport.lock().unwrap() = Some(arc.clone());
+        *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = Some(arc.clone());
         Ok(arc)
     }
 
@@ -354,7 +375,7 @@ impl MediaVaultCore {
     pub fn tg_logout(&self) -> FfiResult<()> {
         #[cfg(feature = "live-telegram")]
         {
-            let taken = self.transport.lock().unwrap().take();
+            let taken = self.transport.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(t) = taken {
                 self.rt.block_on(t.logout()).map_err(FfiError::from)?;
             }
@@ -670,19 +691,19 @@ impl MediaVaultCore {
         let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?;
         let cancel = CancellationToken::new();
         let token_key = release_id.unwrap_or("*").to_string();
-        self.cancel_tokens.lock().unwrap().insert(token_key.clone(), cancel.clone());
+        self.cancel_tokens.lock().unwrap_or_else(|e| e.into_inner()).insert(token_key.clone(), cancel.clone());
         let db_path = self.data_dir.join("mediavault.db");
         let manifests = self.rt.block_on(pipeline::publish_staged(
             &cfg, &db_path, &identity, t, &conn, release_id, cancel,
         ));
-        self.cancel_tokens.lock().unwrap().remove(&token_key);
+        self.cancel_tokens.lock().unwrap_or_else(|e| e.into_inner()).remove(&token_key);
         let manifests = manifests.map_err(FfiError::from)?;
         Ok(manifests.into_iter().map(|m| m.release_id).collect())
     }
 
     /// A11: cancel a running publish (engine CancellationToken).
     pub fn job_cancel(&self, release_id: &str) -> FfiResult<()> {
-        let mut tokens = self.cancel_tokens.lock().unwrap();
+        let mut tokens = self.cancel_tokens.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tok) = tokens.remove(release_id) {
             tok.cancel();
         } else if let Some(tok) = tokens.remove("*") {
@@ -801,7 +822,7 @@ impl MediaVaultCore {
         });
 
         let running = {
-            let tokens = self.cancel_tokens.lock().unwrap();
+            let tokens = self.cancel_tokens.lock().unwrap_or_else(|e| e.into_inner());
             tokens.contains_key(release_id) || tokens.contains_key("*")
         };
 
@@ -1060,7 +1081,7 @@ impl MediaVaultCore {
         let active_publish_releases: Vec<String> = self
             .cancel_tokens
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .keys()
             .cloned()
             .collect();
@@ -1096,6 +1117,12 @@ pub(crate) fn mv_doctor(data_dir: &Path, conn: &Connection, cfg: &Config) -> Doc
         name: "crypto KAT".into(),
         ok: kat,
         detail: if kat { "ok".into() } else { "FAIL".into() },
+    });
+    let (sqlite_ver, fts5_opt) = sqlite_diag(conn);
+    checks.push(DoctorCheck {
+        name: "sqlite engine".into(),
+        ok: sqlite_ver != "unknown",
+        detail: format!("sqlite={sqlite_ver}, fts5={fts5_opt}"),
     });
     let fts = mv_store::open_in_memory()
         .and_then(|mem| {

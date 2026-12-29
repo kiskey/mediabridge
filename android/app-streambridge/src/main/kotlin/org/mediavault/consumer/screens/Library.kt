@@ -5,7 +5,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
@@ -207,7 +207,7 @@ fun LibraryScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.weight(1f),
         ) {
-            items(rows, key = { it.optString("title_id") }) { r ->
+            itemsIndexed(rows, key = { index, r -> "${index}_${r.optString("title_id")}" }) { _, r ->
                 val titleId = r.optString("title_id")
                 val title = r.optString("primary_title").ifBlank { titleId }
                 val posterUrl = r.optString("poster_url").takeIf { it.isNotBlank() && it != "null" }

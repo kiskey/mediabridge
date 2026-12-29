@@ -1,6 +1,7 @@
 package org.mediavault.consumer
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -14,14 +15,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.mediavault.consumer.screens.*
+import org.mediavault.core.SbAndroidCore
 import org.mediavault.shared.MvColors
+import org.mediavault.shared.MvException
 import org.mediavault.shared.MvTheme
+import org.mediavault.shared.StartupErrorScreen
 
 /** Deep-link actions parsed from `streambridge://title/{id}` and `streambridge://import?d=...`. */
 sealed interface SbDeepLink {
@@ -35,17 +38,33 @@ class MainActivity : ComponentActivity() {
     private val pendingDeepLink = MutableStateFlow<SbDeepLink?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
         parseDeepLink(intent)?.let { pendingDeepLink.value = it }
         val app = application as SbApp
         setContent {
             MvTheme(MvColors.StreamBridgeAccent) {
-                SbRoot(
-                    app = app,
-                    deepLinkFlow = pendingDeepLink,
-                    onConsumeDeepLink = { pendingDeepLink.value = null },
-                )
+                var retryToken by remember { mutableIntStateOf(0) }
+                val core = remember(retryToken) { app.core ?: app.ensureInitialized() }
+                if (core == null) {
+                    val err = app.initError ?: MvException(
+                        """{"domain":"mv","code":"E_INIT","kind":"runtime","detail":"StreamBridgeCore not initialized","retriable":true}"""
+                    )
+                    StartupErrorScreen(
+                        appName = "StreamBridge",
+                        error = err,
+                        onRetry = {
+                            app.ensureInitialized()
+                            retryToken++
+                        },
+                    )
+                } else {
+                    SbRoot(
+                        core = core,
+                        deepLinkFlow = pendingDeepLink,
+                        onConsumeDeepLink = { pendingDeepLink.value = null },
+                    )
+                }
             }
         }
     }
@@ -77,7 +96,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun SbRoot(
-    app: SbApp,
+    core: SbAndroidCore,
     deepLinkFlow: MutableStateFlow<SbDeepLink?>,
     onConsumeDeepLink: () -> Unit,
 ) {
@@ -92,7 +111,7 @@ fun SbRoot(
         val link = pendingLink ?: return@LaunchedEffect
         when (link) {
             is SbDeepLink.OpenTitle -> {
-                nav.navigate("title/${android.net.Uri.encode(link.titleId)}") {
+                nav.navigate("title/${Uri.encode(link.titleId)}") {
                     launchSingleTop = true
                 }
             }
@@ -142,7 +161,7 @@ fun SbRoot(
         ) {
             composable("onboarding") {
                 OnboardingScreen(
-                    core = app.core,
+                    core = core,
                     onSignIn = { nav.navigate("telegram") },
                     onDone = {
                         // Pop onboarding so back never returns to it (B-27)
@@ -155,7 +174,7 @@ fun SbRoot(
             }
             composable("telegram") {
                 TelegramSignInScreen(
-                    core = app.core,
+                    core = core,
                     onDone = {
                         val popped = nav.popBackStack()
                         if (!popped) {
@@ -169,14 +188,14 @@ fun SbRoot(
             }
             composable("library") {
                 LibraryScreen(
-                    core = app.core,
-                    onOpenTitle = { id -> nav.navigate("title/${android.net.Uri.encode(id)}") },
+                    core = core,
+                    onOpenTitle = { id -> nav.navigate("title/${Uri.encode(id)}") },
                     onOpenDiscover = { nav.navigateTop("discover") },
                 )
             }
             composable("discover") {
                 DiscoverScreen(
-                    core = app.core,
+                    core = core,
                     onAddPublisher = {
                         importPrefill = ""
                         nav.navigate("import")
@@ -185,7 +204,7 @@ fun SbRoot(
             }
             composable("import") {
                 ImportScreen(
-                    core = app.core,
+                    core = core,
                     initialPayload = importPrefill,
                     onDone = {
                         importPrefill = ""
@@ -197,13 +216,13 @@ fun SbRoot(
                 route = "title/{id}",
                 arguments = listOf(navArgument("id") { type = NavType.StringType }),
             ) { entry ->
-                val id = android.net.Uri.decode(entry.arguments?.getString("id") ?: "")
+                val id = Uri.decode(entry.arguments?.getString("id") ?: "")
                 TitleDetailScreen(
-                    core = app.core,
+                    core = core,
                     titleId = id,
                     onPlay = { kind, playId ->
                         nav.navigate(
-                            "player/${android.net.Uri.encode(kind)}/${android.net.Uri.encode(playId)}"
+                            "player/${Uri.encode(kind)}/${Uri.encode(playId)}"
                         )
                     },
                 )
@@ -215,27 +234,27 @@ fun SbRoot(
                     navArgument("id") { type = NavType.StringType },
                 ),
             ) { entry ->
-                val kind = android.net.Uri.decode(entry.arguments?.getString("kind") ?: "movie")
-                val id = android.net.Uri.decode(entry.arguments?.getString("id") ?: "")
+                val kind = Uri.decode(entry.arguments?.getString("kind") ?: "movie")
+                val id = Uri.decode(entry.arguments?.getString("id") ?: "")
                 PlayerScreen(
-                    core = app.core,
+                    core = core,
                     kind = kind,
                     id = id,
                     onOpenStremio = { nav.navigate("stremio") },
                 )
             }
             composable("stremio") {
-                StremioScreen(app.core)
+                StremioScreen(core)
             }
             composable("doctor") {
-                DiagnosticsScreen(app.core)
+                DiagnosticsScreen(core)
             }
             composable("cache") {
-                CacheScreen(app.core)
+                CacheScreen(core)
             }
             composable("settings") {
                 SettingsScreen(
-                    core = app.core,
+                    core = core,
                     onTelegram = { nav.navigate("telegram") },
                     onImport = { nav.navigate("discover") },
                     onStremio = { nav.navigate("stremio") },
@@ -249,7 +268,7 @@ fun SbRoot(
 
 private fun androidx.navigation.NavController.navigateTop(route: String) {
     navigate(route) {
-        popUpTo(graph.findStartDestination().id) { saveState = true }
+        popUpTo("library") { saveState = true }
         launchSingleTop = true
         restoreState = true
     }

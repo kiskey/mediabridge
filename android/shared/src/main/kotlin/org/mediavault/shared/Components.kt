@@ -276,3 +276,49 @@ fun ConfirmDialog(
         },
     )
 }
+
+/** Shown instead of crashing the process when the native core fails to initialize. */
+@Composable
+fun StartupErrorScreen(
+    appName: String,
+    error: MvException,
+    onRetry: () -> Unit,
+) {
+    Surface(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                "$appName couldn't start",
+                style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(12.dp))
+            ErrorCard(
+                headline = error.headline,
+                detail = buildString {
+                    if (error.code.isNotBlank()) append("[${error.code}] ")
+                    append(error.detail.ifBlank { error.json })
+                },
+                retriable = true,
+                onRetry = onRetry,
+            )
+            Spacer(Modifier.height(16.dp))
+            Button(
+                onClick = onRetry,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("startup_retry_button"),
+            ) {
+                Text("Retry startup")
+            }
+        }
+    }
+}
+

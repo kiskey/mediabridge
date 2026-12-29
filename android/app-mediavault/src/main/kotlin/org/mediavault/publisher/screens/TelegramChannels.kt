@@ -108,11 +108,12 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                     enabled = apiId.trim().toLongOrNull() != null && apiHash.isNotBlank() && !busy,
                     modifier = Modifier.heightIn(min = 48.dp).testTag("tg_setup_continue"),
                     onClick = {
+                        val parsedId = apiId.trim().toLongOrNull() ?: return@Button
                         busy = true
                         error = null
                         scope.launch(Dispatchers.IO) {
                             try {
-                                ffi { core.tgSetup(apiId.trim().toLong(), apiHash.trim()) }
+                                ffi { core.tgSetup(parsedId, apiHash.trim()) }
                                 withContext(Dispatchers.Main) { busy = false; step = 1 }
                             } catch (e: MvException) {
                                 withContext(Dispatchers.Main) { busy = false; error = e }
@@ -426,14 +427,15 @@ fun ChannelsScreen(core: MvAndroidCore) {
                 Button(
                     enabled = (replicas.toLongOrNull() ?: 0L) >= 1L && !busy,
                     onClick = {
+                        val replicaCount = replicas.toLongOrNull()?.coerceAtLeast(1L) ?: 1L
                         busy = true
                         scope.launch(Dispatchers.IO) {
                             try {
-                                ffi { core.channelSetPolicy(policy, replicas.toLong().coerceAtLeast(1L)) }
+                                ffi { core.channelSetPolicy(policy, replicaCount) }
                                 withContext(Dispatchers.Main) {
                                     busy = false
                                     showPolicy = false
-                                    policySummary = "Policy: $policy • replicas: ${replicas.toLong()}"
+                                    policySummary = "Policy: $policy • replicas: $replicaCount"
                                 }
                             } catch (e: MvException) {
                                 withContext(Dispatchers.Main) { busy = false; error = e }
