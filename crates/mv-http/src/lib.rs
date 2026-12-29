@@ -278,7 +278,27 @@ pub async fn media_handler(core: Arc<dyn ServerCore>, method: Method, path_token
             return StatusCode::BAD_GATEWAY.into_response();
         }
     };
-    let (first, rest) = record_stream.into_future().await;
+    // 30.5 cold-start deadline: the FIRST record must arrive within this
+    // window or the client gets a clean, retriable 503. Before this fix the
+    // handler held the connection with NO response while the engine waited
+    // out a Telegram governor cooldown (FLOOD_PREMIUM_WAIT can be ~300s on
+    // free accounts — the GetFileRead class is global) or retried inside
+    // download.timeout_seconds(120)×max_retries(4) — the player sat in
+    // silence for minutes and then surfaced a bare "Source error".
+    const COLD_START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+    let (first, rest) = match tokio::time::timeout(COLD_START_DEADLINE, record_stream.into_future()).await
+    {
+        Ok(v) => v,
+        Err(_elapsed) => {
+            tracing::warn!(
+                "media cold-start deadline exceeded at {start}+{length} (governor cooldown or slow first record)"
+            );
+            let mut h = HeaderMap::new();
+            h.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return (StatusCode::SERVICE_UNAVAILABLE, h).into_response();
+        }
+    };
     let body = match first {
         // zero-length range (empty release): empty body, nothing to stream
         None => Body::empty(),

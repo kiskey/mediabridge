@@ -236,6 +236,16 @@ fun PlayerScreen(
                                 else -> {
                                     reconnecting = false
                                     recoveryAction = classified
+                                    // 30.5: when retries are exhausted on a
+                                    // transient failure, say WHY in plain words
+                                    // instead of a bare "Source error".
+                                    val hint = when (classified) {
+                                        PlayerRecoveryAction.RECONNECTING_RETRY ->
+                                            "Streaming could not start in time — Telegram may be throttling this account " +
+                                                "(cooldown after heavy activity such as discovery or integrity scans). " +
+                                                "Wait a minute and tap Retry."
+                                        else -> playbackError.message ?: "Playback interrupted"
+                                    }
                                     error = MvException(
                                         JSONObject()
                                             .put("domain", "playback")
@@ -244,7 +254,7 @@ fun PlayerScreen(
                                                 if (httpCause != null) "HTTP_$httpCause" else playbackError.errorCodeName,
                                             )
                                             .put("kind", "network")
-                                            .put("detail", playbackError.message ?: "Playback interrupted")
+                                            .put("detail", hint)
                                             .put("retriable", true)
                                             .toString()
                                     )

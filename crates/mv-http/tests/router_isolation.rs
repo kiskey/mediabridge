@@ -80,3 +80,101 @@ async fn stremio_search_route_matches_canonical_shape() {
     let _ = core;
 }
 
+// 30.5 cold-start deadline: a server whose engine cannot produce the first
+// record (Telegram governor cooldown / hung GetFile) must answer with a
+// RETRIABLE 503 (+ Retry-After) within the deadline — never hold the
+// connection silently for minutes (the pre-fix behavior behind the Android
+// "Source error after ~5 minutes" report).
+struct StalledEngine {
+    manifest: Arc<mv_protocol::Manifest>,
+}
+
+fn test_manifest() -> mv_protocol::Manifest {
+    serde_json::from_str(
+        r#"{
+        "schema": "mv.manifest", "major": 1, "minor": 1,
+        "manifest_hash": "h", "release_id": "rl_x", "revision": 0,
+        "title_id": "ti_x", "publisher_id": "pub_x",
+        "created_at": "2026-01-01T00:00:00Z", "published_at": "2026-01-01T00:00:00Z",
+        "title": {"kind": "movie", "primary_title": "X", "aliases": [], "genres": [], "external_ids": []},
+        "release": {"label": "", "original_filename": "x.mkv", "file_size": 16, "file_sha256": "abc",
+                        "video": {"codec": "h264", "resolution": "1080p"},
+                        "audio_tracks": [], "subtitle_tracks": []},
+        "provenance": {},
+        "encryption": {"aead": "XChaCha20-Poly1305", "format_version": 1, "record_size": 1048576,
+                       "record_count": 1, "nonce_prefix": "AAAAAAAAAAAAAAAAAAAAAA==",
+                       "dek_envelope": {"wrap_nonce": "AAAAAAAAAAAAAAAAAAAAAA==", "wrapped_dek": "AAAAAAAAAAAAAAAAAAAAAA=="},
+                       "encrypted_size": 32, "content_hash_algo": "sha256"},
+        "objects": [],
+        "publish_config": {"distribution_policy": "spread", "replica_count": 1, "object_target_bytes": 1800000000,
+                           "telegram_limits_at_publish": {"upload_max_fileparts": 4000, "effective_max_object_bytes": 2097152000},
+                           "upload_part_bytes": 524288, "client": {"app": "test", "version": "0"}},
+        "status": "active"
+    }"#,
+    )
+    .expect("test manifest parses")
+}
+
+#[async_trait::async_trait]
+impl ServerCore for StalledEngine {
+    fn session(&self, _t: &str) -> Option<ResolvedSession> {
+        Some(ResolvedSession { publisher_id: "pub_x".into(), release_id: "rl_x".into() })
+    }
+    fn create_session(&self, _p: &str, _r: &str) -> String { "tok".into() }
+    fn container_of(&self, _r: &str) -> Option<String> { Some("mkv".into()) }
+    fn catalog(&self, _k: &str, _s: Option<&str>, _skip: usize) -> Vec<CatalogMeta> { Vec::new() }
+    fn meta(&self, _k: &str, _id: &str) -> Option<MetaResponse> { None }
+    fn streams(&self, _k: &str, _id: &str) -> Vec<StreamResponse> { Vec::new() }
+    fn subtitles(&self, _k: &str, _id: &str) -> Vec<SubtitleResponse> { Vec::new() }
+    async fn read_range(
+        &self,
+        _r: &str,
+        _s: u64,
+        _l: u64,
+        _c: tokio_util::sync::CancellationToken,
+    ) -> Result<bytes::Bytes, String> {
+        Err("none".into())
+    }
+    fn manifest_of(&self, _r: &str) -> Option<Arc<mv_protocol::Manifest>> {
+        Some(self.manifest.clone())
+    }
+    async fn read_range_stream(
+        &self,
+        _r: &str,
+        _s: u64,
+        _l: u64,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<mv_http::RecordStream, String> {
+        // engine stuck: never yields and never errors (models a record fetch
+        // blocked behind a governor cooldown / hung Telegram read) until the
+        // handler's cancel fires.
+        // RecordStream = Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>
+        // — a NEVER-yielding stream (the stalled engine).
+        Ok(Box::pin(futures::stream::pending()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_first_record_returns_retriable_503_within_deadline() {
+    let core: Arc<dyn ServerCore> =
+        Arc::new(StalledEngine { manifest: Arc::new(test_manifest()) });
+    let router = mv_http::router(core, "org.test".into(), "127.0.0.1".into(), 9750);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+    let t0 = std::time::Instant::now();
+    let r = client
+        .get(format!("http://{addr}/m/tok"))
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .expect("server must ANSWER within the deadline");
+    let elapsed = t0.elapsed();
+    assert_eq!(r.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.headers().get("retry-after").is_some());
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "must answer within the cold-start deadline (took {elapsed:?})"
+    );
+}

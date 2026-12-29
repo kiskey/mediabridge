@@ -68,14 +68,22 @@ object StreamBridgeHelper {
 
     fun classifyPlaybackMessage(message: String?): PlayerRecoveryAction {
         if (message.isNullOrBlank()) return PlayerRecoveryAction.FATAL_ERROR
+        val m = message.lowercase()
         return when {
-            message.contains("404") || message.contains("expired", ignoreCase = true) ->
+            m.contains("404") || m.contains("expired") ->
                 PlayerRecoveryAction.REMINT_SAME_RELEASE
-            message.contains("502") || message.contains("503") || message.contains("timeout", ignoreCase = true) ->
+            // 30.5: "Source error" is ExoPlayer's generic IO failure — with the
+            // server's cold-start deadline it now arrives as a clean HTTP 503
+            // (Telegram governor cooldown / slow first record). These are ALL
+            // transient: retry, never declare FATAL on the first occurrence.
+            m.contains("502") || m.contains("503") || m.contains("timeout") ||
+                m.contains("source error") || m.contains("sockettimeout") ||
+                m.contains("unable to connect") || m.contains("connection") ||
+                m.contains("unexpected") || m.contains("io error") ->
                 PlayerRecoveryAction.RECONNECTING_RETRY
-            message.contains("416") || message.contains("range", ignoreCase = true) ->
+            m.contains("416") || m.contains("range") ->
                 PlayerRecoveryAction.RANGE_INTERNAL_ERROR
-            message.contains("withdrawn", ignoreCase = true) || message.contains("unavailable", ignoreCase = true) ->
+            m.contains("withdrawn") || m.contains("unavailable") ->
                 PlayerRecoveryAction.COPY_UNAVAILABLE
             else -> PlayerRecoveryAction.FATAL_ERROR
         }

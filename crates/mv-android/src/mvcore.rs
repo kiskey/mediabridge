@@ -316,7 +316,14 @@ impl MediaVaultCore {
                         session_path: session_path.clone(),
                     };
                     let mut t = mv_telegram::LiveTransport::new(lc);
-                    match rt.block_on(t.connect()) {
+                    // 30.5: bounded connect (same rationale as transport()).
+                    let connect_res = rt.block_on(async {
+                        tokio::time::timeout(std::time::Duration::from_secs(30), t.connect()).await
+                    });
+                    let connect_res = connect_res.unwrap_or_else(|_| {
+                        Err(mv_telegram::TelegramError::Other("connect timeout".into()))
+                    });
+                    match connect_res {
                         Ok(()) => {
                             crate::mark_libsql_initialized_first();
                             Some(Arc::new(t))
@@ -492,7 +499,20 @@ impl MediaVaultCore {
             session_path: self.data_dir.join(&cfg.telegram.session_file),
         };
         let mut t = mv_telegram::LiveTransport::new(lc);
-        self.rt.block_on(t.connect()).map_err(FfiError::from)?;
+        // 30.5: bounded transport connect — an unreachable Telegram host must
+        // fail fast with a clear code instead of hanging serve-start / URL
+        // minting for minutes inside block_on.
+        match self.rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), t.connect()).await
+        }) {
+            Ok(res) => res.map_err(FfiError::from)?,
+            Err(_) => {
+                return Err(FfiError::runtime(
+                    "E_CONNECT_TIMEOUT",
+                    "Telegram connect timed out (30s) — check network and try again",
+                ));
+            }
+        };
         crate::mark_libsql_initialized_first();
         let arc = Arc::new(t);
         *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = Some(arc.clone());
