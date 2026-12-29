@@ -344,14 +344,14 @@ fn mv_job_show_tracks_live_part_acks_and_release_status() {
     mv_store::migrate(&conn, "mediavault").unwrap();
     // Match pipeline.rs: staged_object has object_id="ob_0", upload_job has release_id='' & object_id="{rid}_ob_0".
     conn.execute(
-        "INSERT INTO staged_object(release_id, object_id, staging_path, encrypted_size, record_count, sha256) \
-         VALUES ('rl_live', 'ob_0', '/tmp/ob_0.enc', 2097152, 2, 'abc')",
+        "INSERT INTO staged_object(object_id, release_id, staging_path, object_sha256, encrypted_size, record_first, record_count, created_at) \
+         VALUES ('ob_0', 'rl_live', '/tmp/ob_0.enc', 'abc', 2097152, 0, 2, '2026-01-01T00:00:00Z')",
         [],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO upload_job(release_id, object_id, replica_index, channel_label, state, next_part, part_acks, updated_at) \
-         VALUES ('', 'rl_live_ob_0', 0, 's1', 'uploading', 2, ?1, 100)",
+         VALUES ('', 'rl_live_ob_0', 0, 's1', 'uploading', 2, ?1, '2026-01-01T00:00:00Z')",
         [vec![0b0000_0011u8]],
     )
     .unwrap();
@@ -380,8 +380,8 @@ fn mv_job_show_tracks_live_part_acks_and_release_status() {
     .unwrap();
     conn.execute(
         "INSERT INTO release(release_id, title_id, label, original_filename, file_size, encrypted_size, \
-         record_size, record_count, file_sha256, provenance, status) \
-         VALUES ('rl_live', 'tt_live', '1080p', 'live.mkv', 2000000, 2097152, 1048576, 2, 'abc', 'publisher_confirmed', 'active')",
+         record_size, record_count, file_sha256, provenance, status, nonce_prefix, dek_envelope) \
+         VALUES ('rl_live', 'tt_live', '1080p', 'live.mkv', 2000000, 2097152, 1048576, 2, 'abc', 'publisher_confirmed', 'active', X'000000000000000000000000', '{}')",
         [],
     )
     .unwrap();
