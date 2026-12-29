@@ -126,6 +126,18 @@ pub struct JobShowDto {
     pub record_count: u64,
     pub record_size: u64,
     pub running: bool,
+    #[serde(default)]
+    pub live_parts_done: u64,
+    #[serde(default)]
+    pub live_parts_total: u64,
+    #[serde(default)]
+    pub live_bytes_done: u64,
+    #[serde(default)]
+    pub live_bytes_total: u64,
+    #[serde(default)]
+    pub replica_count: u64,
+    #[serde(default)]
+    pub release_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

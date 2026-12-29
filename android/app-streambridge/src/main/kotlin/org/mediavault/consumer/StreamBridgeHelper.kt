@@ -131,4 +131,16 @@ object StreamBridgeHelper {
         val match = Regex("""FLOOD_WAIT[_\s:]*(\d+)""", RegexOption.IGNORE_CASE).find(detail)
         return match?.groupValues?.getOrNull(1)?.toLongOrNull()
     }
+
+    /** Normalizes E.164-style phone input while preserving a leading `+` when present. */
+    fun normalizePhoneNumber(raw: String): String {
+        val trimmed = raw.trim()
+        val hasPlus = trimmed.startsWith('+')
+        val digits = trimmed.filter { it in '0'..'9' }
+        return when {
+            digits.isEmpty() -> ""
+            hasPlus -> "+$digits"
+            else -> digits
+        }
+    }
 }

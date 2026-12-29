@@ -1,5 +1,6 @@
 package org.mediavault.publisher.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -44,6 +45,12 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
 
     WindowSecureEffect(true)
 
+    BackHandler(enabled = step in 1..3 && !busy) {
+        error = null
+        infoLine = null
+        step -= 1
+    }
+
     LaunchedEffect(resendCooldownSec) {
         if (resendCooldownSec > 0) {
             delay(1000L)
@@ -62,6 +69,46 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                         }
                         st.optBoolean("configured", false) -> step = 1
                     }
+                }
+            }
+        }
+    }
+
+    fun requestCode(isResend: Boolean = false) {
+        val cleanPhone = MetaReviewHelper.normalizePhoneNumber(phone)
+        if (cleanPhone.trimStart('+').length < 5) {
+            error = MvException(
+                """{"domain":"mv","code":"E_PHONE","kind":"usage","detail":"Enter a valid international phone number (for example +15551234567).","retriable":false}"""
+            )
+            return
+        }
+        busy = true
+        error = null
+        if (!isResend) infoLine = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                ffi { core.tgRequestCode(cleanPhone) }
+                val nowAuth = runCatching {
+                    JSONObject(core.tgStatus()).optBoolean("authorized", false)
+                }.getOrDefault(false)
+                withContext(Dispatchers.Main) {
+                    phone = cleanPhone
+                    busy = false
+                    if (nowAuth) {
+                        infoLine = "Telegram connected. Your session stays on this device."
+                        step = 4
+                    } else {
+                        resendCooldownSec = 60
+                        infoLine = "Verification code requested for $cleanPhone. Check your Telegram app's official Telegram chat first (SMS is secondary)."
+                        step = 2
+                    }
+                }
+            } catch (e: MvException) {
+                val wait = MetaReviewHelper.parseFloodWaitSeconds(e)
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    if (wait > 0) resendCooldownSec = wait
+                    error = e
                 }
             }
         }
@@ -140,32 +187,13 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                 Button(
                     enabled = phone.isNotBlank() && resendCooldownSec == 0 && !busy,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("tg_send_code"),
-                    onClick = {
-                        busy = true
-                        error = null
-                        scope.launch(Dispatchers.IO) {
-                            try {
-                                ffi { core.tgRequestCode(phone.trim()) }
-                                withContext(Dispatchers.Main) {
-                                    busy = false
-                                    resendCooldownSec = 60
-                                    step = 2
-                                }
-                            } catch (e: MvException) {
-                                val wait = MetaReviewHelper.parseFloodWaitSeconds(e)
-                                withContext(Dispatchers.Main) {
-                                    busy = false
-                                    if (wait > 0) resendCooldownSec = wait
-                                    error = e
-                                }
-                            }
-                        }
-                    },
+                    onClick = { requestCode(isResend = false) },
                 ) {
                     Text(if (resendCooldownSec > 0) "Wait ${resendCooldownSec}s before sending" else "Send code")
                 }
                 TextButton(
-                    onClick = { step = 0 },
+                    enabled = !busy,
+                    onClick = { error = null; infoLine = null; step = 0 },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) { Text("Change api_id / api_hash") }
             }
@@ -205,32 +233,19 @@ fun TelegramSignInScreen(core: MvAndroidCore, onDone: () -> Unit) {
                         }
                     },
                 ) { Text("Sign in") }
-                OutlinedButton(
-                    enabled = phone.isNotBlank() && resendCooldownSec == 0 && !busy,
-                    onClick = {
-                        busy = true
-                        error = null
-                        scope.launch(Dispatchers.IO) {
-                            try {
-                                ffi { core.tgRequestCode(phone.trim()) }
-                                withContext(Dispatchers.Main) {
-                                    busy = false
-                                    resendCooldownSec = 60
-                                    infoLine = "Code requested."
-                                }
-                            } catch (e: MvException) {
-                                val wait = MetaReviewHelper.parseFloodWaitSeconds(e)
-                                withContext(Dispatchers.Main) {
-                                    busy = false
-                                    if (wait > 0) resendCooldownSec = wait
-                                    error = e
-                                }
-                            }
-                        }
-                    },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("tg_resend_code"),
-                ) {
-                    Text(if (resendCooldownSec > 0) "Resend available in ${resendCooldownSec}s" else "Resend code")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        enabled = phone.isNotBlank() && resendCooldownSec == 0 && !busy,
+                        onClick = { requestCode(isResend = true) },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("tg_resend_code"),
+                    ) {
+                        Text(if (resendCooldownSec > 0) "Resend available in ${resendCooldownSec}s" else "Resend code")
+                    }
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { error = null; infoLine = null; code = ""; step = 1 },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text("Change phone number") }
                 }
             }
             3 -> {

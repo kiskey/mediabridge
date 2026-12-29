@@ -12,12 +12,11 @@
 //!   field guard immediately before invoking core methods, so `job_cancel`,
 //!   `job_list`, `job_show`, `serve_status`, and `telemetry` remain responsive
 //!   while `publish_start` or `discover_now` runs.
-//! - K.1 SQLite ordering: when compiled with `live-telegram` and Telegram
-//!   credentials already exist in `config.toml`, `init()` connects the
-//!   grammers/libsql transport handle BEFORE opening/migrating the rusqlite DB.
-//!   When credentials are not yet configured at first install, `init()` records
-//!   that checkpoint honestly; users should restart or complete setup before
-//!   opening additional DB handles on builds with bundled-symbol collision risk.
+//! - K.1 SQLite ordering: when compiled with `live-telegram`, `init()`
+//!   always initializes `grammers_session::storages::SqliteSession` (libsql)
+//!   BEFORE opening/migrating the rusqlite DB — even on first launch before
+//!   `api_id`/`api_hash` are entered — preventing the libsql/rusqlite symbol
+//!   initialization collision on first-time Telegram sign-in.
 //!
 //! Every FFI error is [`FfiError`] `{ domain, code, kind, detail, retriable }`
 //! mirroring the CLI `error: code=… kind=… detail=…` contract (§K.7); UI copy

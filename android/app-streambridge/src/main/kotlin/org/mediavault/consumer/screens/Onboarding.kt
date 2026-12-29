@@ -1,5 +1,6 @@
 package org.mediavault.consumer.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -172,25 +173,61 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
         }
     }
 
+    BackHandler(enabled = step in 1..3 && !busy) {
+        error = null
+        doneLine = null
+        step -= 1
+    }
+
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
-            val isAuth = runCatching {
-                JSONObject(ffi { core.tgStatus() }).optBoolean("authorized")
-            }.getOrDefault(false)
-            withContext(Dispatchers.Main) { authorized = isAuth }
+            val status = runCatching {
+                JSONObject(ffi { core.tgStatus() })
+            }.getOrNull()
+            val isAuth = status?.optBoolean("authorized", false) == true
+            val isConfigured = status?.optBoolean("configured", false) == true
+            withContext(Dispatchers.Main) {
+                authorized = isAuth
+                when {
+                    isAuth -> {
+                        step = 4
+                        doneLine = "Telegram connected. Your session stays on this device."
+                    }
+                    isConfigured -> step = 1
+                }
+            }
         }
     }
 
     fun requestLoginCode() {
+        val cleanPhone = StreamBridgeHelper.normalizePhoneNumber(phone)
+        if (cleanPhone.trimStart('+').length < 5) {
+            error = MvException(
+                """{"domain":"mv","code":"E_PHONE","kind":"usage","detail":"Enter a valid international phone number (for example +15551234567).","retriable":false}"""
+            )
+            return
+        }
         busy = true
         error = null
+        doneLine = null
         scope.launch(Dispatchers.IO) {
             try {
-                ffi { core.tgRequestCode(phone.trim()) }
+                ffi { core.tgRequestCode(cleanPhone) }
+                val nowAuth = runCatching {
+                    JSONObject(core.tgStatus()).optBoolean("authorized", false)
+                }.getOrDefault(false)
                 withContext(Dispatchers.Main) {
+                    phone = cleanPhone
                     busy = false
-                    resendSeconds = 60
-                    step = 2
+                    if (nowAuth) {
+                        authorized = true
+                        doneLine = "Signed in. Session active."
+                        step = 4
+                    } else {
+                        resendSeconds = 60
+                        doneLine = "Verification code requested for $cleanPhone. Check your Telegram app's official Telegram chat first (SMS is secondary)."
+                        step = 2
+                    }
                 }
             } catch (e: MvException) {
                 val floodWait = StreamBridgeHelper.parseFloodWaitSeconds(e.detail)
@@ -283,6 +320,7 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                         val parsedId = apiId.trim().toLongOrNull() ?: return@Button
                         busy = true
                         error = null
+                        doneLine = null
                         scope.launch(Dispatchers.IO) {
                             try {
                                 ffi { core.tgSetup(parsedId, apiHash.trim()) }
@@ -292,12 +330,16 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                             }
                         }
                     },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_continue"),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("sb_tg_continue"),
                 ) {
                     Text("Continue")
                 }
             }
             1 -> {
+                Text(
+                    "Enter your Telegram phone number in international format (for example +15551234567).",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
                 OutlinedTextField(
                     value = phone,
                     onValueChange = { phone = it },
@@ -308,14 +350,25 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                 Button(
                     enabled = phone.isNotBlank() && resendSeconds == 0 && !busy,
                     onClick = { requestLoginCode() },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_send_code"),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("sb_tg_send_code"),
                 ) {
                     Text(
                         if (resendSeconds > 0) "Wait ${resendSeconds}s" else "Send code"
                     )
                 }
+                TextButton(
+                    enabled = !busy,
+                    onClick = { error = null; doneLine = null; step = 0 },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_change_api"),
+                ) {
+                    Text("Change api_id / api_hash")
+                }
             }
             2 -> {
+                Text(
+                    "Enter the verification code sent to your Telegram app or phone.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
                 OutlinedTextField(
                     value = code,
                     onValueChange = { code = it },
@@ -360,6 +413,13 @@ fun TelegramSignInScreen(core: SbAndroidCore, onDone: () -> Unit) {
                     ) {
                         Text(if (resendSeconds > 0) "Resend in ${resendSeconds}s" else "Resend code")
                     }
+                }
+                TextButton(
+                    enabled = !busy,
+                    onClick = { error = null; doneLine = null; code = ""; step = 1 },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("sb_tg_change_phone"),
+                ) {
+                    Text("Change phone number")
                 }
             }
             3 -> {

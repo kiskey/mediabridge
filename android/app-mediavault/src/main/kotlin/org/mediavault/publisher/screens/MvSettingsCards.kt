@@ -68,8 +68,12 @@ fun MvTypedSettingsSection(
     var aiEnabled by remember(config) {
         mutableStateOf(ConfigSecretCodec.readTomlScalar(config, "enabled", "ai")?.toBooleanStrictOrNull() ?: false)
     }
+    var userToggledAi by remember(config) { mutableStateOf(false) }
     var aiModel by remember(config) {
         mutableStateOf(ConfigSecretCodec.readTomlString(config, "model", "ai") ?: "")
+    }
+    var aiBaseUrl by remember(config) {
+        mutableStateOf(ConfigSecretCodec.readTomlString(config, "base_url", "ai") ?: "https://openrouter.ai/api/v1")
     }
     var aiMode by remember(config) {
         mutableStateOf(ConfigSecretCodec.readTomlString(config, "mode", "ai") ?: "fill_gaps")
@@ -251,20 +255,62 @@ fun MvTypedSettingsSection(
         }
 
         // Card 3: AI Enrichment & Logging (AI key entered via masked field only)
+        val hasAnyKey = hasStoredAiKey || aiApiKeyDraft.isNotBlank()
+        val aiReadyNow = aiEnabled && aiModel.isNotBlank() && hasAnyKey
+        val aiChip = when {
+            aiReadyNow -> "Ready" to MvColors.StatusOk
+            !aiEnabled && (aiModel.isNotBlank() || hasAnyKey) -> "Disabled" to MvColors.StatusWarn
+            aiEnabled -> "Incomplete" to MvColors.StatusWarn
+            else -> "Off" to MvColors.StatusNeutral
+        }
         ElevatedCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Metadata AI & logging", style = MaterialTheme.typography.titleMedium)
-                Text("AI enrichment runs only when enabled and never alters confirmed fields.", style = MaterialTheme.typography.bodySmall)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Metadata AI & logging", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    StatusChip(aiChip.first, aiChip.second)
+                }
+                Text("Uses OpenRouter to extract metadata from filenames. Never overwrites your edited fields.", style = MaterialTheme.typography.bodySmall)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Enable AI metadata enrichment", modifier = Modifier.weight(1f))
-                    Switch(checked = aiEnabled, onCheckedChange = { aiEnabled = it })
+                    Switch(
+                        checked = aiEnabled,
+                        onCheckedChange = {
+                            userToggledAi = true
+                            aiEnabled = it
+                        },
+                        modifier = Modifier.testTag("mv_ai_enabled_switch"),
+                    )
                 }
                 OutlinedTextField(
                     value = aiModel,
-                    onValueChange = { aiModel = it },
-                    label = { Text("AI model ID") },
+                    onValueChange = {
+                        aiModel = it
+                        if (!aiEnabled && !userToggledAi && it.isNotBlank() && hasAnyKey) {
+                            aiEnabled = true
+                        }
+                    },
+                    label = { Text("OpenRouter model ID (e.g. openrouter/free)") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("mv_ai_model_input"),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    FilterChip(
+                        selected = aiModel.trim() == "openrouter/free",
+                        onClick = {
+                            aiModel = "openrouter/free"
+                            if (aiBaseUrl.isBlank()) aiBaseUrl = "https://openrouter.ai/api/v1"
+                            if (!aiEnabled && !userToggledAi && hasAnyKey) aiEnabled = true
+                        },
+                        label = { Text("Use openrouter/free") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                }
+                OutlinedTextField(
+                    value = aiBaseUrl,
+                    onValueChange = { aiBaseUrl = it },
+                    label = { Text("OpenRouter API base URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("mv_ai_base_url_input"),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
@@ -282,11 +328,16 @@ fun MvTypedSettingsSection(
                 }
                 OutlinedTextField(
                     value = aiApiKeyDraft,
-                    onValueChange = { aiApiKeyDraft = it },
+                    onValueChange = {
+                        aiApiKeyDraft = it
+                        if (!aiEnabled && !userToggledAi && it.isNotBlank()) {
+                            aiEnabled = true
+                        }
+                    },
                     label = {
                         Text(
-                            if (hasStoredAiKey) "AI API key (${ConfigSecretCodec.REDACTED_PLACEHOLDER} — leave blank to keep)"
-                            else "AI API key (optional)"
+                            if (hasStoredAiKey) "OpenRouter API key (${ConfigSecretCodec.REDACTED_PLACEHOLDER} — leave blank to keep)"
+                            else "OpenRouter API key"
                         )
                     },
                     visualTransformation = PasswordVisualTransformation(),
@@ -306,19 +357,28 @@ fun MvTypedSettingsSection(
                 OutlinedButton(
                     enabled = !busy,
                     onClick = {
+                        val trimmedModel = aiModel.trim()
+                        val trimmedKey = aiApiKeyDraft.trim()
+                        val trimmedUrl = aiBaseUrl.trim().ifBlank { "https://openrouter.ai/api/v1" }
+                        if (aiEnabled && (trimmedModel.isEmpty() || (trimmedKey.isEmpty() && !hasStoredAiKey))) {
+                            onValidationError("Enter both an OpenRouter model ID (e.g. openrouter/free) and API key before saving.")
+                            return@OutlinedButton
+                        }
                         var updated = config
                         updated = ConfigSecretCodec.upsertTomlScalar(updated, "enabled", aiEnabled.toString(), "ai")
-                        updated = ConfigSecretCodec.upsertTomlString(updated, "model", aiModel.trim(), "ai")
+                        updated = ConfigSecretCodec.upsertTomlString(updated, "provider", "openrouter", "ai")
+                        updated = ConfigSecretCodec.upsertTomlString(updated, "base_url", trimmedUrl, "ai")
+                        updated = ConfigSecretCodec.upsertTomlString(updated, "model", trimmedModel, "ai")
                         updated = ConfigSecretCodec.upsertTomlString(updated, "mode", aiMode, "ai")
-                        if (aiApiKeyDraft.isNotBlank()) {
-                            updated = ConfigSecretCodec.upsertTomlString(updated, "api_key", aiApiKeyDraft.trim(), "ai")
+                        if (trimmedKey.isNotEmpty()) {
+                            updated = ConfigSecretCodec.upsertTomlString(updated, "api_key", trimmedKey, "ai")
                         }
                         updated = ConfigSecretCodec.upsertTomlString(updated, "level", logLevel, "logging")
                         updated = ConfigSecretCodec.upsertTomlScalar(updated, "redact", "true", "logging")
                         onSave(updated)
                         aiApiKeyDraft = ""
                     },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("mv_save_ai_settings"),
                 ) { Text("Save AI & logging") }
             }
         }

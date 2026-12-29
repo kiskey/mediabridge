@@ -333,4 +333,92 @@ fn sb_stream_url_for_release_targets_exact_release_and_loopback() {
     assert!(core.stream_url_for_release("rl_missing", true).is_err());
 }
 
+#[test]
+fn mv_job_show_tracks_live_part_acks_and_release_status() {
+    let dir = tmpdir("mv-live-prog");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    core.channel_add("storage", "t.me/store_one", None, Some("s1")).unwrap();
+    core.channel_add("storage", "t.me/store_two", None, Some("s2")).unwrap();
 
+    let conn = mv_store::open(&dir.join("mediavault.db")).unwrap();
+    mv_store::migrate(&conn, "mediavault").unwrap();
+    // Match pipeline.rs: staged_object has object_id="ob_0", upload_job has release_id='' & object_id="{rid}_ob_0".
+    conn.execute(
+        "INSERT INTO staged_object(release_id, object_id, staging_path, encrypted_size, record_count, sha256) \
+         VALUES ('rl_live', 'ob_0', '/tmp/ob_0.enc', 2097152, 2, 'abc')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO upload_job(release_id, object_id, replica_index, channel_label, state, next_part, part_acks, updated_at) \
+         VALUES ('', 'rl_live_ob_0', 0, 's1', 'uploading', 2, ?1, 100)",
+        [vec![0b0000_0011u8]],
+    )
+    .unwrap();
+    drop(conn);
+
+    let list = core.job_list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].release_id, "rl_live");
+
+    let show = core.job_show("rl_live").unwrap();
+    assert_eq!(show.jobs.len(), 1);
+    assert_eq!(show.total_parts, 4);
+    assert_eq!(show.replica_count, 2);
+    assert_eq!(show.live_parts_total, 8);
+    assert_eq!(show.live_parts_done, 2);
+    assert_eq!(show.live_bytes_total, 4_194_304);
+    assert_eq!(show.live_bytes_done, 2 * 524_288);
+    assert_eq!(show.release_status, "staged");
+
+    // Once pipeline marks the release active, job_show reports completion cleanly.
+    let conn = mv_store::open(&dir.join("mediavault.db")).unwrap();
+    conn.execute(
+        "INSERT INTO title(title_id, kind, primary_title) VALUES ('tt_live', 'movie', 'Live Film')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO release(release_id, title_id, label, original_filename, file_size, encrypted_size, \
+         record_size, record_count, file_sha256, provenance, status) \
+         VALUES ('rl_live', 'tt_live', '1080p', 'live.mkv', 2000000, 2097152, 1048576, 2, 'abc', 'publisher_confirmed', 'active')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let done_show = core.job_show("rl_live").unwrap();
+    assert_eq!(done_show.release_status, "active");
+    assert_eq!(done_show.live_bytes_done, done_show.live_bytes_total);
+    assert_eq!(done_show.live_parts_done, done_show.live_parts_total);
+}
+
+#[test]
+fn mv_ai_extract_disabled_reports_actionable_config_error() {
+    let dir = tmpdir("mv-ai-cfg");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let cfg = core
+        .config_get()
+        .unwrap()
+        .replace("model = \"\"", "model = \"openrouter/free\"")
+        .replace("api_key = \"\"", "api_key = \"sk-or-v1-test\"");
+    core.config_save(&cfg).unwrap();
+
+    let err = core.ai_extract("The.Matrix.1999.1080p.mkv", "", "").unwrap_err();
+    assert_eq!(err.code, "E_AI_DISABLED");
+    assert!(err.detail.contains("turned OFF"), "{}", err.detail);
+}
+
+#[test]
+fn sb_tg_setup_trims_hash_and_marks_configured() {
+    let dir = tmpdir("sb-tg-setup");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    assert!(!core.tg_status().unwrap().configured);
+    core.tg_setup(123456, "  0123456789abcdef0123456789abcdef  ").unwrap();
+    assert!(core.tg_status().unwrap().configured);
+    let saved = core.config_get().unwrap();
+    assert!(saved.contains("api_id = 123456"), "{saved}");
+    assert!(saved.contains("api_hash = \"0123456789abcdef0123456789abcdef\""), "{saved}");
+    let err = core.tg_request_code("+1 ").unwrap_err();
+    assert!(matches!(err.code.as_str(), "E_PHONE" | "E_FEATURE"), "{err}");
+}

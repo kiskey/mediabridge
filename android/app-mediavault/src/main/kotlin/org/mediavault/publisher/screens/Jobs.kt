@@ -8,6 +8,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -81,6 +83,8 @@ fun JobsScreen(core: MvAndroidCore, onOpen: (String) -> Unit) {
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(state.groups, key = { it.releaseId }) { g ->
                 val serviceOwnsThis = runtime.activeReleaseId == g.releaseId
+                val isGroupPublished = (g.verifiedCount == g.totalCount && g.totalCount > 0) ||
+                    g.releaseStatus == "active" || g.releaseStatus == "published"
                 val phaseLabel: String
                 val chipColor: androidx.compose.ui.graphics.Color
                 when {
@@ -88,7 +92,7 @@ fun JobsScreen(core: MvAndroidCore, onOpen: (String) -> Unit) {
                         phaseLabel = runtime.phase.label
                         chipColor = MvColors.StatusBusy
                     }
-                    g.verifiedCount == g.totalCount && g.totalCount > 0 -> {
+                    isGroupPublished -> {
                         phaseLabel = "Published"
                         chipColor = MvColors.StatusOk
                     }
@@ -97,7 +101,7 @@ fun JobsScreen(core: MvAndroidCore, onOpen: (String) -> Unit) {
                         chipColor = MvColors.StatusFail
                     }
                     g.uploadingCount > 0 -> {
-                        // P0.2: journal says uploading_parts while service is NOT active -> interrupted/resumable
+                        // P0.2: journal says uploading while service is NOT active -> interrupted/resumable
                         phaseLabel = "Interrupted — Resumable"
                         chipColor = MvColors.StatusWarn
                     }
@@ -139,7 +143,13 @@ fun JobsScreen(core: MvAndroidCore, onOpen: (String) -> Unit) {
 }
 
 @Composable
-fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean = false) {
+fun JobDetailScreen(
+    core: MvAndroidCore,
+    releaseId: String,
+    autoStart: Boolean = false,
+    onBack: () -> Unit = {},
+    onBackToLibrary: () -> Unit = onBack,
+) {
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     val runtime by PublishCoordinator.state.collectAsStateWithLifecycle()
@@ -166,17 +176,30 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
         }
     }
 
-    fun refresh() = scope.launch(Dispatchers.IO) {
-        try {
-            val dto = JSONObject(ffi { core.jobShow(releaseId) })
-            val rel = runCatching { JSONObject(core.releaseShow(releaseId)) }.getOrNull()
-            withContext(Dispatchers.Main) {
-                showDto = dto
-                if (rel != null) releaseMeta = rel
+    suspend fun loadStateFromCore(): Boolean {
+        return withContext(Dispatchers.IO) {
+            try {
+                val dto = JSONObject(ffi { core.jobShow(releaseId) })
+                val rel = runCatching { JSONObject(core.releaseShow(releaseId)) }.getOrNull()
+                val arr = dto.optJSONArray("jobs") ?: JSONArray()
+                val jobList = (0 until arr.length()).map { arr.getJSONObject(it) }
+                val relStatus = rel?.optString("status").orEmpty()
+                    .ifBlank { dto.optString("release_status", "") }
+                val published = MetaReviewHelper.isReleasePublished(jobList, relStatus)
+                withContext(Dispatchers.Main) {
+                    showDto = dto
+                    if (rel != null) releaseMeta = rel
+                }
+                published
+            } catch (e: MvException) {
+                withContext(Dispatchers.Main) { error = e }
+                false
             }
-        } catch (e: MvException) {
-            withContext(Dispatchers.Main) { error = e }
         }
+    }
+
+    fun refresh() {
+        scope.launch { loadStateFromCore() }
     }
 
     fun triggerServiceStart() {
@@ -185,8 +208,8 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
     }
 
     LaunchedEffect(releaseId) {
-        refresh()
-        if (autoStart && !didAutoStart && !serviceOwnsThis) {
+        val alreadyPublished = loadStateFromCore()
+        if (autoStart && !didAutoStart && !serviceOwnsThis && !alreadyPublished) {
             didAutoStart = true
             triggerServiceStart()
         }
@@ -195,7 +218,7 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
     LaunchedEffect(serviceOwnsThis, runtime.phase) {
         if (serviceOwnsThis) {
             while (true) {
-                delay(1500L)
+                delay(1000L)
                 withContext(Dispatchers.IO) {
                     runCatching { JSONObject(core.jobShow(releaseId)) }.onSuccess { dto ->
                         withContext(Dispatchers.Main) { showDto = dto }
@@ -203,7 +226,7 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
                 }
             }
         } else {
-            refresh()
+            loadStateFromCore()
         }
     }
 
@@ -214,18 +237,58 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
     val encryptedSize = liveSnapshot?.optLong("encrypted_size", 0L) ?: 0L
     val totalParts = liveSnapshot?.optLong("total_parts", 0L) ?: 0L
 
-    val allVerified = jobs.isNotEmpty() && jobs.all { it.optString("state") == "verified" }
-    val hasFailed = jobs.any {
+    val liveBytesTotal = (liveSnapshot?.optLong("live_bytes_total", 0L) ?: 0L)
+        .takeIf { it > 0L } ?: if (serviceOwnsThis && runtime.bytesTotal > 0L) runtime.bytesTotal else encryptedSize
+    val liveBytesDone = if (liveSnapshot?.has("live_bytes_done") == true) {
+        liveSnapshot.optLong("live_bytes_done", 0L)
+    } else if (serviceOwnsThis) {
+        runtime.bytesDone
+    } else {
+        stats?.optLong("bytes_uploaded", 0L) ?: 0L
+    }
+    val livePartsTotal = (liveSnapshot?.optLong("live_parts_total", 0L) ?: 0L)
+        .takeIf { it > 0L } ?: if (serviceOwnsThis && runtime.partsTotal > 0L) runtime.partsTotal else totalParts
+    val livePartsDone = if (liveSnapshot?.has("live_parts_done") == true) {
+        liveSnapshot.optLong("live_parts_done", 0L)
+    } else if (serviceOwnsThis) {
+        runtime.partsDone
+    } else {
+        stats?.optLong("parts_sent", 0L) ?: 0L
+    }
+    val replicaCount = (liveSnapshot?.optInt("replica_count", 1) ?: runtime.replicas).coerceAtLeast(1)
+    val releaseStatus = releaseMeta?.optString("status").orEmpty()
+        .ifBlank { liveSnapshot?.optString("release_status", "").orEmpty() }
+
+    val allVerified = MetaReviewHelper.isReleasePublished(jobs, releaseStatus)
+    val isPublished = !serviceOwnsThis && allVerified
+    val hasFailed = !isPublished && jobs.any {
         val s = it.optString("state")
         s == "failed" || s == "error" || s == "paused"
     }
-    val hasInterruptedUpload = !serviceOwnsThis && jobs.any { it.optString("state") == "uploading_parts" }
+    val hasInterruptedUpload = !serviceOwnsThis && !isPublished && jobs.any {
+        val s = it.optString("state")
+        s == "uploading_parts" || s == "uploading"
+    }
 
     val displayTitle = releaseMeta?.optString("primary_title")?.takeIf { it.isNotBlank() } ?: releaseId
 
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(displayTitle, style = MaterialTheme.typography.headlineSmall)
-        Text("Release: $releaseId", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.testTag("job_top_back_button"),
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+            }
+            Column(Modifier.weight(1f)) {
+                Text(displayTitle, style = MaterialTheme.typography.headlineSmall)
+                Text("Release: $releaseId", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+            }
+        }
 
         // Plain-language phase timeline
         Card(Modifier.fillMaxWidth()) {
@@ -233,7 +296,7 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
                 val statusChip = when {
                     serviceOwnsThis -> runtime.phase.label to MvColors.StatusBusy
                     runtime.pausedByTimeout && runtime.lastCompletedSummary != null -> "Paused (OS limit)" to MvColors.StatusWarn
-                    allVerified -> "Published & verified" to MvColors.StatusOk
+                    isPublished -> "Upload completed" to MvColors.StatusOk
                     hasInterruptedUpload -> "Interrupted — Resumable" to MvColors.StatusWarn
                     hasFailed -> "Paused / Needs retry" to MvColors.StatusFail
                     else -> "Ready to upload" to MvColors.StatusNeutral
@@ -243,9 +306,9 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
                     StatusChip(statusChip.first, statusChip.second)
                 }
                 val activeStep = when {
-                    allVerified -> 4
+                    isPublished -> 4
                     serviceOwnsThis && runtime.phase == PublishPhase.VERIFYING -> 3
-                    serviceOwnsThis || stats != null -> 2
+                    serviceOwnsThis || stats != null || liveBytesDone > 0L -> 2
                     else -> 1
                 }
                 val timeline = listOf("1. Staged", "2. Uploading", "3. Verifying copies", "4. Published")
@@ -263,11 +326,10 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
 
         if (runtime.pausedByTimeout && runtime.lastCompletedSummary != null) {
             InfoBanner(runtime.lastCompletedSummary!!, BannerTone.Warn)
-        } else if (runtime.lastCompletedReleaseId == releaseId && !serviceOwnsThis && allVerified) {
-            InfoBanner(
-                runtime.lastCompletedSummary ?: "Published — catalog snapshot and discovery updated.",
-                BannerTone.Ok,
-            )
+        } else if (isPublished) {
+            val doneBanner = runtime.lastCompletedSummary?.takeIf { runtime.lastCompletedReleaseId == releaseId }
+                ?: "Upload completed — verified on Telegram and catalog updated."
+            InfoBanner(doneBanner, BannerTone.Ok)
         }
 
         val activeError = runtime.lastError ?: error
@@ -280,10 +342,6 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
         }
 
         if (stats != null) {
-            val doneBytes = stats.optLong("bytes_uploaded", 0L)
-            val partsSent = stats.optLong("parts_sent", 0L)
-            val resumed = stats.optLong("resumed_parts_sent", 0L)
-            val retries = stats.optLong("part_retries", 0L)
             val floods = stats.optLong("flood_events", 0L)
             val floodBudget = stats.optLong("flood_event_budget", 64L)
             if (floods > 0) {
@@ -292,21 +350,51 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
                     BannerTone.Warn,
                 )
             }
-            DeterminateProgress(
-                done = doneBytes,
-                total = encryptedSize,
-                label = "${formatBytes(doneBytes)} / ${formatBytes(encryptedSize)} • $partsSent / $totalParts parts • retries $retries",
-            )
-            if (resumed > 0) {
+        }
+
+        if (serviceOwnsThis || isPublished || hasInterruptedUpload || liveBytesDone > 0L || stats != null) {
+            val shownDone = if (isPublished && liveBytesTotal > 0L) liveBytesTotal else liveBytesDone
+            val shownPartsDone = if (isPublished && livePartsTotal > 0L) livePartsTotal else livePartsDone
+            val pct = if (liveBytesTotal > 0L) {
+                ((shownDone.toDouble() / liveBytesTotal) * 100.0).toInt().coerceIn(0, 100)
+            } else 0
+
+            if (serviceOwnsThis && shownDone == 0L && shownPartsDone == 0L) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().height(6.dp))
+                    Text(
+                        if (liveBytesTotal > 0L) {
+                            "Starting upload (${formatBytes(liveBytesTotal)} across $replicaCount replica(s))… Running in foreground service; you can go back safely."
+                        } else {
+                            "Preparing encrypted chunks and connecting to Telegram…"
+                        },
+                        style = tabularLabelSmall(),
+                    )
+                }
+            } else if (liveBytesTotal > 0L) {
+                DeterminateProgress(
+                    done = shownDone,
+                    total = liveBytesTotal,
+                    label = buildString {
+                        append("$pct% • ${formatBytes(shownDone)} / ${formatBytes(liveBytesTotal)}")
+                        if (livePartsTotal > 0L) append(" • $shownPartsDone / $livePartsTotal parts")
+                        append(" • $replicaCount replica(s)")
+                        val retries = stats?.optLong("part_retries", 0L) ?: 0L
+                        if (retries > 0L) append(" • retries $retries")
+                    },
+                )
+            } else if (livePartsTotal > 0L) {
+                DeterminateProgress(
+                    done = shownPartsDone,
+                    total = livePartsTotal,
+                    label = "$shownPartsDone / $livePartsTotal parts ($replicaCount replica(s))",
+                )
+            }
+
+            val resumed = stats?.optLong("resumed_parts_sent", 0L) ?: 0L
+            if (resumed > 0L) {
                 Text("Resuming — $resumed acknowledged part(s) skipped cleanly.", style = MaterialTheme.typography.bodySmall)
             }
-        } else if (serviceOwnsThis || hasInterruptedUpload) {
-            val maxPart = jobs.maxOfOrNull { it.optLong("next_part", 0L) } ?: 0L
-            DeterminateProgress(
-                done = maxPart,
-                total = totalParts,
-                label = if (totalParts > 0) "Part $maxPart / $totalParts" else "Next part: $maxPart",
-            )
         }
 
         TextButton(
@@ -319,13 +407,14 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
         if (showAdvanced) {
             LazyColumn(Modifier.weight(1f)) {
                 items(jobs) { j ->
+                    val jState = j.optString("state")
                     ListRow(
                         title = "${j.optString("object_id")} / replica ${j.optInt("replica_index")}",
                         subtitle = "${j.optString("channel_label")} • next part ${j.optLong("next_part")} • file_id ${if (j.isNull("file_id")) "—" else j.optLong("file_id")}",
-                        chip = j.optString("state"),
-                        chipColor = when (j.optString("state")) {
+                        chip = jState,
+                        chipColor = when (jState) {
                             "verified" -> MvColors.StatusOk
-                            "uploading_parts" -> MvColors.StatusBusy
+                            "uploading_parts", "uploading" -> MvColors.StatusBusy
                             "pending" -> MvColors.StatusNeutral
                             else -> MvColors.StatusFail
                         },
@@ -345,36 +434,57 @@ fun JobDetailScreen(core: MvAndroidCore, releaseId: String, autoStart: Boolean =
             Spacer(Modifier.weight(1f))
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                enabled = !serviceOwnsThis && !allVerified,
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("job_publish_button"),
-                onClick = { triggerServiceStart() },
-            ) {
-                Text(
-                    when {
-                        serviceOwnsThis -> "Uploading in service…"
-                        allVerified -> "Published"
-                        hasInterruptedUpload -> "Resume publish"
-                        else -> "Start publish"
-                    }
-                )
-            }
-            if (serviceOwnsThis) {
+        if (serviceOwnsThis) {
+            Text(
+                "Upload continues in MediaVault's notification if you leave this screen.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("job_background_back_button"),
+                    onClick = onBack,
+                ) { Text("Back (background)") }
                 OutlinedButton(
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("job_cancel_retry_button"),
                     onClick = { confirmCancel = true },
-                ) { Text("Cancel") }
-            } else if (hasFailed) {
+                ) { Text("Cancel upload") }
+            }
+        } else if (isPublished) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("job_done_library_button"),
+                    onClick = onBackToLibrary,
+                ) { Text("Done — Back to Library") }
                 OutlinedButton(
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("job_cancel_retry_button"),
-                    onClick = {
-                        scope.launch(Dispatchers.IO) {
-                            runCatching { ffi { core.jobRetry(releaseId) } }
-                            triggerServiceStart()
-                        }
-                    },
-                ) { Text("Reset & retry") }
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("job_back_button"),
+                    onClick = onBack,
+                ) { Text("Back") }
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("job_publish_button"),
+                    onClick = { triggerServiceStart() },
+                ) {
+                    Text(if (hasInterruptedUpload) "Resume publish" else "Start publish")
+                }
+                if (hasFailed) {
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("job_cancel_retry_button"),
+                        onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { ffi { core.jobRetry(releaseId) } }
+                                triggerServiceStart()
+                            }
+                        },
+                    ) { Text("Reset & retry") }
+                } else {
+                    OutlinedButton(
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("job_back_button"),
+                        onClick = onBack,
+                    ) { Text("Back") }
+                }
             }
         }
     }

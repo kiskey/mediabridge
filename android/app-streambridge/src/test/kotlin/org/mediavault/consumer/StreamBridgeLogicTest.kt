@@ -73,4 +73,11 @@ class StreamBridgeLogicTest {
         assertEquals(45L, StreamBridgeHelper.parseFloodWaitSeconds("Telegram FLOOD_WAIT_45 occurred"))
         assertNull(StreamBridgeHelper.parseFloodWaitSeconds("Generic network timeout"))
     }
+
+    @Test
+    fun normalizePhoneNumberPreservesPlusAndStripsFormatting() {
+        assertEquals("+14155550100", StreamBridgeHelper.normalizePhoneNumber(" +1 (415) 555-0100 "))
+        assertEquals("447911123456", StreamBridgeHelper.normalizePhoneNumber("44 7911 123456"))
+        assertEquals("", StreamBridgeHelper.normalizePhoneNumber("-"))
+    }
 }

@@ -3,6 +3,7 @@ package org.mediavault.publisher
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.shared.ChecklistStep
+import org.mediavault.shared.ConfigSecretCodec
 import org.mediavault.shared.MvException
 
 /**
@@ -332,4 +333,31 @@ object MetaReviewHelper {
             onAction = onOpenAddMedia,
         ),
     )
+
+    fun normalizePhoneNumber(raw: String): String {
+        val trimmed = raw.trim()
+        val hasPlus = trimmed.startsWith('+')
+        val digits = trimmed.filter { it in '0'..'9' }
+        return when {
+            digits.isEmpty() -> ""
+            hasPlus -> "+$digits"
+            else -> digits
+        }
+    }
+
+    fun isAiConfigured(configToml: String): Boolean {
+        val enabled = ConfigSecretCodec.readTomlScalar(configToml, "enabled", "ai")?.toBooleanStrictOrNull() ?: false
+        val model = ConfigSecretCodec.readTomlString(configToml, "model", "ai").orEmpty()
+        val key = ConfigSecretCodec.readTomlString(configToml, "api_key", "ai").orEmpty()
+        return enabled && model.isNotBlank() && key.isNotBlank()
+    }
+
+    fun isReleasePublished(
+        jobs: List<JSONObject>,
+        releaseStatus: String,
+    ): Boolean {
+        val st = releaseStatus.trim().lowercase()
+        if (st == "active" || st == "published") return true
+        return jobs.isNotEmpty() && jobs.all { it.optString("state") == "verified" }
+    }
 }

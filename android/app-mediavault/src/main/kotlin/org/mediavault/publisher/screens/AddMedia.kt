@@ -38,6 +38,7 @@ fun AddMediaScreen(
     onOpenTelegram: () -> Unit,
     onOpenChannels: () -> Unit,
     onOpenIdentity: () -> Unit,
+    onOpenSettings: () -> Unit = {},
     onStaged: () -> Unit,
     onPublishNow: (String) -> Unit,
 ) {
@@ -66,6 +67,7 @@ fun AddMediaScreen(
     var busyStage by remember { mutableStateOf("") }
     var batchSummary by remember { mutableStateOf<String?>(null) }
     var infoLine by remember { mutableStateOf<String?>(null) }
+    var aiConfigActionNote by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<MvException?>(null) }
 
     val notifPermission = rememberLauncherForActivityResult(
@@ -228,6 +230,14 @@ fun AddMediaScreen(
     ) {
         Text("Add media", style = MaterialTheme.typography.headlineSmall)
         infoLine?.let { InfoBanner(it, BannerTone.Ok) }
+        aiConfigActionNote?.let { note ->
+            InfoBanner(
+                text = note,
+                tone = BannerTone.Warn,
+                action = onOpenSettings,
+                actionText = "Open Settings",
+            )
+        }
         batchSummary?.let { InfoBanner(it, BannerTone.Info) }
         missingSetupNote?.let { note ->
             InfoBanner(
@@ -426,6 +436,8 @@ fun AddMediaScreen(
                         busy = true
                         busyStage = "Requesting AI metadata enrichment…"
                         error = null
+                        infoLine = null
+                        aiConfigActionNote = null
                         scope.launch(Dispatchers.IO) {
                             try {
                                 val res = ffi { core.aiExtract(activeName.orEmpty(), "", "") }
@@ -433,7 +445,7 @@ fun AddMediaScreen(
                                     busy = false
                                     busyStage = ""
                                     if (res == "null" || res.isBlank()) {
-                                        infoLine = "No AI suggestion returned (configure [ai] under Settings → Advanced)."
+                                        aiConfigActionNote = "No AI suggestion returned. Check [ai] enabled, model (e.g. openrouter/free), and API key under Settings → Advanced."
                                     } else {
                                         val merge = MetaReviewHelper.mergeAiMeta(form, res)
                                         form = merge.form
@@ -441,7 +453,15 @@ fun AddMediaScreen(
                                     }
                                 }
                             } catch (e: MvException) {
-                                withContext(Dispatchers.Main) { busy = false; busyStage = ""; error = e }
+                                withContext(Dispatchers.Main) {
+                                    busy = false
+                                    busyStage = ""
+                                    if (e.code == "E_AI_DISABLED" || e.detail.contains("ai.", ignoreCase = true)) {
+                                        aiConfigActionNote = e.detail
+                                    } else {
+                                        error = e
+                                    }
+                                }
                             }
                         }
                     },

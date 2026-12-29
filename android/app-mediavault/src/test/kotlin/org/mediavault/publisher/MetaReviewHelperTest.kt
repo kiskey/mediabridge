@@ -98,4 +98,45 @@ class MetaReviewHelperTest {
         assertTrue(steps.first { it.id == "identity" }.done)
         assertFalse(steps.first { it.id == "backup" }.done)
     }
+
+    @Test
+    fun normalizePhoneNumberPreservesPlusAndStripsFormatting() {
+        assertEquals("+15551234567", MetaReviewHelper.normalizePhoneNumber(" +1 (555) 123-4567 "))
+        assertEquals("15551234567", MetaReviewHelper.normalizePhoneNumber("1-555-123-4567"))
+        assertEquals("", MetaReviewHelper.normalizePhoneNumber("   "))
+    }
+
+    @Test
+    fun isAiConfiguredAndReleasePublishedHelpersWork() {
+        val disabledCfg = """
+            [ai]
+            enabled = false
+            model = "openrouter/free"
+            api_key = "sk-or-test"
+        """.trimIndent()
+        assertFalse(MetaReviewHelper.isAiConfigured(disabledCfg))
+
+        val enabledCfg = """
+            [ai]
+            enabled = true
+            model = "openrouter/free"
+            api_key = "sk-or-test"
+        """.trimIndent()
+        assertTrue(MetaReviewHelper.isAiConfigured(enabledCfg))
+
+        assertTrue(MetaReviewHelper.isReleasePublished(emptyList(), "active"))
+        assertFalse(MetaReviewHelper.isReleasePublished(emptyList(), "staged"))
+        assertTrue(
+            MetaReviewHelper.isReleasePublished(
+                listOf(JSONObject("""{"state":"verified"}""")),
+                "staged",
+            )
+        )
+        assertFalse(
+            MetaReviewHelper.isReleasePublished(
+                listOf(JSONObject("""{"state":"uploading"}""")),
+                "staged",
+            )
+        )
+    }
 }

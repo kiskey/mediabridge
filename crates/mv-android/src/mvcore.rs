@@ -139,16 +139,22 @@ impl MediaVaultCore {
             .build()
             .map_err(|e| FfiError::runtime("E_RUNTIME", format!("tokio runtime: {e}")))?;
 
-        // K.1 ordering (B-7): initialize the grammers/libsql transport handle
-        // BEFORE opening any rusqlite connection when credentials are present.
+        // K.1 ordering (B-7): ALWAYS initialize grammers/libsql BEFORE opening any
+        // rusqlite connection — even on first launch when api_id == 0 — so entering
+        // Telegram credentials and requesting a code later in the same session never
+        // crashes due to delayed libsql initialization after rusqlite.
         #[cfg(feature = "live-telegram")]
         let pre_transport: Option<Arc<mv_telegram::LiveTransport>> = {
+            let session_file = load_cfg(&data_dir)
+                .map(|c| c.telegram.session_file)
+                .unwrap_or_else(|_| "session".to_string());
+            let session_path = data_dir.join(&session_file);
             if let Ok(cfg) = load_cfg(&data_dir) {
                 if cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty() {
                     let lc = mv_telegram::LiveConfig {
                         api_id: cfg.telegram.api_id as i32,
                         api_hash: cfg.telegram.api_hash.clone(),
-                        session_path: data_dir.join(&cfg.telegram.session_file),
+                        session_path: session_path.clone(),
                     };
                     let mut t = mv_telegram::LiveTransport::new(lc);
                     match rt.block_on(t.connect()) {
@@ -156,12 +162,32 @@ impl MediaVaultCore {
                             crate::mark_libsql_initialized_first();
                             Some(Arc::new(t))
                         }
-                        Err(_) => None,
+                        Err(_) => {
+                            let _ = rt.block_on(async {
+                                if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
+                                    crate::mark_libsql_initialized_first();
+                                    drop(sess);
+                                }
+                            });
+                            None
+                        }
                     }
                 } else {
+                    let _ = rt.block_on(async {
+                        if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
+                            crate::mark_libsql_initialized_first();
+                            drop(sess);
+                        }
+                    });
                     None
                 }
             } else {
+                let _ = rt.block_on(async {
+                    if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
+                        crate::mark_libsql_initialized_first();
+                        drop(sess);
+                    }
+                });
                 None
             }
         };
@@ -312,10 +338,16 @@ impl MediaVaultCore {
     pub fn tg_setup(&self, api_id: i64, api_hash: &str) -> FfiResult<()> {
         let mut cfg = self.cfg()?;
         cfg.telegram.api_id = api_id;
-        cfg.telegram.api_hash = api_hash.to_string();
+        cfg.telegram.api_hash = api_hash.trim().to_string();
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)
+        self.config_save(&txt)?;
+        #[cfg(feature = "live-telegram")]
+        {
+            let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        Ok(())
     }
 
     pub fn tg_status(&self) -> FfiResult<TgStatus> {
@@ -324,7 +356,13 @@ impl MediaVaultCore {
         // D9: status MUST call is_authorized (not just config presence).
         #[cfg(feature = "live-telegram")]
         let authorized = match self.transport() {
-            Ok(t) => self.rt.block_on(t.is_authorized()).unwrap_or(false),
+            Ok(t) => match self.rt.block_on(t.is_authorized()) {
+                Ok(auth) => auth,
+                Err(_) => {
+                    *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    false
+                }
+            },
             Err(_) => false,
         };
         #[cfg(not(feature = "live-telegram"))]
@@ -335,8 +373,23 @@ impl MediaVaultCore {
     /// Staged login step 1 (L1): send the login code.
     #[cfg(feature = "live-telegram")]
     pub fn tg_request_code(&self, phone: &str) -> FfiResult<()> {
+        let normalized = normalize_phone(phone);
+        if normalized.trim_start_matches('+').len() < 5 {
+            return Err(FfiError::usage(
+                "E_PHONE",
+                "Enter a valid international phone number (for example +15551234567).",
+            ));
+        }
         let t = self.transport()?;
-        self.rt.block_on(t.begin_login(phone)).map_err(FfiError::from)
+        match self.rt.block_on(t.begin_login(&normalized)) {
+            Ok(()) => Ok(()),
+            Err(mv_telegram::TelegramError::Other(_)) => {
+                *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let fresh = self.transport()?;
+                self.rt.block_on(fresh.begin_login(&normalized)).map_err(FfiError::from)
+            }
+            Err(e) => Err(FfiError::from(e)),
+        }
     }
 
     #[cfg(not(feature = "live-telegram"))]
@@ -585,6 +638,16 @@ impl MediaVaultCore {
     /// ai_extract with the engine's cache (ai_cache table).
     pub fn ai_extract(&self, filename: &str, folder: &str, hints: &str) -> FfiResult<String> {
         let cfg = self.cfg()?;
+        if !cfg.ai.enabled {
+            let has_model = !cfg.ai.model.trim().is_empty();
+            let has_key = !cfg.ai.api_key.trim().is_empty();
+            let msg = if has_model || has_key {
+                "AI model/key are saved in config, but 'Enable AI metadata enrichment' is turned OFF. Turn it on in Settings → Advanced → Metadata AI & logging and tap Save."
+            } else {
+                "AI enrichment is disabled. Open Settings → Advanced → Metadata AI & logging, enter your OpenRouter API key and model ID (for example openrouter/free), enable AI enrichment, and save."
+            };
+            return Err(FfiError::config("E_AI_DISABLED", msg));
+        }
         let out = map_anyhow(pipeline::ai_extract_cached(&cfg, &self.data_dir, filename, folder, hints))?;
         serde_json::to_string(&out).map_err(|e| FfiError::runtime("E_SERIALIZE", format!("{e}")))
     }
@@ -721,9 +784,11 @@ impl MediaVaultCore {
                 [],
             )?;
         } else {
+            let prefix = format!("{release_id}_ob_%");
             conn.execute(
-                "UPDATE upload_job SET state='pending', error=NULL, next_part=0 WHERE release_id=?1",
-                [release_id],
+                "UPDATE upload_job SET state='pending', error=NULL, next_part=0, part_acks=NULL \
+                 WHERE release_id=?1 OR object_id LIKE ?2",
+                rusqlite::params![release_id, prefix],
             )?;
         }
         Ok(())
@@ -737,10 +802,12 @@ impl MediaVaultCore {
         )?;
         let rows = st
             .query_map([], |r| {
+                let raw_rid: String = r.get(1)?;
+                let oid: String = r.get(2)?;
                 Ok(JobRow {
                     id: r.get(0)?,
-                    release_id: r.get(1)?,
-                    object_id: r.get(2)?,
+                    release_id: effective_release_id(&raw_rid, &oid),
+                    object_id: oid,
                     replica_index: r.get(3)?,
                     channel_label: r.get(4)?,
                     state: r.get(5)?,
@@ -755,30 +822,59 @@ impl MediaVaultCore {
     }
 
     /// A11 (B-17): detailed job view including persisted `publish_stats:<release_id>`,
-    /// staged/release encrypted size, and total upload parts for determinate progress.
+    /// live `part_acks` progress across replicas, and release completion status.
     pub fn job_show(&self, release_id: &str) -> FfiResult<JobShowDto> {
         let cfg = self.cfg()?;
         let conn = self.conn()?;
+        let obj_prefix = format!("{release_id}_ob_%");
         let mut st = conn.prepare(
-            "SELECT id, release_id, object_id, replica_index, channel_label, state, next_part, file_id, error, updated_at \
-             FROM upload_job WHERE release_id=?1 ORDER BY id",
+            "SELECT id, release_id, object_id, replica_index, channel_label, state, next_part, file_id, error, updated_at, part_acks \
+             FROM upload_job WHERE release_id=?1 OR object_id LIKE ?2 ORDER BY id",
         )?;
-        let jobs = st
-            .query_map([release_id], |r| {
-                Ok(JobRow {
-                    id: r.get(0)?,
-                    release_id: r.get(1)?,
-                    object_id: r.get(2)?,
-                    replica_index: r.get(3)?,
-                    channel_label: r.get(4)?,
-                    state: r.get(5)?,
-                    next_part: r.get(6)?,
-                    file_id: r.get(7)?,
-                    error: r.get(8)?,
-                    updated_at: r.get(9)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut jobs = Vec::new();
+        let mut bitmaps: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut mapped = st.query_map(rusqlite::params![release_id, &obj_prefix], |r| {
+            let raw_rid: String = r.get(1)?;
+            let oid: String = r.get(2)?;
+            let row = JobRow {
+                id: r.get(0)?,
+                release_id: effective_release_id(&raw_rid, &oid),
+                object_id: oid,
+                replica_index: r.get(3)?,
+                channel_label: r.get(4)?,
+                state: r.get(5)?,
+                next_part: r.get(6)?,
+                file_id: r.get(7)?,
+                error: r.get(8)?,
+                updated_at: r.get(9)?,
+            };
+            let acks: Option<Vec<u8>> = r.get(10)?;
+            Ok((row, acks))
+        })?;
+        for item in &mut mapped {
+            let (row, acks) = item?;
+            jobs.push(row);
+            bitmaps.push(acks);
+        }
+
+        let mut obj_sizes: HashMap<u64, u64> = HashMap::new();
+        if let Ok(mut ost) = conn.prepare(
+            "SELECT object_id, encrypted_size FROM staged_object WHERE release_id=?1 ORDER BY object_id",
+        ) {
+            if let Ok(rows) = ost.query_map([release_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (fallback_idx, entry) in rows.flatten().enumerate() {
+                    let parsed_idx = entry
+                        .0
+                        .strip_prefix("ob_")
+                        .and_then(|rest| rest.split('_').next())
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .unwrap_or(fallback_idx as u64);
+                    obj_sizes.insert(parsed_idx, entry.1.max(0) as u64);
+                }
+            }
+        }
 
         let (staged_enc, staged_recs): (i64, i64) = conn
             .query_row(
@@ -789,23 +885,84 @@ impl MediaVaultCore {
             )
             .unwrap_or((0, 0));
 
-        let (rel_enc, rel_recs, rel_rec_size): (i64, i64, i64) = conn
+        let (rel_enc, rel_recs, rel_rec_size, rel_status): (i64, i64, i64, String) = conn
             .query_row(
-                "SELECT encrypted_size, record_count, record_size FROM release WHERE release_id=?1",
+                "SELECT encrypted_size, record_count, record_size, status FROM release WHERE release_id=?1",
                 [release_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .unwrap_or((0, 0, (cfg.publish.record_size_mib.max(1) * 1024 * 1024) as i64));
+            .unwrap_or((
+                0,
+                0,
+                (cfg.publish.record_size_mib.max(1) * 1024 * 1024) as i64,
+                if staged_enc > 0 { "staged".into() } else { String::new() },
+            ));
 
         let encrypted_size = if staged_enc > 0 { staged_enc as u64 } else { rel_enc.max(0) as u64 };
         let record_count = if staged_recs > 0 { staged_recs as u64 } else { rel_recs.max(0) as u64 };
         let record_size = rel_rec_size.max(0) as u64;
         let part_bytes = cfg.publish.upload_part_bytes.max(1);
-        let total_parts = if encrypted_size > 0 {
+        let total_parts = if !obj_sizes.is_empty() {
+            obj_sizes.values().map(|s| s.div_ceil(part_bytes as u64)).sum()
+        } else if encrypted_size > 0 {
             encrypted_size.div_ceil(part_bytes as u64)
         } else {
             0
         };
+
+        let storage_channels: u64 = conn
+            .query_row("SELECT COUNT(*) FROM channel WHERE kind='storage'", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64;
+        let max_seen_replica = jobs
+            .iter()
+            .filter(|j| j.object_id.contains("_ob_"))
+            .map(|j| j.replica_index.max(0) as u64 + 1)
+            .max()
+            .unwrap_or(0);
+        let configured_replicas = if storage_channels > 0 {
+            (cfg.publish.replica_count as u64).min(storage_channels).max(1)
+        } else {
+            (cfg.publish.replica_count as u64).max(1)
+        };
+        let replica_count = configured_replicas.max(max_seen_replica);
+        let live_parts_total = total_parts.saturating_mul(replica_count);
+        let live_bytes_total = encrypted_size.saturating_mul(replica_count);
+
+        let mut live_parts_done: u64 = 0;
+        let mut live_bytes_done: u64 = 0;
+        for (job, acks_opt) in jobs.iter().zip(bitmaps.iter()) {
+            let obj_idx = job
+                .object_id
+                .rsplit_once("_ob_")
+                .and_then(|(_, idx)| idx.parse::<u64>().ok());
+            let obj_bytes = obj_idx
+                .and_then(|idx| obj_sizes.get(&idx).copied())
+                .unwrap_or(encrypted_size);
+            let obj_parts = if obj_bytes > 0 {
+                obj_bytes.div_ceil(part_bytes as u64)
+            } else {
+                0
+            };
+            if job.state == "verified" {
+                live_parts_done = live_parts_done.saturating_add(obj_parts);
+                live_bytes_done = live_bytes_done.saturating_add(obj_bytes);
+            } else {
+                let bitmap_parts = acks_opt
+                    .as_ref()
+                    .map(|b| b.iter().map(|byte| byte.count_ones() as u64).sum::<u64>())
+                    .unwrap_or(0);
+                let acked = if bitmap_parts > 0 {
+                    bitmap_parts
+                } else {
+                    job.next_part.max(0) as u64
+                };
+                let clamped_parts = if obj_parts > 0 { acked.min(obj_parts) } else { acked };
+                let row_bytes = clamped_parts.saturating_mul(part_bytes as u64);
+                live_parts_done = live_parts_done.saturating_add(clamped_parts);
+                live_bytes_done = live_bytes_done.saturating_add(if obj_bytes > 0 { row_bytes.min(obj_bytes) } else { row_bytes });
+            }
+        }
 
         let stats_raw = mv_store::get_setting(&conn, &format!("publish_stats:{release_id}")).ok().flatten();
         let stats = stats_raw.and_then(|v| {
@@ -826,6 +983,19 @@ impl MediaVaultCore {
             tokens.contains_key(release_id) || tokens.contains_key("*")
         };
 
+        if rel_status == "active" || rel_status == "published" {
+            live_parts_done = live_parts_total;
+            live_bytes_done = live_bytes_total;
+        } else if live_bytes_done == 0 {
+            if let Some(s) = &stats {
+                live_bytes_done = s.bytes_uploaded.min(live_bytes_total.max(s.bytes_uploaded));
+                live_parts_done = s.parts_sent.min(live_parts_total.max(s.parts_sent));
+            }
+        } else if live_bytes_total > 0 {
+            live_bytes_done = live_bytes_done.min(live_bytes_total);
+            live_parts_done = live_parts_done.min(live_parts_total);
+        }
+
         Ok(JobShowDto {
             release_id: release_id.to_string(),
             jobs,
@@ -836,6 +1006,12 @@ impl MediaVaultCore {
             record_count,
             record_size,
             running,
+            live_parts_done,
+            live_parts_total,
+            live_bytes_done,
+            live_bytes_total,
+            replica_count,
+            release_status: rel_status,
         })
     }
 
@@ -1175,3 +1351,33 @@ pub(crate) fn mv_doctor(data_dir: &Path, conn: &Connection, cfg: &Config) -> Doc
     ];
     DoctorReport { checks, budgets }
 }
+
+/// Normalizes user-entered international phone numbers (`+1 (555) 123-4567` -> `+15551234567`).
+pub(crate) fn normalize_phone(phone: &str) -> String {
+    let trimmed = phone.trim();
+    let has_plus = trimmed.starts_with('+');
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        String::new()
+    } else if has_plus {
+        format!("+{digits}")
+    } else {
+        digits
+    }
+}
+
+/// Engine `pipeline.rs` inserts `upload_job` rows with `release_id = ''` and
+/// `object_id = "{release_id}_ob_{index}"`. Recover the release ID cleanly.
+pub(crate) fn effective_release_id(raw_rid: &str, object_id: &str) -> String {
+    let t = raw_rid.trim();
+    if !t.is_empty() {
+        return t.to_string();
+    }
+    if let Some((prefix, _)) = object_id.rsplit_once("_ob_") {
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+    String::new()
+}
+

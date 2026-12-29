@@ -197,6 +197,7 @@ fun MvRoot(
                         onOpenTelegram = { nav.navigate("telegram") },
                         onOpenChannels = { nav.navigate("channels") },
                         onOpenIdentity = { nav.navigate("identity") },
+                        onOpenSettings = { nav.navigateTab("settings") },
                         onStaged = { nav.navigateTab("jobs") },
                         onPublishNow = { rid ->
                             nav.navigate("job/${Uri.encode(rid)}?autostart=true") {
@@ -220,13 +221,24 @@ fun MvRoot(
                 ) { entry ->
                     val rid = Uri.decode(entry.arguments?.getString("id") ?: "")
                     val autostart = entry.arguments?.getString("autostart") == "true"
-                    JobDetailScreen(core = core, releaseId = rid, autoStart = autostart)
+                    JobDetailScreen(
+                        core = core,
+                        releaseId = rid,
+                        autoStart = autostart,
+                        onBack = { nav.popBackStack() },
+                        onBackToLibrary = { nav.enterLibrary() },
+                    )
                 }
                 composable(
                     route = "job/{id}",
                     arguments = listOf(navArgument("id") { type = NavType.StringType }),
                 ) { entry ->
-                    JobDetailScreen(core = core, releaseId = Uri.decode(entry.arguments?.getString("id") ?: ""))
+                    JobDetailScreen(
+                        core = core,
+                        releaseId = Uri.decode(entry.arguments?.getString("id") ?: ""),
+                        onBack = { nav.popBackStack() },
+                        onBackToLibrary = { nav.enterLibrary() },
+                    )
                 }
                 composable("nostr") {
                     NostrScreen(core = core)

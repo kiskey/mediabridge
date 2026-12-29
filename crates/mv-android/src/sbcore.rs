@@ -68,16 +68,22 @@ impl StreamBridgeCore {
             .build()
             .map_err(|e| FfiError::runtime("E_RUNTIME", format!("tokio runtime: {e}")))?;
 
-        // K.1 ordering (B-7): initialize the grammers/libsql transport BEFORE
-        // opening any rusqlite connection when credentials are already present.
+        // K.1 ordering (B-7): ALWAYS initialize grammers/libsql BEFORE opening any
+        // rusqlite connection — even on first launch when api_id == 0 — so entering
+        // Telegram credentials and requesting a code later in the same session never
+        // crashes due to delayed libsql initialization after rusqlite.
         #[cfg(feature = "live-telegram")]
         let pre_transport: Option<Arc<mv_telegram::LiveTransport>> = {
+            let session_file = load_cfg(&data_dir)
+                .map(|c| c.telegram.session_file)
+                .unwrap_or_else(|_| "session".to_string());
+            let session_path = data_dir.join(&session_file);
             if let Ok(cfg) = load_cfg(&data_dir) {
                 if cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty() {
                     let lc = mv_telegram::LiveConfig {
                         api_id: cfg.telegram.api_id as i32,
                         api_hash: cfg.telegram.api_hash.clone(),
-                        session_path: data_dir.join(&cfg.telegram.session_file),
+                        session_path: session_path.clone(),
                     };
                     let mut t = mv_telegram::LiveTransport::new(lc);
                     match rt.block_on(t.connect()) {
@@ -85,12 +91,32 @@ impl StreamBridgeCore {
                             crate::mark_libsql_initialized_first();
                             Some(Arc::new(t))
                         }
-                        Err(_) => None,
+                        Err(_) => {
+                            let _ = rt.block_on(async {
+                                if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
+                                    crate::mark_libsql_initialized_first();
+                                    drop(sess);
+                                }
+                            });
+                            None
+                        }
                     }
                 } else {
+                    let _ = rt.block_on(async {
+                        if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
+                            crate::mark_libsql_initialized_first();
+                            drop(sess);
+                        }
+                    });
                     None
                 }
             } else {
+                let _ = rt.block_on(async {
+                    if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
+                        crate::mark_libsql_initialized_first();
+                        drop(sess);
+                    }
+                });
                 None
             }
         };
@@ -183,10 +209,16 @@ impl StreamBridgeCore {
     pub fn tg_setup(&self, api_id: i64, api_hash: &str) -> FfiResult<()> {
         let mut cfg = self.cfg()?;
         cfg.telegram.api_id = api_id;
-        cfg.telegram.api_hash = api_hash.to_string();
+        cfg.telegram.api_hash = api_hash.trim().to_string();
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
-        self.config_save(&txt)
+        self.config_save(&txt)?;
+        #[cfg(feature = "live-telegram")]
+        {
+            let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        Ok(())
     }
 
     pub fn tg_status(&self) -> FfiResult<TgStatus> {
@@ -195,7 +227,13 @@ impl StreamBridgeCore {
         // D9: live auth status, never just config presence.
         #[cfg(feature = "live-telegram")]
         let authorized = match self.transport() {
-            Ok(t) => self.rt.block_on(t.is_authorized()).unwrap_or(false),
+            Ok(t) => match self.rt.block_on(t.is_authorized()) {
+                Ok(auth) => auth,
+                Err(_) => {
+                    *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    false
+                }
+            },
             Err(_) => false,
         };
         #[cfg(not(feature = "live-telegram"))]
@@ -205,8 +243,24 @@ impl StreamBridgeCore {
 
     #[cfg(feature = "live-telegram")]
     pub fn tg_request_code(&self, phone: &str) -> FfiResult<()> {
+        let normalized = crate::mvcore::normalize_phone(phone);
+        if normalized.trim_start_matches('+').len() < 5 {
+            return Err(FfiError::usage(
+                "E_PHONE",
+                "Enter a valid international phone number (for example +15551234567).",
+            ));
+        }
         let t = self.transport()?;
-        self.rt.block_on(t.begin_login(phone)).map_err(FfiError::from)
+        match self.rt.block_on(t.begin_login(&normalized)) {
+            Ok(()) => Ok(()),
+            Err(mv_telegram::TelegramError::Other(_)) => {
+                // Clear stale/disconnected SenderPool before propagating so the next attempt reconnects cleanly.
+                *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let fresh = self.transport()?;
+                self.rt.block_on(fresh.begin_login(&normalized)).map_err(FfiError::from)
+            }
+            Err(e) => Err(FfiError::from(e)),
+        }
     }
 
     #[cfg(not(feature = "live-telegram"))]

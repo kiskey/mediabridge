@@ -114,6 +114,7 @@ data class ReleaseJobGroup(
     val failedCount: Int,
     val pendingCount: Int,
     val maxNextPart: Long,
+    val releaseStatus: String = "",
 )
 
 data class JobsUiState(
@@ -138,25 +139,29 @@ class JobsViewModel(private val core: MvAndroidCore) : ViewModel() {
             try {
                 val arr = JSONArray(ffi { core.jobList() })
                 val rows = (0 until arr.length()).map { arr.getJSONObject(it) }
-                val titles = runCatching {
+                val releasesById = runCatching {
                     val libs = JSONArray(core.libraryList())
                     (0 until libs.length()).associate { i ->
                         val o = libs.getJSONObject(i)
-                        o.optString("release_id") to o.optString("title")
+                        o.optString("release_id") to (o.optString("title") to o.optString("status"))
                     }
                 }.getOrDefault(emptyMap())
 
                 val grouped = rows.groupBy { it.optString("release_id") }.map { (rid, items) ->
                     val verified = items.count { it.optString("state") == "verified" }
-                    val uploading = items.count { it.optString("state") == "uploading_parts" }
+                    val uploading = items.count {
+                        val s = it.optString("state")
+                        s == "uploading_parts" || s == "uploading"
+                    }
                     val failed = items.count {
                         val s = it.optString("state")
                         s == "failed" || s == "error" || s == "paused"
                     }
                     val pending = items.count { it.optString("state") == "pending" }
+                    val meta = releasesById[rid]
                     ReleaseJobGroup(
                         releaseId = rid,
-                        title = titles[rid]?.takeIf { it.isNotBlank() } ?: rid,
+                        title = meta?.first?.takeIf { it.isNotBlank() } ?: rid,
                         rows = items,
                         verifiedCount = verified,
                         totalCount = items.size,
@@ -164,6 +169,7 @@ class JobsViewModel(private val core: MvAndroidCore) : ViewModel() {
                         failedCount = failed,
                         pendingCount = pending,
                         maxNextPart = items.maxOfOrNull { it.optLong("next_part", 0L) } ?: 0L,
+                        releaseStatus = meta?.second.orEmpty(),
                     )
                 }
 

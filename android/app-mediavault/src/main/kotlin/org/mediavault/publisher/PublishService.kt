@@ -54,6 +54,9 @@ data class PublishRuntimeState(
     val liveJobSnapshot: JSONObject? = null,
     val bytesDone: Long = 0L,
     val bytesTotal: Long = 0L,
+    val partsDone: Long = 0L,
+    val partsTotal: Long = 0L,
+    val replicas: Int = 1,
 )
 
 /**
@@ -72,6 +75,12 @@ object PublishCoordinator {
                 phase = PublishPhase.PREPARING,
                 pausedByTimeout = false,
                 lastError = null,
+                liveJobSnapshot = null,
+                bytesDone = 0L,
+                bytesTotal = 0L,
+                partsDone = 0L,
+                partsTotal = 0L,
+                replicas = 1,
             )
         }
     }
@@ -86,21 +95,36 @@ object PublishCoordinator {
     internal fun onSnapshot(snapshot: JSONObject) {
         val rid = snapshot.optString("release_id")
         val stats = snapshot.optJSONObject("stats")
-        val enc = snapshot.optLong("encrypted_size", 0L)
-        val done = stats?.optLong("bytes_uploaded", 0L) ?: 0L
+        val totalBytes = snapshot.optLong("live_bytes_total", 0L)
+            .takeIf { it > 0L } ?: snapshot.optLong("encrypted_size", 0L)
+        val doneBytes = if (snapshot.has("live_bytes_done")) {
+            snapshot.optLong("live_bytes_done", 0L)
+        } else {
+            stats?.optLong("bytes_uploaded", 0L) ?: 0L
+        }
+        val totalParts = snapshot.optLong("live_parts_total", 0L)
+            .takeIf { it > 0L } ?: snapshot.optLong("total_parts", 0L)
+        val doneParts = if (snapshot.has("live_parts_done")) {
+            snapshot.optLong("live_parts_done", 0L)
+        } else {
+            stats?.optLong("parts_sent", 0L) ?: 0L
+        }
+        val replicaCount = snapshot.optInt("replica_count", 1).coerceAtLeast(1)
+        val relStatus = snapshot.optString("release_status", "")
         val jobs = snapshot.optJSONArray("jobs")
-        var allVerified = jobs != null && jobs.length() > 0
+        var allVerified = (jobs != null && jobs.length() > 0) ||
+            relStatus == "active" || relStatus == "published"
         var anyActive = false
         if (jobs != null) {
             for (i in 0 until jobs.length()) {
                 val st = jobs.getJSONObject(i).optString("state")
                 if (st != "verified") allVerified = false
-                if (st == "uploading_parts") anyActive = true
+                if (st == "uploading_parts" || st == "uploading") anyActive = true
             }
         }
         val nextPhase = when {
             allVerified -> PublishPhase.VERIFYING
-            anyActive || done > 0L -> PublishPhase.UPLOADING
+            anyActive || doneBytes > 0L || doneParts > 0L -> PublishPhase.UPLOADING
             else -> PublishPhase.PREPARING
         }
         _state.update { st ->
@@ -108,20 +132,34 @@ object PublishCoordinator {
             else st.copy(
                 phase = nextPhase,
                 liveJobSnapshot = snapshot,
-                bytesDone = done,
-                bytesTotal = enc,
+                bytesDone = doneBytes,
+                bytesTotal = totalBytes,
+                partsDone = doneParts,
+                partsTotal = totalParts,
+                replicas = replicaCount,
             )
         }
     }
 
     internal fun onDone(releaseId: String, summary: String, snapshot: JSONObject?) {
         _state.update { st ->
+            val snap = snapshot ?: st.liveJobSnapshot
+            val totalBytes = snap?.optLong("live_bytes_total", 0L)
+                ?.takeIf { it > 0L } ?: snap?.optLong("encrypted_size", 0L) ?: st.bytesTotal
+            val doneBytes = snap?.optLong("live_bytes_done", 0L)
+                ?.takeIf { it > 0L } ?: totalBytes
+            val totalParts = snap?.optLong("live_parts_total", 0L)
+                ?.takeIf { it > 0L } ?: snap?.optLong("total_parts", 0L) ?: st.partsTotal
             st.copy(
                 activeReleaseId = null,
                 phase = PublishPhase.DONE,
                 lastCompletedReleaseId = releaseId,
                 lastCompletedSummary = summary,
-                liveJobSnapshot = snapshot ?: st.liveJobSnapshot,
+                liveJobSnapshot = snap,
+                bytesDone = doneBytes.coerceAtLeast(totalBytes),
+                bytesTotal = totalBytes,
+                partsDone = totalParts,
+                partsTotal = totalParts,
                 lastError = null,
                 pausedByTimeout = false,
             )
@@ -268,16 +306,25 @@ class PublishService : Service() {
                     runCatching { JSONObject(core.jobShow(rid)) }.onSuccess { dto ->
                         PublishCoordinator.onSnapshot(dto)
                         val stats = dto.optJSONObject("stats")
-                        val totalBytes = dto.optLong("encrypted_size", 0L)
-                        val doneBytes = stats?.optLong("bytes_uploaded", 0L) ?: 0L
-                        val label = if (totalBytes > 0L) {
-                            "${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}"
+                        val totalBytes = dto.optLong("live_bytes_total", 0L)
+                            .takeIf { it > 0L } ?: dto.optLong("encrypted_size", 0L)
+                        val doneBytes = if (dto.has("live_bytes_done")) {
+                            dto.optLong("live_bytes_done", 0L)
                         } else {
-                            "Uploading encrypted records…"
+                            stats?.optLong("bytes_uploaded", 0L) ?: 0L
+                        }
+                        val doneParts = dto.optLong("live_parts_done", 0L)
+                        val totalParts = dto.optLong("live_parts_total", 0L)
+                        val label = when {
+                            totalBytes > 0L && totalParts > 0L ->
+                                "${formatBytes(doneBytes)} / ${formatBytes(totalBytes)} • $doneParts / $totalParts parts"
+                            totalBytes > 0L ->
+                                "${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}"
+                            else -> "Uploading encrypted records…"
                         }
                         notifyProgress(this@PublishService, rid, label, doneBytes, totalBytes)
                     }
-                    delay(1500L)
+                    delay(1000L)
                 }
             }
 
@@ -349,11 +396,14 @@ class PublishService : Service() {
 
     private fun buildCompletionSummary(snap: JSONObject?): String {
         val stats = snap?.optJSONObject("stats")
-        val doneBytes = stats?.optLong("bytes_uploaded", 0L) ?: snap?.optLong("encrypted_size", 0L) ?: 0L
+        val doneBytes = stats?.optLong("bytes_uploaded", 0L)?.takeIf { it > 0L }
+            ?: snap?.optLong("live_bytes_total", 0L)?.takeIf { it > 0L }
+            ?: snap?.optLong("encrypted_size", 0L)
+            ?: 0L
         return if (doneBytes > 0L) {
-            "Uploaded ${formatBytes(doneBytes)}; catalog snapshot and discovery updated."
+            "Upload completed (${formatBytes(doneBytes)}); catalog snapshot and discovery updated."
         } else {
-            "Uploaded, verified, and catalog snapshot updated."
+            "Upload completed, verified, and catalog snapshot updated."
         }
     }
 

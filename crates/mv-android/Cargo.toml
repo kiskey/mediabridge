@@ -41,10 +41,15 @@ live-telegram = [
     "mediavault/live-telegram",
     "streambridge/live-telegram",
     "mv-telegram/live-telegram",
+    "dep:grammers-session",
 ]
 live-nostr = ["mediavault/live-nostr", "streambridge/live-nostr", "mv-nostr/live-nostr"]
 # JNI bindings for the Android Gradle build (cdylib "mv_android").
 jni = ["dep:jni"]
+
+[dependencies.grammers-session]
+version = "0.12"
+optional = true
 
 [dependencies.jni]
 version = "0.21"
