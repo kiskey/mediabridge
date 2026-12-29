@@ -186,34 +186,42 @@ fn clone_mv(env: &mut JNIEnv, cls: &JObject) -> Result<Arc<MediaVaultCore>, FfiE
     if read_native_ptr(env, cls)? == 0 {
         return Err(FfiError::runtime("E_INIT", "core not initialized (nativePtr == 0)"));
     }
-    let guard = match unsafe { env.get_rust_field::<_, _, Option<Arc<MediaVaultCore>>>(cls, "nativePtr") } {
-        Ok(g) => g,
-        Err(e) => {
-            clear_pending_exception(env);
-            return Err(FfiError::runtime("E_JNI", format!("get_rust_field(mv): {e}")));
+    let res: Result<Option<Arc<MediaVaultCore>>, String> = {
+        let raw = unsafe { env.get_rust_field::<_, _, Option<Arc<MediaVaultCore>>>(cls, "nativePtr") };
+        match raw {
+            Ok(guard) => Ok(guard.as_ref().cloned()),
+            Err(e) => Err(e.to_string()),
         }
     };
-    guard
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| FfiError::runtime("E_INIT", "core not initialized"))
+    match res {
+        Ok(Some(core)) => Ok(core),
+        Ok(None) => Err(FfiError::runtime("E_INIT", "core not initialized")),
+        Err(msg) => {
+            clear_pending_exception(env);
+            Err(FfiError::runtime("E_JNI", format!("get_rust_field(mv): {msg}")))
+        }
+    }
 }
 
 fn clone_sb(env: &mut JNIEnv, cls: &JObject) -> Result<Arc<StreamBridgeCore>, FfiError> {
     if read_native_ptr(env, cls)? == 0 {
         return Err(FfiError::runtime("E_INIT", "core not initialized (nativePtr == 0)"));
     }
-    let guard = match unsafe { env.get_rust_field::<_, _, Option<Arc<StreamBridgeCore>>>(cls, "nativePtr") } {
-        Ok(g) => g,
-        Err(e) => {
-            clear_pending_exception(env);
-            return Err(FfiError::runtime("E_JNI", format!("get_rust_field(sb): {e}")));
+    let res: Result<Option<Arc<StreamBridgeCore>>, String> = {
+        let raw = unsafe { env.get_rust_field::<_, _, Option<Arc<StreamBridgeCore>>>(cls, "nativePtr") };
+        match raw {
+            Ok(guard) => Ok(guard.as_ref().cloned()),
+            Err(e) => Err(e.to_string()),
         }
     };
-    guard
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| FfiError::runtime("E_INIT", "core not initialized"))
+    match res {
+        Ok(Some(core)) => Ok(core),
+        Ok(None) => Err(FfiError::runtime("E_INIT", "core not initialized")),
+        Err(msg) => {
+            clear_pending_exception(env);
+            Err(FfiError::runtime("E_JNI", format!("get_rust_field(sb): {msg}")))
+        }
+    }
 }
 
 macro_rules! mv_call {
