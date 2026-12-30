@@ -918,7 +918,7 @@ impl StreamBridgeCore {
     /// same engine path as the global cycle, restricted to one bootstrap.
     pub fn sync_publisher(&self, publisher_id: &str) -> FfiResult<SyncReport> {
         let start = std::time::Instant::now();
-        let cfg = self.cfg()?;
+        let _cfg = self.cfg()?;
         let conn = self.conn()?;
         let pubs = self.stored_publishers(&conn)?;
         let target: Vec<Bootstrap> = pubs
@@ -1583,17 +1583,14 @@ impl StreamBridgeCore {
 
         let use_fts = if let Some(ref fq) = fts_query {
             // Confirm FTS5 table accepts the sanitized query before building the main CTE.
-            conn.query_row(
-                "SELECT 1 FROM catalog_fts WHERE catalog_fts MATCH ?1 LIMIT 1",
-                rusqlite::params![fq],
-                |_| Ok(()),
+            matches!(
+                conn.query_row(
+                    "SELECT 1 FROM catalog_fts WHERE catalog_fts MATCH ?1 LIMIT 1",
+                    rusqlite::params![fq],
+                    |_| Ok(()),
+                ),
+                Ok(()) | Err(rusqlite::Error::QueryReturnedNoRows)
             )
-            .map(|_| true)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(true),
-                _ => Ok(false),
-            })
-            .unwrap_or(false)
         } else {
             false
         };

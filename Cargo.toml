@@ -20,7 +20,6 @@ members = [
 [workspace.package]
 version = "3.0.0"
 edition = "2021"
-license = "MIT"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "sync", "time", "signal"] }
@@ -52,10 +51,8 @@ tempfile = "3"
 walkdir = "2"
 futures = "0.3"
 async-trait = "0.1"
-uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
 tokio-util = { version = "0.7", features = ["io"] }
-governor = "0.7"
 proptest = "1"
 secp256k1 = { version = "0.33", features = ["rand", "std"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

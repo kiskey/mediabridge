@@ -1,7 +1,7 @@
 //! mv-protocol: canonical JSON, schema versioning, manifest/catalog/bootstrap
 //! types + validation (SRD §6.6, §8, §11, §12).
 
-use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use base64::Engine as _;
 use sha2::{Digest, Sha256};

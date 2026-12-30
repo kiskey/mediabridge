@@ -116,26 +116,6 @@ impl BridgeCore {
         })
     }
 
-    fn release_row(&self, release_id: &str) -> Option<(String, String, Option<String>, i64)> {
-        // single lock acquisition: re-locking the same std Mutex here deadlocked
-        // every catalog route (first request never returned)
-        let conn = self.conn.lock().unwrap();
-        conn
-            .query_row(
-                "SELECT publisher_id, kind, container_of, size FROM catalog_entry WHERE release_id=?1",
-                [release_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        None::<String>,
-                        r.get::<_, i64>(3)?,
-                    ))
-                },
-            )
-            .ok()
-    }
-
     fn container_for(&self, release_id: &str) -> Option<String> {
         // single guard for the whole body: the previous double lock deadlocked
         // meta/stream routes on first request
