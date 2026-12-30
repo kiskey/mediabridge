@@ -212,4 +212,32 @@ class StreamBridgeLogicTest {
         assertEquals("r4k_hdr", org.mediavault.consumer.screens.selectBestEpisodeCopy(epS1E2.copies)?.releaseId)
         assertNull(org.mediavault.consumer.screens.selectBestEpisodeCopy(emptyList()))
     }
+
+    @Test
+    fun parseRetryAfterHeaderSecondsHandlesCaseNullKeysAndClamping() {
+        assertEquals(
+            5L,
+            org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(mapOf("Retry-After" to listOf("5"))),
+        )
+        assertEquals(
+            12L,
+            org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(mapOf("retry-after" to listOf(" 12 "))),
+        )
+        assertEquals(
+            60L,
+            org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(
+                mapOf<String?, List<String>>(
+                    null to listOf("HTTP/1.1 503"),
+                    "retry-after" to listOf("999"),
+                )
+            ),
+        )
+        assertEquals(
+            1L,
+            org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(mapOf("Retry-After" to listOf("0"))),
+        )
+        assertNull(org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(mapOf("Retry-After" to listOf("abc"))))
+        assertNull(org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(emptyMap<String, List<String>>()))
+        assertNull(org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(null))
+    }
 }

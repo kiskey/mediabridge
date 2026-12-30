@@ -506,15 +506,26 @@ fun PlayerScreen(
     }
 }
 
+/** audit §3.6 / §5.2: extract Retry-After (seconds) case-insensitively from Media3 headerFields. */
+internal fun parseRetryAfterHeaderSeconds(headerFields: Map<*, List<*>?>?): Long? {
+    val raw = headerFields
+        ?.entries
+        ?.firstOrNull { (key, _) -> (key as? String)?.equals("Retry-After", ignoreCase = true) == true }
+        ?.value
+        ?.firstOrNull()
+        ?.toString()
+        ?.trim()
+        ?: return null
+    return raw.toLongOrNull()?.coerceIn(1L, 60L)
+}
+
 /** audit §5.2: read Retry-After (seconds) from Media3's InvalidResponseCodeException. */
 private fun extractRetryAfterSeconds(error: Throwable?): Long? {
     var cur: Throwable? = error
     var depth = 0
     while (cur != null && depth < 12) {
         if (cur is HttpDataSource.InvalidResponseCodeException) {
-            cur.responseHeaders?.get("Retry-After")?.firstOrNull()?.trim()?.toLongOrNull()?.let {
-                return it.coerceIn(1, 60)
-            }
+            parseRetryAfterHeaderSeconds(cur.headerFields)?.let { return it }
         }
         cur = cur.cause
         depth++
