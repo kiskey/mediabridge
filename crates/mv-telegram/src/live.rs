@@ -163,6 +163,34 @@ impl LiveTransport {
         self.channel_hashes.lock().unwrap().insert(channel_id, hash);
     }
 
+    /// Playback-audit G-1: re-resolve a channel's access hash from the
+    /// account's dialogs, ALWAYS rescanning (a cached hash may be the stale
+    /// one that just caused CHANNEL_PRIVATE). Returns the fresh hash.
+    pub async fn re_resolve_channel_fresh(&self, channel_id: i64) -> Result<i64, TelegramError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        tracing::warn!("G-1: re_resolve_channel_fresh({channel_id}): scanning account dialogs for a fresh access hash");
+        let client = self.client()?;
+        let mut dialogs = client.iter_dialogs();
+        loop {
+            match dialogs.next().await {
+                Ok(Some(d)) => {
+                    if let gc::peer::Peer::Channel(ch) = &d.peer {
+                        if ch.raw.id == channel_id {
+                            let hash = ch.raw.access_hash.unwrap_or(0);
+                            self.channel_hashes.lock().unwrap().insert(channel_id, hash);
+                            tracing::warn!("G-1: dialog scan found channel {channel_id} — fresh hash learned");
+                            return Ok(hash);
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return Err(Self::map_err(&e)),
+            }
+        }
+        tracing::warn!("G-1: dialog scan finished — channel {channel_id} NOT in account dialogs");
+        Err(TelegramError::ChannelAccessDenied)
+    }
+
     /// Learn the access hash for `channel_id` by scanning the account's
     /// dialogs (used when a discovered channel was added by id).
     pub async fn learn_channel_hash(&self, channel_id: i64) -> Result<bool, TelegramError> {
@@ -546,6 +574,11 @@ impl TelegramTransport for LiveTransport {
     /// Review 3.0 §6.3: enumerate the account's dialogs once, extract channel
     /// descriptors, and cache each learned access hash internally. Access
     /// hashes never leave this transport.
+    async fn re_resolve_channel(&self, channel_id: i64) -> Result<i64, TelegramError> {
+        // ignore any cached value — the point is to learn a FRESH hash
+        self.re_resolve_channel_fresh(channel_id).await
+    }
+
     async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
         let client = self.client()?;
         let mut dialogs = client.iter_dialogs();
@@ -823,6 +856,13 @@ impl TelegramTransport for LiveTransport {
                     if let Some(tl::enums::MessageMedia::Document(d)) = inner.media {
                         if let Some(tl::enums::Document::Document(d2)) = d.document {
                             let mut nd = doc.clone();
+                            // Playback-audit G-1: rebuild the FULL document
+                            // reference — the CURRENT file_reference AND the
+                            // CURRENT document access_hash (both are returned
+                            // by getMessages; the old code only refreshed the
+                            // file_reference and left a stale document hash in
+                            // place, so the retried GetFile kept failing).
+                            nd.access_hash = d2.access_hash.to_string();
                             nd.file_reference = base64::Engine::encode(
                                 &base64::engine::general_purpose::STANDARD,
                                 &d2.file_reference,

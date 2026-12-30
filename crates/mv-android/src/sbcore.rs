@@ -24,6 +24,11 @@ struct ServeHandle {
     shutdown: CancellationToken,
     bind: String,
     port: u16,
+    /// Playback-audit P1: liveness of the axum serve task. Flipped to false
+    /// when the task exits (bind failure, panic, graceful shutdown) —
+    /// `serve_status_inner` reports running ONLY while this is true, so a
+    /// dead listener can no longer look healthy to the UI/URL-mint path.
+    task_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Follow-up audit §2: shared incremental progress for one discovery run.
@@ -1401,12 +1406,18 @@ impl StreamBridgeCore {
         let shutdown = CancellationToken::new();
         let router = mv_http::router(core, addon_id, advertise, port);
         let tok = shutdown.clone();
+        let task_alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_for_task = task_alive.clone();
         self.rt.spawn(async move {
-            let _ = axum::serve(listener, router)
+            let res = axum::serve(listener, router)
                 .with_graceful_shutdown(async move { tok.cancelled().await })
                 .await;
+            // any exit — error, panic-adjacent return or graceful shutdown —
+            // must flip liveness so status stops reporting running=true
+            alive_for_task.store(false, std::sync::atomic::Ordering::Relaxed);
+            let _ = res;
         });
-        let h = ServeHandle { shutdown, bind, port };
+        let h = ServeHandle { shutdown, bind, port, task_alive };
         let st = self.serve_status_inner(&h);
         *guard = Some(h);
         Ok(st)
@@ -1427,8 +1438,13 @@ impl StreamBridgeCore {
             .as_ref()
             .map(|c| c.network.advertise_host.clone())
             .unwrap_or_else(|| "127.0.0.1".into());
+        // Playback-audit P1: running = handle exists AND the serve task is
+        // still alive (the old code reported running=true unconditionally).
+        let running = h
+            .task_alive
+            .load(std::sync::atomic::Ordering::Relaxed);
         ServeStatus {
-            running: true,
+            running,
             bind: h.bind.clone(),
             port: h.port,
             stremio_url: format!("http://{advertise}:{}/stremio/manifest.json", h.port),

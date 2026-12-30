@@ -151,6 +151,10 @@ impl TelegramTransport for CountingTransport {
     async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
         self.inner.list_dialog_channels().await
     }
+    async fn re_resolve_channel(&self, _channel_id: i64) -> Result<i64, TelegramError> {
+        self.inner.list_dialog_channels().await?; // refresh path: rescan dialogs
+        Ok(0) // mock hash never validated
+    }
     async fn begin_upload(
         &self,
         file_id: i64,
@@ -1742,6 +1746,10 @@ impl TelegramTransport for StagingSnapshotTransport {
     }
     async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
         self.inner.list_dialog_channels().await
+    }
+    async fn re_resolve_channel(&self, _channel_id: i64) -> Result<i64, TelegramError> {
+        self.inner.list_dialog_channels().await?; // refresh path: rescan dialogs
+        Ok(0) // mock hash never validated
     }
     async fn begin_upload(
         &self,

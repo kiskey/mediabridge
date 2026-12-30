@@ -255,6 +255,10 @@ impl TelegramTransport for MockTransport {
         Ok(ChannelRef { channel_id: id, invite_hash: invite_hash.to_string(), label: Some(label) })
     }
 
+    async fn re_resolve_channel(&self, _channel_id: i64) -> Result<i64, TelegramError> {
+        Ok(0) // mock downloads never validate the access hash
+    }
+
     async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
         let st = self.st.lock().unwrap();
         Ok(st.dialogs.clone())

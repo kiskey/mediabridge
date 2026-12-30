@@ -45,6 +45,9 @@ impl TelegramTransport for ThrottledTransport {
     async fn list_dialog_channels(&self) -> Result<Vec<mv_telegram::DialogChannel>, TelegramError> {
         self.inner.list_dialog_channels().await
     }
+    async fn re_resolve_channel(&self, _channel_id: i64) -> Result<i64, TelegramError> {
+        Ok(0) // hash not validated by the mock
+    }
     async fn begin_upload(
         &self,
         file_id: i64,

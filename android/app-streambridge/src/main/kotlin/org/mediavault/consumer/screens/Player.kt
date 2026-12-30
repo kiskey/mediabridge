@@ -153,7 +153,50 @@ fun PlayerScreen(
         url = null
         withContext(Dispatchers.IO) {
             try {
+                // Playback-audit P0: the cleartext-policy preflight MUST come
+                // before Media3 init — on API 28–36 the platform denies
+                // cleartext to 127.0.0.1 unless the app declares the loopback
+                // NSC rule, and the failure surfaces as a vague ExoPlayer
+                // "Source error" with zero server-side traffic.
+                val policyOk = android.security.NetworkSecurityPolicy.getInstance()
+                    .isCleartextTrafficPermitted("127.0.0.1")
+                if (!policyOk) {
+                    throw MvException(
+                        JSONObject()
+                            .put("domain", "playback")
+                            .put("code", "E_NETWORK_POLICY")
+                            .put("kind", "config")
+                            .put("detail",
+                                "Android network policy blocks HTTP to 127.0.0.1 (cleartext). " +
+                                    "The app's network_security_config must allow cleartext for the loopback endpoint.")
+                            .put("retriable", false)
+                            .toString()
+                    )
+                }
                 ServeService.ensureServerRunning(context, core)
+                // Playback-audit P1: stored-handle status is not authoritative —
+                // probe the real listener before minting the playback URL.
+                val status = ffi { core.serveStatusInfo() }
+                val probeUrl = "http://127.0.0.1:${status.port}/healthz"
+                val healthy = runCatching {
+                    val c = java.net.URL(probeUrl).openConnection() as java.net.HttpURLConnection
+                    c.connectTimeout = 3000
+                    c.readTimeout = 3000
+                    val code = c.responseCode
+                    c.disconnect()
+                    code in 200..299
+                }.getOrDefault(false)
+                if (!healthy) {
+                    throw MvException(
+                        JSONObject()
+                            .put("domain", "playback")
+                            .put("code", "E_SERVER_UNREACHABLE")
+                            .put("kind", "runtime")
+                            .put("detail", "Local StreamBridge server is not responding on port ${status.port} — restart playback to relaunch it.")
+                            .put("retriable", true)
+                            .toString()
+                    )
+                }
                 val freshUrl = if (activeReleaseId.isNotBlank()) {
                     ffi { core.streamUrlForRelease(activeReleaseId, true) }
                 } else {
@@ -265,6 +308,23 @@ fun PlayerScreen(
                             }
 
                             when {
+                                // audit P1: policy blocks are config faults —
+                                // surface the remedy, never retry.
+                                classified == PlayerRecoveryAction.NETWORK_POLICY_BLOCKED -> {
+                                    reconnecting = false
+                                    recoveryAction = classified
+                                    error = MvException(
+                                        JSONObject()
+                                            .put("domain", "playback")
+                                            .put("code", "E_NETWORK_POLICY")
+                                            .put("kind", "config")
+                                            .put("detail",
+                                                "Android network security policy blocks the local playback endpoint (cleartext to 127.0.0.1). " +
+                                                    "Reinstall/patch the APK with the loopback network_security_config, or contact support.")
+                                            .put("retriable", false)
+                                            .toString()
+                                    )
+                                }
                                 classified == PlayerRecoveryAction.REMINT_SAME_RELEASE &&
                                     remintAttempts < MAX_REMINT_ATTEMPTS -> {
                                     resumePositionMs = currentPos

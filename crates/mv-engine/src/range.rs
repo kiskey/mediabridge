@@ -608,7 +608,26 @@ impl RangeSource {
             .filter_map(|i| obj.locations.get(i).cloned())
             .collect();
         let mut last_err: Option<EngineError> = None;
-        for loc in locs {
+        // Playback-audit G-1: the manifest embeds the PUBLISHING session's
+        // channel access_hash. A fresh consumer session can receive
+        // CHANNEL_PRIVATE with that stale hash even for a channel the account
+        // is a member of. On ChannelAccessDenied we re-resolve the channel
+        // (dialog scan → fresh access hash), rebuild the DocumentRef and retry
+        // the SAME location exactly once.
+        let mut locs = locs;
+        let mut re_resolved = false;
+        for attempt_i in 0..(locs.len() * 2) {
+            let loc_idx = attempt_i % locs.len().max(1);
+            if loc_idx == 0 && attempt_i >= locs.len() {
+                // second pass begins: one re-resolve opportunity
+                if re_resolved {
+                    break;
+                }
+            }
+            let loc = match locs.get(loc_idx) {
+                Some(l) => l.clone(),
+                None => break,
+            };
             if cancel.is_cancelled() {
                 return Err(EngineError::Telegram(mv_telegram::TelegramError::Cancelled));
             }
@@ -660,13 +679,142 @@ impl RangeSource {
                     // is NOT a replica fault — do not trip the circuit breaker.
                     return Err(e.into());
                 }
+                Err(e)
+                    if matches!(
+                        e,
+                        mv_telegram::TelegramError::ChannelAccessDenied
+                            | mv_telegram::TelegramError::FileReferenceExpired
+                    ) =>
+                {
+                    // G-1: BOTH are stale-channel-context failures:
+                    //  - CHANNEL_PRIVATE = manifest's channel access_hash was
+                    //    learned by the publishing session and is stale here;
+                    //  - FILE_REFERENCE_EXPIRED that survives in-request
+                    //    refresh = the refresh's getMessages call itself used
+                    //    the stale channel hash and failed.
+                    // One re-resolve attempt per record fetch patches every
+                    // location pointing at the same channel, then retries.
+                    self.health.record_failure(&obj.object_id, &loc, false);
+                    last_err = Some(e.into());
+                    if !re_resolved {
+                        re_resolved = true;
+                        tracing::warn!(
+                            "G-1: CHANNEL_PRIVATE/FILE_REFERENCE_EXPIRED on record {index} channel {} — re-resolving channel access",
+                            loc.channel_id
+                        );
+                        match self.transport.re_resolve_channel(loc.channel_id).await {
+                            Ok(_) => {
+                                tracing::warn!("G-1: channel hash re-learned; refreshing document reference for record {index}");
+                                // Now that the fresh CHANNEL hash is in the
+                                // transport's cache, refresh the full document
+                                // reference (current access_hash + current
+                                // file_reference straight from getMessages).
+                                match self
+                                    .transport
+                                    .refresh_file_reference(&mv_telegram::DocumentRef {
+                                        channel_id: loc.channel_id,
+                                        message_id: loc.message_id,
+                                        document_id: loc.document_id.clone(),
+                                        access_hash: loc.access_hash.clone(),
+                                        file_reference: loc.file_reference.clone(),
+                                    })
+                                    .await
+                                {
+                                    Ok(fresh_doc) => {
+                                        tracing::warn!(
+                                            "G-1: document reference rebuilt; retrying record {index}"
+                                        );
+                                        for l in locs.iter_mut() {
+                                            if l.channel_id == loc.channel_id {
+                                                l.access_hash = fresh_doc.access_hash.clone();
+                                                l.file_reference = fresh_doc.file_reference.clone();
+                                            }
+                                        }
+                                        return self
+                                            .retry_record_with_fresh_hash(
+                                                index, cancel, deadline, &locs, within, wire_len,
+                                                &obj.object_id,
+                                            )
+                                            .await;
+                                    }
+                                    Err(fre) => {
+                                        last_err = Some(mv_telegram::TelegramError::Other(format!(
+                                            "file-reference rebuild failed: {fre}"
+                                        )).into());
+                                    }
+                                }
+                            }
+                            Err(re_err) => {
+                                last_err = Some(mv_telegram::TelegramError::Other(format!(
+                                    "channel re-resolve failed: {re_err}"
+                                )).into());
+                            }
+                        }
+                    }
+                }
                 Err(e) => {
-                    self.health.record_failure(&obj.object_id, &loc, matches!(e, mv_telegram::TelegramError::ChannelAccessDenied));
+                    self.health.record_failure(&obj.object_id, &loc, false);
                     last_err = Some(e.into());
                 }
             }
         }
         Err(last_err.unwrap_or(EngineError::NoHealthyReplica(obj.object_id.clone())))
+    }
+
+    /// G-1 companion: retry the record after a successful channel re-resolve.
+    /// The locations were patched with fresh access hashes in place.
+    async fn retry_record_with_fresh_hash(
+        &self,
+        index: u64,
+        cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
+        locs: &[mv_protocol::ObjectLocation],
+        within: u64,
+        wire_len: u64,
+        object_id: &str,
+    ) -> Result<bytes::Bytes, EngineError> {
+        for loc in locs {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Telegram(mv_telegram::TelegramError::Cancelled));
+            }
+            let t0 = std::time::Instant::now();
+            let res = mv_telegram::engine::download_range_with_retry_deadline(
+                self.transport.as_ref(),
+                &self.governor,
+                &mv_telegram::DocumentRef {
+                    channel_id: loc.channel_id,
+                    message_id: loc.message_id,
+                    document_id: loc.document_id.clone(),
+                    access_hash: loc.access_hash.clone(),
+                    file_reference: loc.file_reference.clone(),
+                },
+                within,
+                wire_len,
+                &self.cfg.download,
+                cancel.clone(),
+                deadline,
+            )
+            .await;
+            match res {
+                Ok(raw) => {
+                    if (raw.len() as u64) < wire_len {
+                        self.health.record_failure(object_id, loc, false);
+                        continue;
+                    }
+                    let wire = raw.slice(..wire_len as usize);
+                    use std::sync::atomic::Ordering::Relaxed;
+                    self.stats.network_fetches.fetch_add(1, Relaxed);
+                    self.stats.bytes_downloaded.fetch_add(wire_len, Relaxed);
+                    self.health.record_success(object_id, loc, t0.elapsed().as_millis() as f64);
+                    return Ok(wire);
+                }
+                Err(e) => {
+                    self.health.record_failure(object_id, loc, false);
+                    return Err(e.into());
+                }
+            }
+        }
+        Err(EngineError::NoHealthyReplica(object_id.to_string()))
     }
 
     /// Read plaintext range [start, start+length). v3.6 (SB-101): the covering
@@ -1069,6 +1217,12 @@ mod tests {
             &self,
         ) -> Result<Vec<mv_telegram::DialogChannel>, mv_telegram::TelegramError> {
             Ok(Vec::new()) // dialog discovery is not exercised by range tests
+        }
+        async fn re_resolve_channel(
+            &self,
+            _channel_id: i64,
+        ) -> Result<i64, mv_telegram::TelegramError> {
+            Ok(0) // hash not validated in range tests
         }
         async fn begin_upload(
             &self,

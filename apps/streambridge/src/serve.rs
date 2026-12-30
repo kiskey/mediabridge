@@ -55,7 +55,7 @@ pub struct BridgeCore {
     disk_cache: Option<Arc<mv_engine::disk_cache::DiskCache>>,
     /// v3.8 (SRD §T): bounded seek-latency sample ring (last 1024 seeks,
     /// milliseconds) for the doctor's p50/p95/p99 diagnostics.
-    pub seek_samples: Mutex<std::collections::VecDeque<u128>>,
+    pub seek_samples: std::sync::Arc<Mutex<std::collections::VecDeque<u128>>>,
     /// v3.8 (SRD §T): time-to-first-playable-byte samples (last 1024 streamed
     /// bodies, milliseconds) — elapsed from request to the FIRST record yield.
     /// Arc-shared so the STREAMED body path can record from inside the stream.
@@ -111,29 +111,39 @@ impl BridgeCore {
             replica_health: Arc::new(mv_engine::ReplicaHealth::default()),
             prefetch: Arc::new(Mutex::new(HashMap::new())),
             disk_cache,
-            seek_samples: Mutex::new(std::collections::VecDeque::new()),
+            seek_samples: std::sync::Arc::new(Mutex::new(std::collections::VecDeque::new())),
             ttfb_samples: std::sync::Arc::new(Mutex::new(std::collections::VecDeque::new())),
         })
     }
 
     fn container_for(&self, release_id: &str) -> Option<String> {
-        // single guard for the whole body: the previous double lock deadlocked
-        // meta/stream routes on first request
+        // Playback-audit P2: parse the FULL extension (substr(-3) turned
+        // `.webm` into `ebm`) and prefer the manifest's container claim when
+        // present. Normalize aliases before MIME mapping.
         let conn = self.conn.lock().unwrap();
-        // container is an extension-derived claim from the manifest when cached
-        conn.query_row(
-                "SELECT external_ids FROM manifest_cache LIMIT 1", [], |r| r.get(0),
+        // manifest container claim, when the envelope is cached and parses
+        let claimed: Option<String> = conn
+            .query_row(
+                "SELECT envelope FROM manifest_cache WHERE release_id=?1 ORDER BY fetched_at DESC LIMIT 1",
+                [release_id],
+                |r| r.get::<_, Vec<u8>>(0),
             )
             .ok()
-            .map(|_: String| String::new())
-            .or_else(|| {
-                conn.query_row(
-                        "SELECT substr(original_filename, -3) FROM release WHERE release_id=?1",
-                        [release_id],
-                        |r| r.get(0),
-                    )
-                    .ok()
-            })
+            .and_then(|b| serde_json::from_slice::<mv_protocol::Manifest>(&b).ok())
+            .and_then(|m| m.release.container);
+        claimed.or_else(|| {
+            conn.query_row(
+                    "SELECT original_filename FROM release WHERE release_id=?1",
+                    [release_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|f| {
+                    let lower = f.to_lowercase();
+                    let ext = lower.rsplit('.').next().filter(|e| *e != lower)?;
+                    Some(ext.to_string())
+                })
+        })
     }
 }
 
@@ -358,6 +368,13 @@ impl ServerCore for BridgeCore {
         // FIRST record yield of the streamed body.
         let t0 = std::time::Instant::now();
         let ttfb = self.ttfb_samples.clone();
+        // Playback-audit P1: the streamed route must record SEEK-LATENCY
+        // samples too (the buffered path already did). Samples: TTFB on the
+        // first yield; full-range latency when the body COMPLETES; failure
+        // and cancellation tracked separately via a Drop guard so an
+        // abandoned body (client disconnect) is visible as cancelled, not
+        // silently unmeasured.
+        let seek_samples = self.seek_samples.clone();
         let inner = engine
             .clone()
             .read_plaintext_range_stream(start, length, cancel);
@@ -369,9 +386,22 @@ impl ServerCore for BridgeCore {
                     s.pop_front();
                 }
                 s.push_back(t0.elapsed().as_millis());
+                // audit P1: TTFB doubles as the seek-latency sample for the
+                // streamed route (time to first playable byte after a seek)
+                let mut sk = seek_samples.lock().unwrap();
+                if sk.len() >= 1024 {
+                    sk.pop_front();
+                }
+                sk.push_back(t0.elapsed().as_millis());
             }
             if k + 1 == total {
                 trigger_adaptive_prefetch(&state, cap, &rid, &eng, start, e);
+                // range completed successfully
+                let mut sk = seek_samples.lock().unwrap();
+                if sk.len() >= 1024 {
+                    sk.pop_front();
+                }
+                sk.push_back(t0.elapsed().as_millis());
             }
             item.map_err(|err| err.to_string())
         });
@@ -507,6 +537,13 @@ impl BridgeCore {
                     part_bytes: self.cfg.download.part_bytes,
                     workers: self.cfg.download.workers.clamp(1, 8),
                     timeout_seconds: self.cfg.download.timeout_seconds,
+                    // Playback-audit P2: explicit record deadline for the
+                    // PRODUCTION engine (no longer inherits the derived
+                    // timeout*(retries+1)+15 ≈ 10-minute ceiling). Bounded so a
+                    // stuck record cannot hold a range indefinitely: 60 s is
+                    // well above normal Telegram record latency but far below
+                    // the derived default.
+                    record_deadline_seconds: Some(60),
                     ..Default::default()
                 },
                 disk_cache: self.disk_cache.clone(),

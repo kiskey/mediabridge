@@ -115,4 +115,11 @@ pub trait TelegramTransport: Send + Sync {
     /// account (MediaVault destination discovery). Implementations must cache
     /// any learned access hashes internally and MUST NOT expose them.
     async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError>;
+    /// Playback-audit fix (G-1): a manifest embeds the channel access_hash
+    /// learned by the PUBLISHING session; a fresh consumer session can get
+    /// `CHANNEL_PRIVATE` with that stale hash even for a channel it is a
+    /// member of. Implementations re-resolve the channel by id (dialog scan /
+    /// cached peer hash) and return the FRESH access hash so the engine can
+    /// rebuild the DocumentRef and retry. Mock: no-op (hash never validated).
+    async fn re_resolve_channel(&self, channel_id: i64) -> Result<i64, TelegramError>;
 }

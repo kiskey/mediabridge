@@ -14,6 +14,10 @@ enum class PlayerRecoveryAction {
     RECONNECTING_RETRY,
     RANGE_INTERNAL_ERROR,
     COPY_UNAVAILABLE,
+    /** Playback-audit P1: Android network-security policy blocks the loopback
+     *  HTTP endpoint (cleartext to 127.0.0.1). NOT transient — never retry;
+     *  surface the loopback-only NSC remedy. */
+    NETWORK_POLICY_BLOCKED,
     FATAL_ERROR,
 }
 
@@ -70,6 +74,13 @@ object StreamBridgeHelper {
         if (message.isNullOrBlank()) return PlayerRecoveryAction.FATAL_ERROR
         val m = message.lowercase()
         return when {
+            // audit P1: cleartext-policy rejections are deterministic config
+            // faults — classify explicitly so the UI shows the remedy instead
+            // of hot-looping a permanent failure.
+            m.contains("cleartext") ||
+                m.contains("network security policy") ||
+                m.contains("not permitted by network security") ->
+                PlayerRecoveryAction.NETWORK_POLICY_BLOCKED
             m.contains("404") || m.contains("expired") ->
                 PlayerRecoveryAction.REMINT_SAME_RELEASE
             // 30.5: "Source error" is ExoPlayer's generic IO failure — with the

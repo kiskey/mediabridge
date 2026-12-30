@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Playback-audit P0: Media3 is handed http://127.0.0.1:<port>/m/<token>.
+     API 28+ denies cleartext by default; allow it ONLY for the app's own
+     loopback endpoint — every other host stays HTTPS-only. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain>127.0.0.1</domain>
+        <domain>localhost</domain>
+    </domain-config>
+</network-security-config>

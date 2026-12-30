@@ -1,5 +1,9 @@
 //! mv-http: media Range server (SRD §16) + Stremio add-on endpoints (SRD §15).
 //!
+//! Playback-audit §6 (P2): HTTP-level counters — independent of Telegram
+//! fetch/byte counters so a blocked client (e.g. Android cleartext policy)
+//! is distinguishable from an engine failure.
+//!
 //! The `ServerCore` trait abstracts the playback backend so tests can drive
 //! the HTTP layer without Telegram; streambridge wires it to mv-engine.
 
@@ -272,11 +276,67 @@ fn with_idle_deadline(
 }
 
 /// Media endpoint handler (§16.1 table) using [`StreamingDeadlines::default`].
+/// Playback-audit §6 (P2): HTTP-layer counters — independent from Telegram
+/// fetch/byte counters. Zero network_fetches + zero http_requests means the
+/// client request never reached Axum (e.g. Android cleartext policy); zero
+/// network_fetches + nonzero http_requests means the failure was server-side
+/// (session/manifest/engine) — the two are no longer confusable.
+#[derive(Debug, Default)]
+pub struct HttpStats {
+    pub requests_received: std::sync::atomic::AtomicU64,
+    pub head_requests: std::sync::atomic::AtomicU64,
+    pub get_requests: std::sync::atomic::AtomicU64,
+    pub session_miss: std::sync::atomic::AtomicU64,
+    pub manifest_miss: std::sync::atomic::AtomicU64,
+    pub status_2xx: std::sync::atomic::AtomicU64,
+    pub status_4xx: std::sync::atomic::AtomicU64,
+    pub status_5xx: std::sync::atomic::AtomicU64,
+}
+
+static HTTP_STATS: HttpStats = HttpStats {
+    requests_received: std::sync::atomic::AtomicU64::new(0),
+    head_requests: std::sync::atomic::AtomicU64::new(0),
+    get_requests: std::sync::atomic::AtomicU64::new(0),
+    session_miss: std::sync::atomic::AtomicU64::new(0),
+    manifest_miss: std::sync::atomic::AtomicU64::new(0),
+    status_2xx: std::sync::atomic::AtomicU64::new(0),
+    status_4xx: std::sync::atomic::AtomicU64::new(0),
+    status_5xx: std::sync::atomic::AtomicU64::new(0),
+};
+
+/// Snapshot of the HTTP-layer counters (diagnostics surface).
+pub fn http_stats_snapshot() -> serde_json::Value {
+    use std::sync::atomic::Ordering::Relaxed;
+    serde_json::json!({
+        "http_requests_received": HTTP_STATS.requests_received.load(Relaxed),
+        "http_head_requests": HTTP_STATS.head_requests.load(Relaxed),
+        "http_get_requests": HTTP_STATS.get_requests.load(Relaxed),
+        "http_session_miss": HTTP_STATS.session_miss.load(Relaxed),
+        "http_manifest_miss": HTTP_STATS.manifest_miss.load(Relaxed),
+        "http_status_2xx": HTTP_STATS.status_2xx.load(Relaxed),
+        "http_status_4xx": HTTP_STATS.status_4xx.load(Relaxed),
+        "http_status_5xx": HTTP_STATS.status_5xx.load(Relaxed),
+    })
+}
+
+fn count_status(status: axum::http::StatusCode) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = status.as_u16();
+    if (200..300).contains(&s) {
+        HTTP_STATS.status_2xx.fetch_add(1, Relaxed);
+    } else if (400..500).contains(&s) {
+        HTTP_STATS.status_4xx.fetch_add(1, Relaxed);
+    } else if s >= 500 {
+        HTTP_STATS.status_5xx.fetch_add(1, Relaxed);
+    }
+}
+
 pub async fn media_handler(core: Arc<dyn ServerCore>, method: Method, path_token: String, headers: HeaderMap) -> Response {
     media_handler_with_deadlines(core, method, path_token, headers, StreamingDeadlines::default()).await
 }
 
 /// Media endpoint handler with explicit cold-start and mid-stream idle deadlines.
+#[allow(clippy::too_many_arguments)]
 pub async fn media_handler_with_deadlines(
     core: Arc<dyn ServerCore>,
     method: Method,
@@ -284,11 +344,23 @@ pub async fn media_handler_with_deadlines(
     headers: HeaderMap,
     deadlines: StreamingDeadlines,
 ) -> Response {
+    HTTP_STATS.requests_received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if method == Method::HEAD {
+        HTTP_STATS.head_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        HTTP_STATS.get_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let Some(session) = core.session(&path_token) else {
-        return (StatusCode::NOT_FOUND, "unknown or expired session").into_response();
+        HTTP_STATS.session_miss.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let resp = (StatusCode::NOT_FOUND, "unknown or expired session").into_response();
+        count_status(resp.status());
+        return resp;
     };
     let Some(manifest) = core.manifest_of(&session.release_id) else {
-        return (StatusCode::NOT_FOUND, "manifest missing").into_response();
+        HTTP_STATS.manifest_miss.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let resp = (StatusCode::NOT_FOUND, "manifest missing").into_response();
+        count_status(resp.status());
+        return resp;
     };
     let n = manifest.release.file_size;
     let mut hdrs = HeaderMap::new();
@@ -524,6 +596,14 @@ pub fn router_with_deadlines(
                 }
                 })
             },
+        )
+        .route(
+            // Playback-audit P1: server liveness probe. The route lives inside
+            // the axum task itself, so a response proves the task is alive and
+            // the listener is bound; Android must probe this BEFORE minting
+            // the playback URL (stored-handle status is not authoritative).
+            "/healthz",
+            get(|| async { (axum::http::StatusCode::OK, "ok") }),
         )
         .route(
             "/m/{token}",
