@@ -483,4 +483,3 @@ mod tests {
         assert!(!dir.path().join("config.toml.tmp").exists());
     }
 }
-

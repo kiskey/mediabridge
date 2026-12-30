@@ -256,4 +256,114 @@ class AndroidDtosTest {
         val json = serializeRelayListJson(merged)
         assertEquals("""["wss://a.example.com","wss://custom.example.com"]""", json)
     }
+
+    @Test
+    fun mvJobGroupSummaryAndTitleGroupDtosParseObjectCountsAndEditions() {
+        val jobs = MvJobGroupSummary.parseList(
+            """
+            [
+              {
+                "release_id": "rel_x",
+                "title": "Replica Film",
+                "release_status": "publishing",
+                "total_rows": 4,
+                "verified_rows": 2,
+                "running_rows": 1,
+                "failed_rows": 1,
+                "pending_rows": 0,
+                "distinct_object_count": 2,
+                "verified_object_count": 1,
+                "last_error": "flood wait 30s"
+              },
+              {
+                "release_id": "rel_legacy",
+                "total_rows": 2,
+                "verified_rows": 2
+              }
+            ]
+            """.trimIndent(),
+        )
+        assertEquals(2, jobs[0].distinctObjectCount)
+        assertEquals(1, jobs[0].verifiedObjectCount)
+        assertEquals(0, jobs[1].distinctObjectCount)
+        assertEquals(0, jobs[1].verifiedObjectCount)
+
+        val groups = MvTitleGroupPage.parse(
+            """
+            {
+              "rows": [
+                {
+                  "title_id": "tt_1",
+                  "primary_title": "Big Trilogy",
+                  "kind": "movie",
+                  "year": 2024,
+                  "edition_count": 115,
+                  "active_count": 111,
+                  "publishing_count": 1,
+                  "failed_count": 1,
+                  "staged_count": 1,
+                  "withdrawn_count": 1,
+                  "latest_status": "publishing",
+                  "last_published_at": "2026-12-01T00:00:00Z",
+                  "verified_replica_count": 10,
+                  "required_replica_count": 12,
+                  "total_size": 999999,
+                  "last_error": "timeout"
+                }
+              ],
+              "skip": 0,
+              "has_more": true,
+              "total_matching": 2,
+              "publishing_groups": 1,
+              "failed_groups": 0,
+              "staged_groups": 0,
+              "active_groups": 1,
+              "withdrawn_groups": 0
+            }
+            """.trimIndent(),
+        )
+        assertEquals(1, groups.rows.size)
+        assertEquals(115, groups.rows[0].editionCount)
+        assertEquals(1, groups.publishingGroups)
+        assertEquals(10, groups.rows[0].verifiedReplicaCount)
+        assertEquals(12, groups.rows[0].requiredReplicaCount)
+        assertEquals("timeout", groups.rows[0].lastError)
+
+        val editions = MvTitleEditionPage.parse(
+            """
+            {
+              "title_id": "tt_1",
+              "rows": [
+                {
+                  "release_id": "rl_1",
+                  "title_id": "tt_1",
+                  "label": "4K Remux",
+                  "original_filename": "big.mkv",
+                  "resolution": "2160p",
+                  "codec": "hevc",
+                  "hdr": "HDR10",
+                  "container": "mkv",
+                  "file_size": 4096,
+                  "status": "active",
+                  "verified_replica_count": 2,
+                  "required_replica_count": 2,
+                  "last_error": null,
+                  "published_at": "2026-12-01T00:00:00Z",
+                  "manifest_hash": "abc",
+                  "record_count": 16,
+                  "distinct_object_count": 1
+                }
+              ],
+              "skip": 0,
+              "has_more": false,
+              "total_matching": 1
+            }
+            """.trimIndent(),
+        )
+        assertEquals("tt_1", editions.titleId)
+        assertEquals("4K Remux", editions.rows[0].label)
+        assertEquals("2160p", editions.rows[0].resolution)
+        assertEquals("mkv", editions.rows[0].container)
+        assertEquals(1, editions.rows[0].distinctObjectCount)
+    }
 }

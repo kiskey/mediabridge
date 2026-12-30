@@ -1480,8 +1480,14 @@ impl MediaVaultCore {
                         WHEN instr(object_id, '_ob_') > 0 THEN substr(object_id, 1, instr(object_id, '_ob_') - 1) \
                         ELSE object_id \
                     END AS rid, \
-                    state, error, updated_at \
+                    object_id, state, error, updated_at \
                 FROM upload_job \
+             ), \
+             obj_states AS ( \
+                SELECT rid, object_id, \
+                       MIN(CASE WHEN state = 'verified' THEN 1 ELSE 0 END) AS all_verified \
+                FROM normalized \
+                GROUP BY rid, object_id \
              ) \
              SELECT \
                 n.rid, \
@@ -1492,7 +1498,11 @@ impl MediaVaultCore {
                 SUM(CASE WHEN n.state IN ('uploading', 'uploading_parts', 'running', 'in_progress') THEN 1 ELSE 0 END), \
                 SUM(CASE WHEN n.state IN ('failed', 'error', 'paused') THEN 1 ELSE 0 END), \
                 SUM(CASE WHEN n.state NOT IN ('verified', 'uploading', 'uploading_parts', 'running', 'in_progress', 'failed', 'error', 'paused') THEN 1 ELSE 0 END), \
-                MAX(CASE WHEN n.error IS NOT NULL AND n.error != '' THEN n.error ELSE NULL END), \
+                (SELECT COUNT(*) FROM obj_states o WHERE o.rid = n.rid), \
+                (SELECT COALESCE(SUM(o.all_verified), 0) FROM obj_states o WHERE o.rid = n.rid), \
+                (SELECT e.error FROM normalized e \
+                 WHERE e.rid = n.rid AND e.error IS NOT NULL AND e.error != '' \
+                 ORDER BY COALESCE(e.updated_at, '') DESC LIMIT 1), \
                 MAX(n.updated_at) \
              FROM normalized n \
              LEFT JOIN release r ON r.release_id = n.rid \
@@ -1511,8 +1521,10 @@ impl MediaVaultCore {
                     running_rows: r.get::<_, i64>(5)?.max(0) as usize,
                     failed_rows: r.get::<_, i64>(6)?.max(0) as usize,
                     pending_rows: r.get::<_, i64>(7)?.max(0) as usize,
-                    last_error: r.get(8)?,
-                    updated_at: r.get(9)?,
+                    distinct_object_count: r.get::<_, i64>(8)?.max(0) as usize,
+                    verified_object_count: r.get::<_, i64>(9)?.max(0) as usize,
+                    last_error: r.get(10)?,
+                    updated_at: r.get(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1791,6 +1803,305 @@ impl MediaVaultCore {
             has_more: skip as usize + fetched < total as usize,
             skip: skip as usize,
             total_matching: total.max(0) as usize,
+            rows,
+        })
+    }
+
+    /// 30.8 audit: paginate logical `title_id` groups in SQL with full
+    /// aggregates across ALL editions of each title so groups never split
+    /// across release-row page boundaries.
+    pub fn library_title_groups_page(
+        &self,
+        query: &str,
+        status_filter: &str,
+        skip: usize,
+        limit: usize,
+    ) -> FfiResult<TitleGroupPageDto> {
+        let conn = self.conn()?;
+        let limit = limit.clamp(1, 200) as i64;
+        let skip_i = skip as i64;
+        let q_like = mv_store::like_contains_pattern(query.trim());
+        let raw_filter = status_filter.trim().to_lowercase();
+        let st_filter = match raw_filter.as_str() {
+            "published" => "active",
+            "needs attention" => "failed",
+            other => other,
+        };
+
+        let base_cte = "WITH norm_jobs AS ( \
+                SELECT \
+                    CASE \
+                        WHEN release_id IS NOT NULL AND release_id != '' THEN release_id \
+                        WHEN instr(object_id, '_ob_') > 0 THEN substr(object_id, 1, instr(object_id, '_ob_') - 1) \
+                        ELSE object_id \
+                    END AS rid, \
+                    state, error, updated_at \
+                FROM upload_job \
+            ), \
+            rel_jobs AS ( \
+                SELECT rid, \
+                       COUNT(*) AS req_cnt, \
+                       SUM(CASE WHEN state = 'verified' THEN 1 ELSE 0 END) AS ver_cnt, \
+                       (SELECT e.error FROM norm_jobs e \
+                        WHERE e.rid = norm_jobs.rid AND e.error IS NOT NULL AND e.error != '' \
+                        ORDER BY COALESCE(e.updated_at, '') DESC LIMIT 1) AS last_err, \
+                       MAX(updated_at) AS last_upd \
+                FROM norm_jobs \
+                GROUP BY rid \
+            ), \
+            matched_titles AS ( \
+                SELECT DISTINCT r.title_id \
+                FROM release r \
+                LEFT JOIN title t ON t.title_id = r.title_id \
+                WHERE LOWER(COALESCE(t.primary_title, '')) LIKE ?1 ESCAPE '\\' \
+                   OR LOWER(COALESCE(t.original_title, '')) LIKE ?1 ESCAPE '\\' \
+                   OR LOWER(COALESCE(t.external_ids, '')) LIKE ?1 ESCAPE '\\' \
+                   OR LOWER(COALESCE(r.label, '')) LIKE ?1 ESCAPE '\\' \
+                   OR LOWER(COALESCE(r.original_filename, '')) LIKE ?1 ESCAPE '\\' \
+            ), \
+            groups AS ( \
+                SELECT \
+                    r.title_id AS title_id, \
+                    COALESCE(t.primary_title, MIN(r.label), r.title_id) AS primary_title, \
+                    COALESCE(t.kind, 'movie') AS kind, \
+                    t.year AS year, \
+                    COUNT(*) AS edition_count, \
+                    SUM(CASE WHEN r.status IN ('active', 'published') THEN 1 ELSE 0 END) AS active_count, \
+                    SUM(CASE WHEN r.status = 'publishing' THEN 1 ELSE 0 END) AS publishing_count, \
+                    SUM(CASE WHEN r.status IN ('failed', 'error', 'paused') THEN 1 ELSE 0 END) AS failed_count, \
+                    SUM(CASE WHEN r.status = 'staged' THEN 1 ELSE 0 END) AS staged_count, \
+                    SUM(CASE WHEN r.status = 'withdrawn' THEN 1 ELSE 0 END) AS withdrawn_count, \
+                    CASE \
+                        WHEN SUM(CASE WHEN r.status = 'publishing' THEN 1 ELSE 0 END) > 0 THEN 'publishing' \
+                        WHEN SUM(CASE WHEN r.status IN ('failed', 'error', 'paused') THEN 1 ELSE 0 END) > 0 THEN 'failed' \
+                        WHEN SUM(CASE WHEN r.status = 'staged' THEN 1 ELSE 0 END) > 0 THEN 'staged' \
+                        WHEN SUM(CASE WHEN r.status IN ('active', 'published') THEN 1 ELSE 0 END) > 0 THEN 'active' \
+                        ELSE 'withdrawn' \
+                    END AS latest_status, \
+                    MAX(r.published_at) AS last_published_at, \
+                    COALESCE(SUM(COALESCE(rj.ver_cnt, 0)), 0) AS verified_replica_count, \
+                    COALESCE(SUM(COALESCE(rj.req_cnt, 0)), 0) AS required_replica_count, \
+                    COALESCE(SUM(r.file_size), 0) AS total_size, \
+                    (SELECT rj2.last_err FROM release r2 \
+                     JOIN rel_jobs rj2 ON rj2.rid = r2.release_id \
+                     WHERE r2.title_id = r.title_id AND rj2.last_err IS NOT NULL \
+                     ORDER BY COALESCE(rj2.last_upd, '') DESC LIMIT 1) AS last_error \
+                FROM release r \
+                JOIN matched_titles mt ON mt.title_id = r.title_id \
+                LEFT JOIN title t ON t.title_id = r.title_id \
+                LEFT JOIN rel_jobs rj ON rj.rid = r.release_id \
+                GROUP BY r.title_id \
+            )";
+
+        let (pub_g, fail_g, stage_g, act_g, with_g): (i64, i64, i64, i64, i64) = conn.query_row(
+            &format!(
+                "{base_cte} \
+                 SELECT \
+                    COALESCE(SUM(CASE WHEN latest_status = 'publishing' THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(CASE WHEN latest_status = 'failed' THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(CASE WHEN latest_status = 'staged' THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(CASE WHEN latest_status = 'active' THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(CASE WHEN latest_status = 'withdrawn' THEN 1 ELSE 0 END), 0) \
+                 FROM groups"
+            ),
+            rusqlite::params![&q_like],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+
+        let total_matching: i64 = if st_filter.is_empty() {
+            pub_g + fail_g + stage_g + act_g + with_g
+        } else {
+            conn.query_row(
+                &format!("{base_cte} SELECT COUNT(*) FROM groups WHERE latest_status = ?2"),
+                rusqlite::params![&q_like, st_filter],
+                |r| r.get(0),
+            )?
+        };
+
+        let status_where = if st_filter.is_empty() { "" } else { "WHERE latest_status = ?2" };
+        let (lim_p, off_p) = if st_filter.is_empty() { (2, 3) } else { (3, 4) };
+        let mut st = conn.prepare(&format!(
+            "{base_cte} \
+             SELECT title_id, primary_title, kind, year, edition_count, active_count, \
+                    publishing_count, failed_count, staged_count, withdrawn_count, \
+                    latest_status, last_published_at, verified_replica_count, \
+                    required_replica_count, total_size, last_error \
+             FROM groups {status_where} \
+             ORDER BY CASE latest_status \
+                        WHEN 'publishing' THEN 0 \
+                        WHEN 'failed' THEN 1 \
+                        WHEN 'staged' THEN 2 \
+                        WHEN 'active' THEN 3 \
+                        ELSE 4 END, \
+                      primary_title COLLATE NOCASE ASC, title_id ASC \
+             LIMIT ?{lim_p} OFFSET ?{off_p}"
+        ))?;
+
+        let map_group = |r: &rusqlite::Row<'_>| {
+            Ok(TitleGroupRowDto {
+                title_id: r.get(0)?,
+                primary_title: r.get(1)?,
+                kind: r.get(2)?,
+                year: r.get(3)?,
+                edition_count: r.get::<_, i64>(4)?.max(0) as usize,
+                active_count: r.get::<_, i64>(5)?.max(0) as usize,
+                publishing_count: r.get::<_, i64>(6)?.max(0) as usize,
+                failed_count: r.get::<_, i64>(7)?.max(0) as usize,
+                staged_count: r.get::<_, i64>(8)?.max(0) as usize,
+                withdrawn_count: r.get::<_, i64>(9)?.max(0) as usize,
+                latest_status: r.get(10)?,
+                last_published_at: r.get(11)?,
+                verified_replica_count: r.get::<_, i64>(12)?.max(0) as usize,
+                required_replica_count: r.get::<_, i64>(13)?.max(0) as usize,
+                total_size: r.get::<_, i64>(14)?.max(0) as u64,
+                last_error: r.get(15)?,
+            })
+        };
+
+        let rows: Vec<TitleGroupRowDto> = if st_filter.is_empty() {
+            st.query_map(rusqlite::params![&q_like, limit, skip_i], map_group)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            st.query_map(rusqlite::params![&q_like, st_filter, limit, skip_i], map_group)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let total = total_matching.max(0) as usize;
+        Ok(TitleGroupPageDto {
+            has_more: skip.saturating_add(rows.len()) < total,
+            skip,
+            total_matching: total,
+            publishing_groups: pub_g.max(0) as usize,
+            failed_groups: fail_g.max(0) as usize,
+            staged_groups: stage_g.max(0) as usize,
+            active_groups: act_g.max(0) as usize,
+            withdrawn_groups: with_g.max(0) as usize,
+            rows,
+        })
+    }
+
+    /// 30.8 audit: lazy-load paginated editions for one expanded title group.
+    pub fn library_title_editions(
+        &self,
+        title_id: &str,
+        status_filter: &str,
+        skip: usize,
+        limit: usize,
+    ) -> FfiResult<TitleEditionPageDto> {
+        let conn = self.conn()?;
+        let limit = limit.clamp(1, 200) as i64;
+        let skip_i = skip as i64;
+        let raw_filter = status_filter.trim().to_lowercase();
+        let st_filter = match raw_filter.as_str() {
+            "published" => "active",
+            "needs attention" => "failed",
+            other => other,
+        };
+        let status_clause = match st_filter {
+            "" => "",
+            "active" => "AND r.status IN ('active', 'published')",
+            "failed" => "AND r.status IN ('failed', 'error', 'paused')",
+            _ => "AND r.status = ?2",
+        };
+        let needs_status_param = !matches!(st_filter, "" | "active" | "failed");
+        let total: i64 = if needs_status_param {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM release r WHERE r.title_id = ?1 {status_clause}"),
+                rusqlite::params![title_id, st_filter],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM release r WHERE r.title_id = ?1 {status_clause}"),
+                rusqlite::params![title_id],
+                |r| r.get(0),
+            )?
+        };
+        let (lim_p, off_p) = if needs_status_param { (3, 4) } else { (2, 3) };
+        let sql = format!(
+            "WITH norm_jobs AS ( \
+                SELECT \
+                    CASE \
+                        WHEN release_id IS NOT NULL AND release_id != '' THEN release_id \
+                        WHEN instr(object_id, '_ob_') > 0 THEN substr(object_id, 1, instr(object_id, '_ob_') - 1) \
+                        ELSE object_id \
+                    END AS rid, \
+                    object_id, state, error, updated_at \
+                FROM upload_job \
+             ) \
+             SELECT r.release_id, r.title_id, r.label, r.original_filename, r.video, \
+                    r.file_size, r.status, r.published_at, r.manifest_hash, r.record_count, \
+                    (SELECT COALESCE(SUM(CASE WHEN j.state = 'verified' THEN 1 ELSE 0 END), 0) FROM norm_jobs j WHERE j.rid = r.release_id), \
+                    (SELECT COUNT(*) FROM norm_jobs j WHERE j.rid = r.release_id), \
+                    (SELECT COUNT(DISTINCT j.object_id) FROM norm_jobs j WHERE j.rid = r.release_id), \
+                    (SELECT j.error FROM norm_jobs j WHERE j.rid = r.release_id AND j.error IS NOT NULL AND j.error != '' ORDER BY COALESCE(j.updated_at, '') DESC LIMIT 1) \
+             FROM release r \
+             WHERE r.title_id = ?1 {status_clause} \
+             ORDER BY CASE r.status \
+                        WHEN 'publishing' THEN 0 \
+                        WHEN 'failed' THEN 1 \
+                        WHEN 'error' THEN 1 \
+                        WHEN 'paused' THEN 1 \
+                        WHEN 'staged' THEN 2 \
+                        WHEN 'active' THEN 3 \
+                        WHEN 'published' THEN 3 \
+                        ELSE 4 END, \
+                      COALESCE(r.published_at, '') DESC, r.release_id ASC \
+             LIMIT ?{lim_p} OFFSET ?{off_p}"
+        );
+        let map_edition = |r: &rusqlite::Row<'_>| {
+            let video_json: Option<String> = r.get(4)?;
+            let orig_name: Option<String> = r.get(3)?;
+            let v: Option<serde_json::Value> =
+                video_json.as_deref().and_then(|s| serde_json::from_str(s).ok());
+            let str_field = |k: &str| {
+                v.as_ref()
+                    .and_then(|obj| obj.get(k))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.trim().is_empty())
+            };
+            let container = str_field("container").or_else(|| {
+                orig_name
+                    .as_deref()
+                    .and_then(|n| n.rsplit_once('.'))
+                    .map(|(_, ext)| ext.to_lowercase())
+                    .filter(|ext| ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+            });
+            Ok(TitleEditionDto {
+                release_id: r.get(0)?,
+                title_id: r.get(1)?,
+                label: r.get(2)?,
+                original_filename: orig_name,
+                resolution: str_field("resolution"),
+                codec: str_field("codec"),
+                hdr: str_field("hdr"),
+                container,
+                file_size: r.get::<_, i64>(5)?.max(0) as u64,
+                status: r.get(6)?,
+                published_at: r.get(7)?,
+                manifest_hash: r.get(8)?,
+                record_count: r.get::<_, i64>(9)?.max(0) as u64,
+                verified_replica_count: r.get::<_, i64>(10)?.max(0) as usize,
+                required_replica_count: r.get::<_, i64>(11)?.max(0) as usize,
+                distinct_object_count: r.get::<_, i64>(12)?.max(0) as usize,
+                last_error: r.get(13)?,
+            })
+        };
+        let mut st = conn.prepare(&sql)?;
+        let rows: Vec<TitleEditionDto> = if needs_status_param {
+            st.query_map(rusqlite::params![title_id, st_filter, limit, skip_i], map_edition)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            st.query_map(rusqlite::params![title_id, limit, skip_i], map_edition)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let total_u = total.max(0) as usize;
+        Ok(TitleEditionPageDto {
+            title_id: title_id.to_string(),
+            has_more: skip.saturating_add(rows.len()) < total_u,
+            skip,
+            total_matching: total_u,
             rows,
         })
     }
@@ -2267,4 +2578,3 @@ pub(crate) fn default_relay_pool() -> Vec<String> {
 pub(crate) fn iso8601_now_pub() -> String {
     iso8601_now()
 }
-

@@ -447,4 +447,3 @@ fun IdentityScreen(
         )
     }
 }
-

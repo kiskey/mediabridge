@@ -18,13 +18,23 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.core.MvAndroidCore
 import org.mediavault.shared.MvException
+import org.mediavault.shared.MvTitleEditionPage
+import org.mediavault.shared.MvTitleGroup
 import org.mediavault.shared.ffi
 import java.util.Locale
 
 data class MvLibraryUiState(
-    /** Follow-up2 audit §6 P1.1: PAGED rows — the full library is no longer
-     *  held in memory. Filtering/search are computed in the ViewModel. */
-    val releases: List<JSONObject> = emptyList(),
+    /** 30.8 audit: server-paginated logical title groups — a title is never
+     *  split across release-row page boundaries. */
+    val titleGroups: List<MvTitleGroup> = emptyList(),
+    val publishingGroups: Int = 0,
+    val failedGroups: Int = 0,
+    val stagedGroups: Int = 0,
+    val activeGroups: Int = 0,
+    val withdrawnGroups: Int = 0,
+    val expandedTitles: Set<String> = emptySet(),
+    val editionsByTitle: Map<String, MvTitleEditionPage> = emptyMap(),
+    val loadingEditions: Set<String> = emptySet(),
     val status: JSONObject? = null,
     val loading: Boolean = true,
     val loadingMore: Boolean = false,
@@ -101,25 +111,27 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
         val expectedKey = currentRequestKey(snap)
         val statusParam = statusFilterForLabel(snap.filter)
         val queryParam = snap.query
-        val offset = snap.releases.size.toLong()
+        val offset = snap.titleGroups.size.toLong()
         loadMoreJob?.cancel()
         loadMoreJob = viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(loadingMore = true) }
             try {
                 val page = ffi {
-                    core.libraryListPage(queryParam, statusParam, offset, PAGE_LIMIT)
+                    core.libraryTitleGroupsPage(queryParam, statusParam, offset, PAGE_LIMIT)
                 }
                 if (!shouldApplyPageResult(expectedGen, requestGen, expectedKey, currentRequestKey())) {
                     return@launch
                 }
                 _state.update { cur ->
-                    val seen = cur.releases.map { r -> r.optString("release_id") }.toSet()
-                    val merged = cur.releases + page.rows.filter { r ->
-                        val id = r.optString("release_id")
-                        id.isBlank() || id !in seen
-                    }
+                    val seen = cur.titleGroups.mapTo(HashSet()) { g -> g.titleId }
+                    val merged = cur.titleGroups + page.rows.filter { g -> seen.add(g.titleId) }
                     cur.copy(
-                        releases = merged,
+                        titleGroups = merged,
+                        publishingGroups = page.publishingGroups,
+                        failedGroups = page.failedGroups,
+                        stagedGroups = page.stagedGroups,
+                        activeGroups = page.activeGroups,
+                        withdrawnGroups = page.withdrawnGroups,
                         hasMore = page.hasMore,
                         totalMatching = page.totalMatching,
                         loadingMore = false,
@@ -133,12 +145,58 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
         }
     }
 
+    fun toggleGroupExpanded(titleId: String) {
+        val cur = _state.value
+        if (titleId in cur.expandedTitles) {
+            _state.update { it.copy(expandedTitles = it.expandedTitles - titleId) }
+            return
+        }
+        _state.update { it.copy(expandedTitles = it.expandedTitles + titleId) }
+        if (titleId !in cur.editionsByTitle && titleId !in cur.loadingEditions) {
+            loadEditions(titleId, append = false)
+        }
+    }
+
+    fun loadEditions(titleId: String, append: Boolean = false) {
+        val snap = _state.value
+        if (titleId in snap.loadingEditions) return
+        val expectedKey = currentRequestKey(snap)
+        val statusParam = statusFilterForLabel(snap.filter)
+        val existing = if (append) snap.editionsByTitle[titleId] else null
+        val offset = existing?.rows?.size?.toLong() ?: 0L
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(loadingEditions = it.loadingEditions + titleId) }
+            try {
+                val page = ffi {
+                    core.libraryTitleEditions(titleId, statusParam, offset, EDITIONS_PAGE_LIMIT)
+                }
+                if (expectedKey != currentRequestKey()) return@launch
+                _state.update { cur ->
+                    val merged = if (append && cur.editionsByTitle[titleId] != null) {
+                        val prev = cur.editionsByTitle.getValue(titleId)
+                        val seen = prev.rows.mapTo(HashSet()) { r -> r.releaseId }
+                        page.copy(rows = prev.rows + page.rows.filter { r -> seen.add(r.releaseId) })
+                    } else {
+                        page
+                    }
+                    cur.copy(
+                        editionsByTitle = cur.editionsByTitle + (titleId to merged),
+                        loadingEditions = cur.loadingEditions - titleId,
+                    )
+                }
+            } catch (e: MvException) {
+                _state.update { it.copy(loadingEditions = it.loadingEditions - titleId, error = e) }
+            }
+        }
+    }
+
     fun dismissBanner() {
         _state.update { it.copy(infoLine = null, error = null) }
     }
 
     private companion object {
-        const val PAGE_LIMIT = 100L
+        const val PAGE_LIMIT = 50L
+        const val EDITIONS_PAGE_LIMIT = 50L
     }
 
     fun refresh() {
@@ -153,7 +211,7 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
             _state.update { it.copy(loading = true, loadingMore = false, error = null) }
             try {
                 val page = ffi {
-                    core.libraryListPage(queryParam, statusParam, 0L, PAGE_LIMIT)
+                    core.libraryTitleGroupsPage(queryParam, statusParam, 0L, PAGE_LIMIT)
                 }
                 if (!shouldApplyPageResult(expectedGen, requestGen, expectedKey, currentRequestKey())) {
                     return@launch
@@ -166,9 +224,19 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
                 if (!shouldApplyPageResult(expectedGen, requestGen, expectedKey, currentRequestKey())) {
                     return@launch
                 }
+                val activeTitleIds = page.rows.mapTo(HashSet()) { it.titleId }
+                val keepExpanded = snap.expandedTitles.filterTo(HashSet()) { it in activeTitleIds }
                 _state.update {
                     it.copy(
-                        releases = page.rows,
+                        titleGroups = page.rows,
+                        publishingGroups = page.publishingGroups,
+                        failedGroups = page.failedGroups,
+                        stagedGroups = page.stagedGroups,
+                        activeGroups = page.activeGroups,
+                        withdrawnGroups = page.withdrawnGroups,
+                        expandedTitles = keepExpanded,
+                        editionsByTitle = emptyMap(),
+                        loadingEditions = emptySet(),
                         hasMore = page.hasMore,
                         totalMatching = page.totalMatching,
                         status = st,
@@ -179,6 +247,10 @@ class MvLibraryViewModel(private val core: MvAndroidCore) : ViewModel() {
                         hasStorageChannel = chs.any { c -> c.optString("kind") == "storage" },
                         hasConfirmedChannel = chs.any { c -> c.optString("kind") == "storage" && c.optBoolean("verified") },
                     )
+                }
+                // Re-hydrate already-expanded groups so edition rows stay fresh after actions.
+                for (tid in keepExpanded) {
+                    loadEditions(tid, append = false)
                 }
             } catch (e: MvException) {
                 if (shouldApplyPageResult(expectedGen, requestGen, expectedKey, currentRequestKey())) {
@@ -217,9 +289,44 @@ data class ReleaseJobGroup(
     val failedCount: Int,
     val pendingCount: Int,
     val maxNextPart: Long,
+    val distinctObjectCount: Int = 0,
+    val verifiedObjectCount: Int = 0,
     val releaseStatus: String = "",
     val lastError: String? = null,
+    val updatedAt: String? = null,
 )
+
+/**
+ * Hard-stop helper for MediaVault "Reset & retry" (audit §3.6 / §5.5):
+ * never starts the foreground publish service when resetting failed rows throws.
+ */
+internal fun executeJobRetryAndStart(
+    reset: () -> Unit,
+    onStart: () -> Unit,
+    onError: (Throwable) -> Unit,
+): Boolean {
+    val result = runCatching(reset)
+    if (result.isFailure) {
+        onError(result.exceptionOrNull() ?: IllegalStateException("jobRetry failed"))
+        return false
+    }
+    onStart()
+    return true
+}
+
+/**
+ * Formats upload progress unambiguously, distinguishing replica-upload journal
+ * rows from distinct media objects (audit §5.3).
+ */
+internal fun formatJobReplicaSummary(g: ReleaseJobGroup): String = buildString {
+    append("${g.verifiedCount}/${g.totalCount} replica uploads verified")
+    if (g.distinctObjectCount > 0) {
+        append(" • ${g.verifiedObjectCount}/${g.distinctObjectCount} objects")
+    }
+    if (g.uploadingCount > 0) append(" • ${g.uploadingCount} active")
+    if (g.failedCount > 0) append(" • ${g.failedCount} failed")
+    if (g.pendingCount > 0) append(" • ${g.pendingCount} pending")
+}
 
 data class JobsUiState(
     val groups: List<ReleaseJobGroup> = emptyList(),
@@ -253,8 +360,11 @@ class JobsViewModel(private val core: MvAndroidCore) : ViewModel() {
                         failedCount = s.failedRows,
                         pendingCount = s.pendingRows,
                         maxNextPart = 0L,
+                        distinctObjectCount = s.distinctObjectCount,
+                        verifiedObjectCount = s.verifiedObjectCount,
                         releaseStatus = s.releaseStatus,
                         lastError = s.lastError,
+                        updatedAt = s.updatedAt,
                     )
                 }
 
@@ -424,4 +534,3 @@ object SafBatchScanner {
         return PreflightScanResult(valid, skipped)
     }
 }
-

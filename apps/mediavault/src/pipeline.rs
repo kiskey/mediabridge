@@ -2329,4 +2329,3 @@ mod staging_tests {
         assert_eq!(dir_size(&tmp.path().join("missing")), 0);
     }
 }
-

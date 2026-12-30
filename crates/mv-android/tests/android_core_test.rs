@@ -944,3 +944,261 @@ fn sb_catalog_titles_page_ranks_resolution_hdr_distinct_eps_and_groups_detail() 
     assert_eq!(detail.episodes[1].copies.len(), 1);
 }
 
+#[test]
+fn sb_catalog_titles_page_uncapped_fts_union_and_quality_sort_stability() {
+    let dir = tmpdir("sb-fts-500-308");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let conn = mv_store::open(&dir.join("streambridge.db")).unwrap();
+    mv_store::migrate(&conn, "streambridge").unwrap();
+
+    // Seed 560 matching release rows across 140 distinct movies (>500 FTS cap!).
+    for i in 0..140u32 {
+        let tid = format!("ti_bulk_{i:03}");
+        let title = format!("Starlight Bulk {i:03}");
+        for copy in 0..4u32 {
+            let rid = format!("rl_bulk_{i:03}_{copy}");
+            let pub_id = format!("pub_{copy}");
+            let entry = mv_protocol::SnapshotEntry {
+                title_id: tid.clone(),
+                release_id: rid,
+                manifest_hash: format!("{:032x}{:032x}", i, copy),
+                kind: "movie".into(),
+                primary_title: title.clone(),
+                year: Some(1990 + (i % 35) as i64),
+                external_ids: vec![mv_protocol::ExternalId {
+                    provider: "imdb".into(),
+                    entity: "movie".into(),
+                    id: format!("tt{i:07}"),
+                }],
+                search_blob: format!("{title} alias_{i:03} release_tag_{copy}"),
+                quality: mv_protocol::SnapshotQuality {
+                    resolution: Some(if i % 5 == 0 { "2160p" } else { "1080p" }.into()),
+                    codec: Some("hevc".into()),
+                    hdr: if i % 10 == 0 { Some("HDR10".into()) } else { None },
+                    size: (1000 + i as u64 * 10 + copy as u64),
+                    audio_langs: None,
+                    subtitle_langs: None,
+                },
+                series: None,
+                status: "active".into(),
+            };
+            mv_store::upsert_catalog_entry(&conn, &pub_id, &entry).unwrap();
+        }
+    }
+    // Add one substring-only match ("megastar") that FTS prefix "star*" misses.
+    let sub_entry = mv_protocol::SnapshotEntry {
+        title_id: "ti_sub_only".into(),
+        release_id: "rl_sub_only".into(),
+        manifest_hash: "f".repeat(64),
+        kind: "movie".into(),
+        primary_title: "Megastar".into(),
+        year: Some(2025),
+        external_ids: vec![mv_protocol::ExternalId {
+            provider: "tmdb".into(),
+            entity: "movie".into(),
+            id: "998877".into(),
+        }],
+        search_blob: "megastar director cut".into(),
+        quality: mv_protocol::SnapshotQuality {
+            resolution: Some("4320p".into()),
+            codec: Some("av1".into()),
+            hdr: Some("DV".into()),
+            size: 5000,
+            audio_langs: None,
+            subtitle_langs: None,
+        },
+        series: None,
+        status: "active".into(),
+    };
+    mv_store::upsert_catalog_entry(&conn, "pub_0", &sub_entry).unwrap();
+    drop(conn);
+
+    // Uncapped union search MUST find all 140 FTS titles + 1 substring title = 141.
+    let p1 = core.catalog_titles_page("movie", 0, "star", "title").unwrap();
+    let p2 = core.catalog_titles_page("movie", 100, "star", "title").unwrap();
+    assert_eq!(p1.total_matching, 141, "must not truncate at 500 release rows");
+    assert!(p1.has_more);
+    assert_eq!(p1.rows.len(), 100);
+    assert_eq!(p2.rows.len(), 41);
+    assert!(!p2.has_more);
+
+    // External ID and alias search work directly.
+    let by_ext = core.catalog_titles_page("movie", 0, "998877", "title").unwrap();
+    assert_eq!(by_ext.total_matching, 1);
+    assert_eq!(by_ext.rows[0].title_id, "ti_sub_only");
+    let by_alias = core.catalog_titles_page("movie", 0, "alias_135", "title").unwrap();
+    assert_eq!(by_alias.total_matching, 1);
+    assert_eq!(by_alias.rows[0].title_id, "ti_bulk_135");
+
+    // Multi-page pagination stability under EVERY supported sort key.
+    for sort in ["title", "year", "quality", "size", "publisher"] {
+        let a = core.catalog_titles_page("movie", 0, "star", sort).unwrap();
+        let b = core.catalog_titles_page("movie", 100, "star", sort).unwrap();
+        let mut ids: std::collections::HashSet<String> =
+            a.rows.iter().map(|r| r.title_id.clone()).collect();
+        for r in &b.rows {
+            assert!(ids.insert(r.title_id.clone()), "duplicate across pages for sort={sort}");
+        }
+        assert_eq!(ids.len(), 141, "missing titles across pages for sort={sort}");
+    }
+}
+
+#[test]
+fn sb_catalog_quality_sort_uses_numeric_resolution_rank_with_hdr_tiebreak() {
+    let dir = tmpdir("sb-qual-308");
+    let core = StreamBridgeCore::init(dir.to_str().unwrap()).unwrap();
+    let conn = mv_store::open(&dir.join("streambridge.db")).unwrap();
+    mv_store::migrate(&conn, "streambridge").unwrap();
+    let seed = |tid: &str, title: &str, res: &str, hdr: Option<&str>| {
+        conn.execute(
+            "INSERT INTO catalog_entry(title_id, release_id, publisher_id, kind, primary_title, year, \
+             search_blob, resolution, codec, hdr, size, manifest_hash, status) \
+             VALUES (?1, ?1, 'pub_1', 'movie', ?2, 2024, ?2, ?3, 'hevc', ?4, 1000, 'h1', 'active')",
+            rusqlite::params![tid, title, res, hdr],
+        )
+        .unwrap();
+    };
+    seed("t_720_hdr", "Film 720 HDR", "720p", Some("HDR10"));
+    seed("t_1080_sdr", "Film 1080 SDR", "1080p", None);
+    seed("t_1080_hdr", "Film 1080 HDR", "1080p", Some("DV"));
+    seed("t_1440_sdr", "Film 1440 SDR", "1440p", None);
+    seed("t_4k_sdr", "Film 4K SDR", "2160p", None);
+    seed("t_8k_sdr", "Film 8K SDR", "4320p", None);
+    drop(conn);
+
+    let page = core.catalog_titles_page("movie", 0, "", "quality").unwrap();
+    let order: Vec<&str> = page.rows.iter().map(|r| r.title_id.as_str()).collect();
+    assert_eq!(
+        order,
+        vec![
+            "t_8k_sdr",
+            "t_4k_sdr",
+            "t_1440_sdr",
+            "t_1080_hdr",
+            "t_1080_sdr",
+            "t_720_hdr",
+        ],
+        "quality sort must rank 8K > 4K > 1440p > 1080p(HDR>SDR) > 720p(HDR)"
+    );
+}
+
+#[test]
+fn mv_title_groups_page_keeps_large_group_intact_and_lazy_loads_editions() {
+    let dir = tmpdir("mv-groups-308");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let conn = mv_store::open(&dir.join("mediavault.db")).unwrap();
+    conn.execute(
+        "INSERT INTO title(title_id, primary_title, kind, year) VALUES ('tt_big', 'Big Trilogy', 'movie', 2024)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO title(title_id, primary_title, kind, year) VALUES ('tt_small', 'Zeta Short', 'movie', 2023)",
+        [],
+    )
+    .unwrap();
+    for i in 0..115u32 {
+        let status = match i {
+            0 => "publishing",
+            1 => "failed",
+            2 => "staged",
+            3 => "withdrawn",
+            _ => "active",
+        };
+        conn.execute(
+            "INSERT INTO release(release_id, title_id, label, original_filename, video, file_size, encrypted_size, \
+             record_size, record_count, file_sha256, status, nonce_prefix, dek_envelope) \
+             VALUES (?1, 'tt_big', ?2, 'clip.mkv', '{\"resolution\":\"2160p\",\"codec\":\"hevc\",\"hdr\":\"HDR10\"}', \
+                     1000, 1024, 512, 2, ?3, ?4, X'000000000000000000000000', '{}')",
+            rusqlite::params![format!("rl_big_{i:03}"), format!("Edition {i:03}"), format!("{:064x}", i), status],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO release(release_id, title_id, label, original_filename, file_size, encrypted_size, \
+         record_size, record_count, file_sha256, status, nonce_prefix, dek_envelope) \
+         VALUES ('rl_small_0', 'tt_small', 'Main', 'zeta.mp4', 500, 512, 512, 1, ?1, 'active', X'000000000000000000000000', '{}')",
+        rusqlite::params![format!("{:064x}", 999)],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Page size 1 proves group pagination never splits Big Trilogy across pages.
+    let g1 = core.library_title_groups_page("", "", 0, 1).unwrap();
+    assert_eq!(g1.total_matching, 2);
+    assert!(g1.has_more);
+    assert_eq!(g1.publishing_groups, 1);
+    assert_eq!(g1.active_groups, 1);
+    assert_eq!(g1.rows[0].title_id, "tt_big");
+    assert_eq!(g1.rows[0].edition_count, 115);
+    assert_eq!(g1.rows[0].active_count, 111);
+    assert_eq!(g1.rows[0].publishing_count, 1);
+    assert_eq!(g1.rows[0].failed_count, 1);
+    assert_eq!(g1.rows[0].staged_count, 1);
+    assert_eq!(g1.rows[0].withdrawn_count, 1);
+
+    let g2 = core.library_title_groups_page("", "", 1, 1).unwrap();
+    assert!(!g2.has_more);
+    assert_eq!(g2.rows[0].title_id, "tt_small");
+
+    let ed1 = core.library_title_editions("tt_big", "", 0, 50).unwrap();
+    let ed2 = core.library_title_editions("tt_big", "", 50, 50).unwrap();
+    let ed3 = core.library_title_editions("tt_big", "", 100, 50).unwrap();
+    assert_eq!(ed1.total_matching, 115);
+    assert_eq!(ed1.rows.len(), 50);
+    assert_eq!(ed2.rows.len(), 50);
+    assert_eq!(ed3.rows.len(), 15);
+    assert!(!ed3.has_more);
+    assert_eq!(ed1.rows[0].resolution.as_deref(), Some("2160p"));
+    assert_eq!(ed1.rows[0].codec.as_deref(), Some("hevc"));
+    assert_eq!(ed1.rows[0].hdr.as_deref(), Some("HDR10"));
+    assert_eq!(ed1.rows[0].container.as_deref(), Some("mkv"));
+}
+
+#[test]
+fn mv_job_groups_summary_distinguishes_objects_from_replicas_and_counts_all_states() {
+    let dir = tmpdir("mv-jgs-308");
+    let core = MediaVaultCore::init(dir.to_str().unwrap()).unwrap();
+    let conn = mv_store::open(&dir.join("mediavault.db")).unwrap();
+    conn.execute(
+        "INSERT INTO title(title_id, primary_title, kind) VALUES ('tt_j2', 'Replica Movie', 'movie')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO release(release_id, title_id, label, original_filename, file_size, encrypted_size, \
+         record_size, record_count, file_sha256, status, nonce_prefix, dek_envelope) \
+         VALUES ('rl_j2', 'tt_j2', 'Replica Movie', 'r.mkv', 4000, 4096, 512, 2, ?1, 'publishing', X'000000000000000000000000', '{}')",
+        rusqlite::params![format!("{:064x}", 77)],
+    )
+    .unwrap();
+    // 2 distinct objects × 2 replicas = 4 replica-upload rows.
+    // ob_0: both replicas verified -> verified_object_count == 1.
+    // ob_1: one uploading_parts, one paused with latest error -> not fully verified.
+    for (oid, rep, state, err, ts) in [
+        ("rl_j2_ob_0", 0, "verified", None, "2026-12-01T00:00:00Z"),
+        ("rl_j2_ob_0", 1, "verified", None, "2026-12-01T00:01:00Z"),
+        ("rl_j2_ob_1", 0, "uploading_parts", Some("old warn"), "2026-12-01T00:02:00Z"),
+        ("rl_j2_ob_1", 1, "paused", Some("flood wait 30s"), "2026-12-01T00:05:00Z"),
+    ] {
+        conn.execute(
+            "INSERT INTO upload_job(release_id, object_id, replica_index, channel_label, state, error, updated_at) \
+             VALUES ('rl_j2', ?1, ?2, 'ch1', ?3, ?4, ?5)",
+            rusqlite::params![oid, rep, state, err, ts],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let groups = core.job_groups_summary().unwrap();
+    assert_eq!(groups.len(), 1);
+    let g = &groups[0];
+    assert_eq!(g.distinct_object_count, 2);
+    assert_eq!(g.verified_object_count, 1);
+    assert_eq!(g.total_rows, 4);
+    assert_eq!(g.verified_rows, 2);
+    assert_eq!(g.running_rows, 1);
+    assert_eq!(g.failed_rows, 1);
+    assert_eq!(g.pending_rows, 0);
+    assert_eq!(g.last_error.as_deref(), Some("flood wait 30s"));
+}

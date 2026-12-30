@@ -88,4 +88,3 @@ mod tests {
         assert_ne!(a, other);
     }
 }
-

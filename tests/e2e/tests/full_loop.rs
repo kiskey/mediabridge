@@ -696,4 +696,3 @@ async fn staged_publish_cli_path() {
         assert_eq!(n, 0, "release objects use release-scoped journal keys");
     }
 }
-

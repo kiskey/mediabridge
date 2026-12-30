@@ -233,8 +233,9 @@ pub struct LibraryPageDto {
     pub total_matching: usize,
 }
 
-/// 30.4 audit: server-aggregated upload job summary per release with joined
-/// title/status metadata so JobsViewModel needs a single FFI call.
+/// 30.4 / 30.8 audit: server-aggregated upload job summary per release with
+/// joined title/status metadata and BOTH replica-upload row counts and distinct
+/// object counts so the UI never conflates replicas with media objects.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobGroupSummaryDto {
     pub release_id: String,
@@ -245,8 +246,85 @@ pub struct JobGroupSummaryDto {
     pub running_rows: usize,
     pub failed_rows: usize,
     pub pending_rows: usize,
+    #[serde(default)]
+    pub distinct_object_count: usize,
+    #[serde(default)]
+    pub verified_object_count: usize,
     pub last_error: Option<String>,
     pub updated_at: Option<String>,
+}
+
+/// 30.8 audit: title-group paginated row for MediaVault's publisher-first
+/// library console. Aggregates cover ALL editions of `title_id` in SQL — a
+/// title is never split across release-row page boundaries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TitleGroupRowDto {
+    pub title_id: String,
+    pub primary_title: String,
+    pub kind: String,
+    pub year: Option<i64>,
+    pub edition_count: usize,
+    pub active_count: usize,
+    pub publishing_count: usize,
+    pub failed_count: usize,
+    pub staged_count: usize,
+    pub withdrawn_count: usize,
+    pub latest_status: String,
+    pub last_published_at: Option<String>,
+    pub verified_replica_count: usize,
+    pub required_replica_count: usize,
+    pub total_size: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TitleGroupPageDto {
+    pub rows: Vec<TitleGroupRowDto>,
+    pub skip: usize,
+    pub has_more: bool,
+    pub total_matching: usize,
+    #[serde(default)]
+    pub publishing_groups: usize,
+    #[serde(default)]
+    pub failed_groups: usize,
+    #[serde(default)]
+    pub staged_groups: usize,
+    #[serde(default)]
+    pub active_groups: usize,
+    #[serde(default)]
+    pub withdrawn_groups: usize,
+}
+
+/// 30.8 audit: lazy-loaded edition row inside an expanded MediaVault title group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TitleEditionDto {
+    pub release_id: String,
+    pub title_id: String,
+    pub label: Option<String>,
+    pub original_filename: Option<String>,
+    pub resolution: Option<String>,
+    pub codec: Option<String>,
+    pub hdr: Option<String>,
+    pub container: Option<String>,
+    pub file_size: u64,
+    pub status: String,
+    pub verified_replica_count: usize,
+    pub required_replica_count: usize,
+    pub last_error: Option<String>,
+    pub published_at: Option<String>,
+    pub manifest_hash: Option<String>,
+    pub record_count: u64,
+    pub distinct_object_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TitleEditionPageDto {
+    pub title_id: String,
+    pub rows: Vec<TitleEditionDto>,
+    pub skip: usize,
+    pub has_more: bool,
+    pub total_matching: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -612,4 +690,3 @@ impl From<mv_engine::RangeStatsSnapshot> for TelemetryDto {
         }
     }
 }
-

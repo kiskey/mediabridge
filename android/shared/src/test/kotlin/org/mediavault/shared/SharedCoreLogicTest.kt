@@ -203,4 +203,3 @@ class SharedCoreLogicTest {
         assertTrue(snap.serveRunning)
     }
 }
-

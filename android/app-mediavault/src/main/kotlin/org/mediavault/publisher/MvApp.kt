@@ -49,4 +49,3 @@ class MvApp : Application() {
         }
     }
 }
-

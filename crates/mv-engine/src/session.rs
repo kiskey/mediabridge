@@ -106,4 +106,3 @@ mod tests {
         c.with("rl_missing", |s| assert!(s.is_none()));
     }
 }
-

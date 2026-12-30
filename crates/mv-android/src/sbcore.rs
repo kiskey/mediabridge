@@ -1518,98 +1518,137 @@ impl StreamBridgeCore {
         query: &str,
         sort: &str,
     ) -> FfiResult<CatalogTitlePageDto> {
+        fn resolution_rank_sql(col: &str) -> String {
+            format!(
+                "CASE \
+                     WHEN LOWER(COALESCE({col}, '')) LIKE '%4320%' OR LOWER(COALESCE({col}, '')) LIKE '%8k%' THEN 80 \
+                     WHEN LOWER(COALESCE({col}, '')) LIKE '%2160%' OR LOWER(COALESCE({col}, '')) LIKE '%4k%' OR LOWER(COALESCE({col}, '')) LIKE '%uhd%' THEN 70 \
+                     WHEN LOWER(COALESCE({col}, '')) LIKE '%1440%' OR LOWER(COALESCE({col}, '')) LIKE '%2k%' THEN 60 \
+                     WHEN LOWER(COALESCE({col}, '')) LIKE '%1080%' OR LOWER(COALESCE({col}, '')) LIKE '%fhd%' THEN 50 \
+                     WHEN LOWER(COALESCE({col}, '')) LIKE '%720%' OR LOWER(COALESCE({col}, '')) LIKE '%hd%' THEN 40 \
+                     WHEN LOWER(COALESCE({col}, '')) LIKE '%576%' THEN 30 \
+                     WHEN LOWER(COALESCE({col}, '')) LIKE '%480%' OR LOWER(COALESCE({col}, '')) LIKE '%sd%' THEN 20 \
+                     WHEN LOWER(COALESCE({col}, '')) LIKE '%360%' THEN 10 \
+                     ELSE 0 END"
+            )
+        }
+
         let conn = self.conn()?;
         let page_limit: usize = 100;
-        let q_trim = query.trim().to_lowercase();
+        let q_trim = query.trim();
         let has_query = !q_trim.is_empty();
-        let q_like = format!("%{q_trim}%");
-        // audit §4.3: search must use the FTS index (aliases/filenames/ids),
-        // not only title substrings — resolve matching title_ids first, then
-        // aggregate them with the SAME title-level query/counts.
-        let mut fts_title_ids: Vec<String> = Vec::new();
-        if has_query {
-            match mv_store::search(&conn, &SearchQuery::Text(q_trim.clone()), 500, 0) {
-                Ok(rows) => {
-                    for r in rows {
-                        if r.kind == kind && !fts_title_ids.contains(&r.title_id) {
-                            fts_title_ids.push(r.title_id.clone());
-                        }
-                    }
-                }
-                Err(_) => { /* FTS unavailable → fall back to substring filter */ }
-            }
-        }
-        let fts_active = has_query && !fts_title_ids.is_empty();
-        let _ = q_like; // retained fallback filter below when FTS yields nothing
+        let like_pat = mv_store::like_contains_pattern(q_trim);
+        let fts_query = has_query.then(|| mv_store::fts_prefix_query(q_trim)).flatten();
 
-        // audit §4.2: the selected sort must be applied by RUST in SQL BEFORE
-        // pagination — Kotlin-side sorting of a loaded subset cannot be
-        // globally correct. Deterministic tie-breaker: title_id.
+        let res_rank_ce = resolution_rank_sql("ce.resolution");
+        let res_rank_c2 = resolution_rank_sql("c2.resolution");
+
+        // Canonical title/year expressions (deterministic across multi-copy series).
+        let canon_title = "(SELECT c0.primary_title FROM catalog_entry c0 \
+            WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 \
+            ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1)";
+        let canon_year = "(SELECT c1.year FROM catalog_entry c1 \
+            WHERE c1.title_id = ce.title_id AND c1.status='active' AND c1.kind=?1 AND c1.year IS NOT NULL \
+            ORDER BY c1.season IS NOT NULL, c1.season, c1.episode, c1.release_id LIMIT 1)";
+
+        // Global SQL sort applied BEFORE pagination with deterministic title_id tie-breaker.
+        // Quality contract: numeric resolution rank DESC first (8K > 4K > 1440p > 1080p > 720p),
+        // then HDR DESC as tie-breaker, then canonical title ASC, then title_id ASC.
         let order_clause = match sort.trim().to_lowercase().as_str() {
-            "year" => "ORDER BY (SELECT c1.year FROM catalog_entry c1 WHERE c1.title_id = ce.title_id AND c1.status='active' AND c1.kind=?1 AND c1.year IS NOT NULL ORDER BY c1.season IS NOT NULL, c1.season, c1.episode, c1.release_id LIMIT 1) DESC,                        (SELECT c0.primary_title FROM catalog_entry c0 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, ce.title_id".to_string(),
-            "quality" => "ORDER BY MAX(CASE WHEN ce.hdr IS NOT NULL AND TRIM(ce.hdr) != '' THEN 1 ELSE 0 END) DESC,                        COALESCE((SELECT c2.resolution FROM catalog_entry c2 WHERE c2.title_id = ce.title_id AND c2.status='active' AND c2.kind=?1 AND c2.resolution IS NOT NULL AND TRIM(c2.resolution) != '' ORDER BY CASE WHEN LOWER(c2.resolution) LIKE '%4320%' OR LOWER(c2.resolution) LIKE '%8k%' THEN 80 WHEN LOWER(c2.resolution) LIKE '%2160%' OR LOWER(c2.resolution) LIKE '%4k%' OR LOWER(c2.resolution) LIKE '%uhd%' THEN 70 WHEN LOWER(c2.resolution) LIKE '%1440%' OR LOWER(c2.resolution) LIKE '%2k%' THEN 60 WHEN LOWER(c2.resolution) LIKE '%1080%' OR LOWER(c2.resolution) LIKE '%fhd%' THEN 50 WHEN LOWER(c2.resolution) LIKE '%720%' OR LOWER(c2.resolution) LIKE '%hd%' THEN 40 ELSE 0 END DESC, c2.size DESC LIMIT 1), '') DESC,                        (SELECT c0.primary_title FROM catalog_entry c0 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, ce.title_id".to_string(),
-            "size" => "ORDER BY COALESCE(SUM(ce.size), 0) DESC,                        (SELECT c0.primary_title FROM catalog_entry c0 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, ce.title_id".to_string(),
-            "publisher" => "ORDER BY COUNT(DISTINCT ce.publisher_id) DESC,                        (SELECT c0.primary_title FROM catalog_entry c0 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, ce.title_id".to_string(),
-            _ => format!(
-                "ORDER BY (SELECT c0.primary_title FROM catalog_entry c0 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1) COLLATE NOCASE, ce.title_id"
+            "year" => format!(
+                "ORDER BY {canon_year} IS NULL ASC, {canon_year} DESC, {canon_title} COLLATE NOCASE ASC, ce.title_id ASC"
             ),
+            "quality" => format!(
+                "ORDER BY MAX({res_rank_ce}) DESC, \
+                 MAX(CASE WHEN ce.hdr IS NOT NULL AND TRIM(ce.hdr) != '' THEN 1 ELSE 0 END) DESC, \
+                 {canon_title} COLLATE NOCASE ASC, ce.title_id ASC"
+            ),
+            "size" => format!(
+                "ORDER BY COALESCE(SUM(ce.size), 0) DESC, {canon_title} COLLATE NOCASE ASC, ce.title_id ASC"
+            ),
+            "publisher" => format!(
+                "ORDER BY COUNT(DISTINCT ce.publisher_id) DESC, {canon_title} COLLATE NOCASE ASC, ce.title_id ASC"
+            ),
+            _ => format!("ORDER BY {canon_title} COLLATE NOCASE ASC, ce.title_id ASC"),
         };
 
-        let total_matching: i64 = if fts_active {
-            // authoritative FTS-resolved count
-            let placeholders = fts_title_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let like_branch_sql = "\
+            SELECT DISTINCT e.title_id \
+            FROM catalog_entry e \
+            WHERE e.status='active' AND e.kind=?1 AND ( \
+                LOWER(e.search_blob) LIKE ?{like_idx} ESCAPE '\\' \
+                OR LOWER(COALESCE(e.primary_title, '')) LIKE ?{like_idx} ESCAPE '\\' \
+                OR LOWER(COALESCE(e.external_ids, '')) LIKE ?{like_idx} ESCAPE '\\' \
+            )";
+
+        let use_fts = if let Some(ref fq) = fts_query {
+            // Confirm FTS5 table accepts the sanitized query before building the main CTE.
             conn.query_row(
-                &format!(
-                    "SELECT COUNT(DISTINCT title_id) FROM catalog_entry \
-                     WHERE status='active' AND kind=?1 AND title_id IN ({placeholders})"
-                ),
-                rusqlite::params_from_iter(
-                    std::iter::once(&kind as &dyn rusqlite::ToSql)
-                        .chain(fts_title_ids.iter().map(|t| t as &dyn rusqlite::ToSql)),
-                ),
-                |r| r.get(0),
-            )?
-        } else if has_query {
-            conn.query_row(
-                "SELECT COUNT(DISTINCT title_id) FROM catalog_entry \
-                 WHERE status='active' AND kind=?1 AND LOWER(COALESCE(primary_title, '')) LIKE ?2",
-                rusqlite::params![kind, q_like],
-                |r| r.get(0),
-            )?
+                "SELECT 1 FROM catalog_fts WHERE catalog_fts MATCH ?1 LIMIT 1",
+                rusqlite::params![fq],
+                |_| Ok(()),
+            )
+            .map(|_| true)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(true),
+                _ => Ok(false),
+            })
+            .unwrap_or(false)
         } else {
-            conn.query_row(
-                "SELECT COUNT(DISTINCT title_id) FROM catalog_entry \
-                 WHERE status='active' AND kind=?1",
-                rusqlite::params![kind],
-                |r| r.get(0),
-            )?
+            false
         };
 
-        let (filter_clause, filter_params): (String, Vec<String>) = if fts_active {
-            // explicit ?N (N starts at 4 — ?1 kind, ?2 limit, ?3 offset): SQLite
-            // numbered params bind by number, so anonymous `?` in the WHERE
-            // text would collide with LIMIT ?2 OFFSET ?3.
-            let placeholders = fts_title_ids
-                .iter()
-                .enumerate()
-                .map(|(i, _)| format!("?{}", i + 4))
-                .collect::<Vec<_>>()
-                .join(",");
-            (format!("AND ce.title_id IN ({placeholders})"), fts_title_ids.clone())
-        } else if has_query {
-            ("AND title_id IN (SELECT title_id FROM catalog_entry WHERE status='active' AND kind=?1 AND LOWER(COALESCE(primary_title, '')) LIKE ?4)".to_string(), Vec::new())
+        let (cte_sql, join_sql, limit_idx, offset_idx) = if !has_query {
+            (String::new(), String::new(), 2usize, 3usize)
+        } else if use_fts {
+            let like_branch = like_branch_sql.replace("{like_idx}", "3");
+            (
+                format!(
+                    "WITH matched_titles AS ( \
+                        SELECT DISTINCT e.title_id \
+                        FROM catalog_entry e \
+                        JOIN catalog_fts_map m ON m.publisher_id = e.publisher_id AND m.release_id = e.release_id \
+                        JOIN catalog_fts f ON f.rowid = m.fts_rowid \
+                        WHERE catalog_fts MATCH ?2 AND e.status='active' AND e.kind=?1 \
+                        UNION \
+                        {like_branch} \
+                    ) "
+                ),
+                "JOIN matched_titles mt ON mt.title_id = ce.title_id ".to_string(),
+                4usize,
+                5usize,
+            )
         } else {
-            (String::new(), Vec::new())
+            let like_branch = like_branch_sql.replace("{like_idx}", "2");
+            (
+                format!("WITH matched_titles AS ( {like_branch} ) "),
+                "JOIN matched_titles mt ON mt.title_id = ce.title_id ".to_string(),
+                3usize,
+                4usize,
+            )
         };
+
+        let count_sql = if !has_query {
+            "SELECT COUNT(DISTINCT title_id) FROM catalog_entry WHERE status='active' AND kind=?1".to_string()
+        } else {
+            format!("{cte_sql}SELECT COUNT(*) FROM matched_titles")
+        };
+
+        let total_matching: i64 = if !has_query {
+            conn.query_row(&count_sql, rusqlite::params![kind], |r| r.get(0))?
+        } else if use_fts {
+            let fq = fts_query.as_deref().unwrap_or("");
+            conn.query_row(&count_sql, rusqlite::params![kind, fq, &like_pat], |r| r.get(0))?
+        } else {
+            conn.query_row(&count_sql, rusqlite::params![kind, &like_pat], |r| r.get(0))?
+        };
+
         let sql = format!(
-            "SELECT \
+            "{cte_sql}\
+             SELECT \
                 ce.title_id, \
-                (SELECT c0.primary_title FROM catalog_entry c0 \
-                 WHERE c0.title_id = ce.title_id AND c0.status='active' AND c0.kind=?1 \
-                 ORDER BY c0.season IS NOT NULL, c0.season, c0.episode, c0.release_id LIMIT 1), \
-                (SELECT c1.year FROM catalog_entry c1 \
-                 WHERE c1.title_id = ce.title_id AND c1.status='active' AND c1.kind=?1 AND c1.year IS NOT NULL \
-                 ORDER BY c1.season IS NOT NULL, c1.season, c1.episode, c1.release_id LIMIT 1), \
+                {canon_title}, \
+                {canon_year}, \
                 COUNT(*), \
                 COUNT(DISTINCT ce.publisher_id), \
                 COUNT(DISTINCT CASE WHEN ce.season IS NOT NULL AND ce.episode IS NOT NULL \
@@ -1618,23 +1657,18 @@ impl StreamBridgeCore {
                 COALESCE((SELECT c2.resolution FROM catalog_entry c2 \
                  WHERE c2.title_id = ce.title_id AND c2.status='active' AND c2.kind=?1 \
                    AND c2.resolution IS NOT NULL AND TRIM(c2.resolution) != '' \
-                 ORDER BY CASE \
-                     WHEN LOWER(c2.resolution) LIKE '%4320%' OR LOWER(c2.resolution) LIKE '%8k%' THEN 80 \
-                     WHEN LOWER(c2.resolution) LIKE '%2160%' OR LOWER(c2.resolution) LIKE '%4k%' OR LOWER(c2.resolution) LIKE '%uhd%' THEN 70 \
-                     WHEN LOWER(c2.resolution) LIKE '%1440%' OR LOWER(c2.resolution) LIKE '%2k%' THEN 60 \
-                     WHEN LOWER(c2.resolution) LIKE '%1080%' OR LOWER(c2.resolution) LIKE '%fhd%' THEN 50 \
-                     WHEN LOWER(c2.resolution) LIKE '%720%' OR LOWER(c2.resolution) LIKE '%hd%' THEN 40 \
-                     WHEN LOWER(c2.resolution) LIKE '%576%' THEN 30 \
-                     WHEN LOWER(c2.resolution) LIKE '%480%' OR LOWER(c2.resolution) LIKE '%sd%' THEN 20 \
-                     WHEN LOWER(c2.resolution) LIKE '%360%' THEN 10 \
-                     ELSE 0 END DESC, c2.size DESC, c2.release_id ASC LIMIT 1), ''), \
+                 ORDER BY {res_rank_c2} DESC, \
+                          CASE WHEN c2.hdr IS NOT NULL AND TRIM(c2.hdr) != '' THEN 1 ELSE 0 END DESC, \
+                          c2.size DESC, c2.release_id ASC LIMIT 1), ''), \
                 MAX(CASE WHEN ce.hdr IS NOT NULL AND TRIM(ce.hdr) != '' THEN 1 ELSE 0 END) \
              FROM catalog_entry ce \
-             WHERE ce.status='active' AND ce.kind=?1 {filter_clause} \
+             {join_sql}\
+             WHERE ce.status='active' AND ce.kind=?1 \
              GROUP BY ce.title_id \
              {order_clause} \
-             LIMIT ?2 OFFSET ?3"
+             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
+
         struct Agg {
             title_id: String,
             primary_title: String,
@@ -1660,25 +1694,22 @@ impl StreamBridgeCore {
                 is_hdr: r.get::<_, i64>(8)? != 0,
             })
         };
-        // parameter order: kind (?1), limit (?2), offset (?3), then the search
-        // filter (?4 = LIKE fallback or the FTS title-id list)
         let limit_i = page_limit as i64;
         let skip_i = skip as i64;
-        let mut dyn_params: Vec<&dyn rusqlite::ToSql> = vec![&kind, &limit_i, &skip_i];
-        if fts_active {
-            for t in &fts_title_ids {
-                dyn_params.push(t);
-            }
-        } else if has_query {
-            dyn_params.push(&q_like);
-        }
-        let mut aggs: Vec<Agg> = st
-            .query_map(dyn_params.as_slice(), map_row)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut aggs: Vec<Agg> = if !has_query {
+            st.query_map(rusqlite::params![kind, limit_i, skip_i], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else if use_fts {
+            let fq = fts_query.as_deref().unwrap_or("");
+            st.query_map(rusqlite::params![kind, fq, &like_pat, limit_i, skip_i], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            st.query_map(rusqlite::params![kind, &like_pat, limit_i, skip_i], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
 
-        // Bounded poster hydration (audit §6.2): keep up to 3 envelopes per
-        // title and pick the FIRST one that actually carries a poster — the
-        // newest envelope alone may lack artwork an older one has.
+        // Bounded poster hydration (audit §6.2): keep up to 3 newest envelopes per
+        // title on the CURRENT PAGE (indexed by mc_hash_fetched).
         let title_ids: Vec<String> = aggs.iter().map(|a| a.title_id.clone()).collect();
         let mut posters: std::collections::HashMap<String, String> = Default::default();
         if !title_ids.is_empty() {
@@ -2284,4 +2315,3 @@ fn dir_size(dir: &Path) -> u64 {
     }
     total
 }
-

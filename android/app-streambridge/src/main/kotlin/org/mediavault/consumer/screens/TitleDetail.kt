@@ -1,13 +1,22 @@
 package org.mediavault.consumer.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +25,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.consumer.ServeService
+import org.mediavault.consumer.resolutionRank
 import org.mediavault.core.SbAndroidCore
 import org.mediavault.shared.*
 
@@ -110,6 +120,7 @@ fun TitleDetailScreen(
             val kind = d.optString("kind", "movie")
             val primaryTitle = d.optString("primary_title").ifBlank { titleId }
             val posterUrl = d.optString("poster_url").takeIf { it.isNotBlank() && it != "null" }
+            val backgroundUrl = d.optString("background_url").takeIf { it.isNotBlank() && it != "null" }
             val synopsis = d.optString("synopsis").takeIf { it.isNotBlank() && it != "null" }
             val durationSec = d.optLong("duration_seconds", 0L)
             val genres = d.optJSONArray("genres")
@@ -117,119 +128,293 @@ fun TitleDetailScreen(
             val streams = d.optJSONArray("streams")
 
             val groupedEpisodes = remember(episodes) { groupEpisodesJson(episodes) }
+            val seasons = remember(groupedEpisodes) { groupEpisodesBySeason(groupedEpisodes) }
+            var expandedSeasons by remember(titleId, seasons) {
+                mutableStateOf(seasons.firstOrNull()?.let { setOf(it.first) } ?: emptySet())
+            }
 
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (posterUrl != null) {
-                    item(key = "poster") {
+                if (backgroundUrl != null) {
+                    item(key = "backdrop") {
                         AsyncImage(
-                            model = posterUrl,
-                            contentDescription = "$primaryTitle artwork",
+                            model = backgroundUrl,
+                            contentDescription = "$primaryTitle backdrop",
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxWidth().height(200.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f)
+                                .clip(MaterialTheme.shapes.medium),
                         )
                     }
                 }
                 item(key = "header") {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(primaryTitle, style = MaterialTheme.typography.headlineSmall)
-                        val meta = buildList {
-                            d.optInt("year").takeIf { it != 0 }?.let { add(it.toString()) }
-                            if (durationSec > 0L) add("${durationSec / 60} min")
-                            add(if (kind == "series") "Series" else "Movie")
-                        }.joinToString(" • ")
-                        Text(meta, style = MaterialTheme.typography.bodyMedium)
-                        if (genres != null && genres.length() > 0) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                for (i in 0 until genres.length().coerceAtMost(4)) {
-                                    StatusChip(genres.getString(i))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            if (posterUrl != null) {
+                                AsyncImage(
+                                    model = posterUrl,
+                                    contentDescription = "$primaryTitle poster",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .width(112.dp)
+                                        .aspectRatio(2f / 3f)
+                                        .clip(MaterialTheme.shapes.small)
+                                        .testTag("title_poster_image"),
+                                )
+                            } else {
+                                Box(
+                                    Modifier
+                                        .width(112.dp)
+                                        .aspectRatio(2f / 3f)
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        primaryTitle.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                                        style = MaterialTheme.typography.headlineMedium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                }
+                            }
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(primaryTitle, style = MaterialTheme.typography.headlineSmall)
+                                val meta = buildList {
+                                    d.optInt("year").takeIf { it != 0 }?.let { add(it.toString()) }
+                                    if (durationSec > 0L) add("${durationSec / 60} min")
+                                    add(if (kind == "series") "Series" else "Movie")
+                                    if (seasons.isNotEmpty()) {
+                                        add("${seasons.size} season(s)")
+                                    }
+                                }.joinToString(" • ")
+                                Text(meta, style = MaterialTheme.typography.bodyMedium)
+                                if (genres != null && genres.length() > 0) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        for (i in 0 until genres.length().coerceAtMost(3)) {
+                                            StatusChip(genres.getString(i))
+                                        }
+                                    }
+                                }
+                                Button(
+                                    enabled = !startingPlay,
+                                    onClick = {
+                                        if (kind == "series" && groupedEpisodes.isNotEmpty()) {
+                                            val e0 = groupedEpisodes.first()
+                                            val defaultId = "$titleId:${e0.season}:${e0.episode}"
+                                            val bestRid = selectBestEpisodeCopy(e0.copies)?.releaseId
+                                                ?: e0.primaryReleaseId
+                                            startPlayback("series", defaultId, bestRid)
+                                        } else {
+                                            val defaultRid = streams?.optJSONObject(0)?.optString("release_id").orEmpty()
+                                            startPlayback(kind, titleId, defaultRid)
+                                        }
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("title_watch_button"),
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    val label = when {
+                                        startingPlay -> "Starting server…"
+                                        kind == "series" && groupedEpisodes.isNotEmpty() -> "Play first episode"
+                                        else -> "Watch"
+                                    }
+                                    Text(label)
                                 }
                             }
                         }
                         if (synopsis != null) {
                             Text(synopsis, style = MaterialTheme.typography.bodySmall)
                         }
-                        Spacer(Modifier.height(4.dp))
-                        Button(
-                            enabled = !startingPlay,
-                            onClick = {
-                                if (kind == "series" && groupedEpisodes.isNotEmpty()) {
-                                    val e0 = groupedEpisodes.first()
-                                    val defaultId = "$titleId:${e0.season}:${e0.episode}"
-                                    val defaultRid = e0.copies.firstOrNull()?.releaseId ?: e0.primaryReleaseId
-                                    startPlayback("series", defaultId, defaultRid)
-                                } else {
-                                    val defaultRid = streams?.optJSONObject(0)?.optString("release_id").orEmpty()
-                                    startPlayback(kind, titleId, defaultRid)
-                                }
-                            },
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("title_watch_button"),
-                        ) {
-                            val label = when {
-                                startingPlay -> "Starting server…"
-                                kind == "series" && groupedEpisodes.isNotEmpty() -> "Play first episode"
-                                else -> "Watch"
-                            }
-                            Text(label)
-                        }
                     }
                 }
 
-                if (groupedEpisodes.isNotEmpty()) {
+                if (seasons.isNotEmpty()) {
                     item(key = "episodes_header") {
                         Text(
-                            "Episodes (${groupedEpisodes.size})",
+                            "Seasons & Episodes (${groupedEpisodes.size})",
                             style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.padding(top = 8.dp),
                         )
                     }
-                    items(count = groupedEpisodes.size, key = { i ->
-                        val e = groupedEpisodes[i]
-                        "ep_${e.season}_${e.episode}"
-                    }) { i ->
-                        val e = groupedEpisodes[i]
-                        var expanded by remember(e.season, e.episode) { mutableStateOf(false) }
-                        val playId = "$titleId:${e.season}:${e.episode}"
-                        val copySummary = if (e.copies.size > 1) {
-                            "${e.title} • ${e.copies.size} copies"
-                        } else {
-                            e.title
-                        }
-                        Column {
-                            ListRow(
-                                title = "S${e.season}:E${e.episode}",
-                                subtitle = copySummary,
-                                chip = if (e.copies.size > 1) (if (expanded) "Hide copies" else "Copies (${e.copies.size})") else "Play",
-                                chipColor = MvColors.StreamBridgeAccent,
-                                onClick = if (!startingPlay) {
-                                    if (e.copies.size > 1) {
-                                        { expanded = !expanded }
-                                    } else {
-                                        val rid = e.copies.firstOrNull()?.releaseId ?: e.primaryReleaseId
-                                        { startPlayback("series", playId, rid) }
+                    seasons.forEach { (seasonNumber, seasonEpisodes) ->
+                        val isSeasonExpanded = seasonNumber in expandedSeasons
+                        item(key = "season_hdr_$seasonNumber") {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable {
+                                        expandedSeasons = if (isSeasonExpanded) {
+                                            expandedSeasons - seasonNumber
+                                        } else {
+                                            expandedSeasons + seasonNumber
+                                        }
                                     }
-                                } else null,
-                            )
-                            if (expanded && e.copies.size > 1) {
-                                e.copies.forEach { copy ->
-                                    val desc = listOfNotNull(
-                                        copy.resolution,
-                                        copy.codec,
-                                        copy.hdr,
-                                        copy.size.takeIf { it > 0L }?.let { formatBytes(it) },
-                                        copy.publisherId.takeIf { it.isNotBlank() }?.let { "pub: ${it.take(10)}" },
-                                    ).joinToString(" • ")
-                                    ListRow(
-                                        title = copy.releaseId.take(18),
-                                        subtitle = desc.ifBlank { "Publisher copy" },
-                                        chip = "Play",
-                                        chipColor = MvColors.StreamBridgeAccent,
-                                        onClick = if (!startingPlay) {
-                                            { startPlayback("series", playId, copy.releaseId) }
-                                        } else null,
+                                    .testTag("season_accordion_$seasonNumber"),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        if (seasonNumber == 0) "Specials" else "Season $seasonNumber",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        "${seasonEpisodes.size} episode(s)",
+                                        style = tabularLabelSmall(),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Icon(
+                                        if (isSeasonExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                        contentDescription = if (isSeasonExpanded) "Collapse season $seasonNumber" else "Expand season $seasonNumber",
                                     )
                                 }
                             }
-                            HorizontalDivider()
+                        }
+                        if (isSeasonExpanded) {
+                            items(count = seasonEpisodes.size, key = { i ->
+                                val e = seasonEpisodes[i]
+                                "ep_${e.season}_${e.episode}"
+                            }) { i ->
+                                val e = seasonEpisodes[i]
+                                var copiesExpanded by remember(e.season, e.episode) { mutableStateOf(false) }
+                                var showCopyIds by remember(e.season, e.episode) { mutableStateOf(false) }
+                                val playId = "$titleId:${e.season}:${e.episode}"
+                                val bestCopy = remember(e.copies) { selectBestEpisodeCopy(e.copies) }
+                                val bestRid = bestCopy?.releaseId ?: e.primaryReleaseId
+                                val bestMeta = bestCopy?.let {
+                                    listOfNotNull(it.resolution, it.hdr, it.codec).joinToString(" • ")
+                                }.orEmpty()
+                                val subtitleText = buildString {
+                                    append(e.title)
+                                    if (bestMeta.isNotBlank()) append(" • $bestMeta")
+                                    if (e.copies.size > 1) append(" • ${e.copies.size} copies")
+                                }
+                                Column {
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 56.dp)
+                                            .clickable(enabled = !startingPlay) {
+                                                if (e.copies.size > 1) {
+                                                    copiesExpanded = !copiesExpanded
+                                                } else {
+                                                    startPlayback("series", playId, bestRid)
+                                                }
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            "E${e.episode}",
+                                            style = tabularLabelSmall(),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.width(36.dp),
+                                        )
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                subtitleText,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (e.copies.size > 1) {
+                                            TextButton(
+                                                onClick = { copiesExpanded = !copiesExpanded },
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("ep_copies_toggle_${e.season}_${e.episode}"),
+                                            ) {
+                                                Text(if (copiesExpanded) "Hide" else "Copies (${e.copies.size})")
+                                            }
+                                        }
+                                        FilledTonalButton(
+                                            enabled = !startingPlay && bestRid.isNotBlank(),
+                                            onClick = { startPlayback("series", playId, bestRid) },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("ep_play_best_${e.season}_${e.episode}"),
+                                        ) {
+                                            Text(if (e.copies.size > 1) "Best" else "Play")
+                                        }
+                                    }
+                                    if (copiesExpanded && e.copies.size > 1) {
+                                        Column(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 44.dp, end = 8.dp, bottom = 6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            e.copies.sortedWith(episodeCopyBestComparator()).forEachIndexed { idx, copy ->
+                                                val isBest = copy.releaseId == bestRid && idx == 0
+                                                val specLine = listOfNotNull(
+                                                    copy.resolution,
+                                                    copy.hdr,
+                                                    copy.codec,
+                                                    copy.size.takeIf { it > 0L }?.let { formatBytes(it) },
+                                                ).joinToString(" • ").ifBlank { "Publisher copy" }
+                                                Row(
+                                                    Modifier
+                                                        .fillMaxWidth()
+                                                        .heightIn(min = 48.dp)
+                                                        .padding(vertical = 2.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Column(Modifier.weight(1f)) {
+                                                        Text(
+                                                            if (isBest) "Best available • $specLine" else specLine,
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                        )
+                                                        if (showCopyIds) {
+                                                            Text(
+                                                                buildString {
+                                                                    if (copy.publisherId.isNotBlank()) append("pub: ${copy.publisherId.take(12)} • ")
+                                                                    append("rel: ${copy.releaseId.take(16)}")
+                                                                },
+                                                                style = tabularLabelSmall(),
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            )
+                                                        }
+                                                    }
+                                                    OutlinedButton(
+                                                        enabled = !startingPlay,
+                                                        onClick = { startPlayback("series", playId, copy.releaseId) },
+                                                        modifier = Modifier
+                                                            .heightIn(min = 48.dp)
+                                                            .testTag("ep_copy_play_${e.season}_${e.episode}_$idx"),
+                                                    ) {
+                                                        Text("Play")
+                                                    }
+                                                }
+                                            }
+                                            TextButton(
+                                                onClick = { showCopyIds = !showCopyIds },
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("ep_copy_ids_toggle_${e.season}_${e.episode}"),
+                                            ) {
+                                                Text(if (showCopyIds) "Hide advanced copy IDs" else "Advanced copy details")
+                                            }
+                                        }
+                                    }
+                                    HorizontalDivider()
+                                }
+                            }
                         }
                     }
                 }
@@ -477,3 +662,20 @@ internal fun groupEpisodesJson(episodes: JSONArray?): List<GroupedEpisode> {
     }
 }
 
+internal fun episodeCopyBestComparator(): Comparator<EpisodeCopyUi> =
+    compareByDescending<EpisodeCopyUi> { resolutionRank(it.resolution) }
+        .thenByDescending { !it.hdr.isNullOrBlank() }
+        .thenByDescending { it.size }
+        .thenBy { it.releaseId }
+
+internal fun selectBestEpisodeCopy(copies: List<EpisodeCopyUi>): EpisodeCopyUi? =
+    copies.minWithOrNull(episodeCopyBestComparator())
+
+internal fun groupEpisodesBySeason(
+    episodes: List<GroupedEpisode>,
+): List<Pair<Int, List<GroupedEpisode>>> =
+    episodes
+        .groupBy { it.season }
+        .entries
+        .sortedBy { it.key }
+        .map { (season, eps) -> season to eps.sortedBy { it.episode } }

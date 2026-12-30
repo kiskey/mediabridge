@@ -11,7 +11,7 @@ pub mod error;
 
 pub use engine::{download_aligned_ranges, upload_engine, UploadJobState};
 pub use error::TelegramError;
-pub use governor::TelegramGovernor;
+pub use governor::{GovernorDiagnostics, GovernorWaitError, TelegramGovernor};
 pub use mock::MockTransport;
 pub use transport::{TelegramTransport, UploadJournalSink};
 pub use types::{ChannelRef, ChannelRights, DialogChannel, DocumentRef, UploadedDocument};
@@ -22,4 +22,3 @@ pub mod live;
 pub use live::{LiveConfig, LiveTransport, LoginStep};
 #[cfg(feature = "live-telegram")]
 pub use grammers_client::SignInError;
-

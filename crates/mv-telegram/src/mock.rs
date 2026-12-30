@@ -980,4 +980,3 @@ mod discovery_tests {
         assert!(!serialized.contains("access_hash"));
     }
 }
-

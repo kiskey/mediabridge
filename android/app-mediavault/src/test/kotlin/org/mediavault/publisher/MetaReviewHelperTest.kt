@@ -196,5 +196,51 @@ class MetaReviewHelperTest {
         assertFalse(shouldApplyPageResult(expectedGen = 2L, currentGen = 3L, expectedKey = "Published|dune", currentKey = "Published|dune"))
         assertFalse(shouldApplyPageResult(expectedGen = 3L, currentGen = 3L, expectedKey = "Published|du", currentKey = "Published|dune"))
     }
-}
 
+    @Test
+    fun jobRetryResetFailureNeverStartsService() {
+        var started = false
+        var seenError: Throwable? = null
+        val ok = executeJobRetryAndStart(
+            reset = { throw RuntimeException("sqlite busy") },
+            onStart = { started = true },
+            onError = { seenError = it },
+        )
+        assertFalse(ok)
+        assertFalse("Service must NOT start when jobRetry fails", started)
+        assertEquals("sqlite busy", seenError?.message)
+
+        var startedAfterOk = false
+        val ok2 = executeJobRetryAndStart(
+            reset = { },
+            onStart = { startedAfterOk = true },
+            onError = { seenError = it },
+        )
+        assertTrue(ok2)
+        assertTrue(startedAfterOk)
+    }
+
+    @Test
+    fun formatJobReplicaSummaryDistinguishesObjectsFromReplicasAndCounts() {
+        val g = ReleaseJobGroup(
+            releaseId = "rl_1",
+            title = "Test Film",
+            rows = emptyList(),
+            verifiedCount = 2,
+            totalCount = 4,
+            uploadingCount = 1,
+            failedCount = 1,
+            pendingCount = 0,
+            maxNextPart = 0L,
+            distinctObjectCount = 2,
+            verifiedObjectCount = 1,
+            releaseStatus = "publishing",
+            lastError = "FLOOD_WAIT_30",
+        )
+        val summary = formatJobReplicaSummary(g)
+        assertTrue(summary.contains("2/4 replica uploads verified"))
+        assertTrue(summary.contains("1/2 objects"))
+        assertTrue(summary.contains("1 active"))
+        assertTrue(summary.contains("1 failed"))
+    }
+}

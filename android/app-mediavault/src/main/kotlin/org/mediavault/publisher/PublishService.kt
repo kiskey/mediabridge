@@ -535,4 +535,3 @@ class PublishService : Service() {
         }
     }
 }
-

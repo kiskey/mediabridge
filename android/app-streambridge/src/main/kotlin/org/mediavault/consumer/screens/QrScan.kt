@@ -253,4 +253,3 @@ fun decodeQrFromImage(context: Context, uri: Uri): String? {
         scanner.close()
     }
 }
-

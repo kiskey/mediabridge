@@ -303,3 +303,97 @@ async fn client_disconnect_cancels_read_token() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_stream_idle_timeout_aborts_body_and_cancels_token() {
+    // Separate cold-start and mid-stream idle policies: first chunk arrives
+    // quickly (200 OK), then the second chunk stalls longer than
+    // mid_stream_idle — body MUST abort promptly and cancel the engine token.
+    struct StallAfterFirstCore {
+        last_token: Mutex<Option<CancellationToken>>,
+        file_size: u64,
+    }
+    #[async_trait::async_trait]
+    impl ServerCore for StallAfterFirstCore {
+        fn session(&self, _t: &str) -> Option<ResolvedSession> {
+            Some(ResolvedSession { publisher_id: "p".into(), release_id: "rl_x".into() })
+        }
+        fn create_session(&self, _p: &str, _r: &str) -> String { "tok".into() }
+        fn container_of(&self, _r: &str) -> Option<String> { None }
+        fn catalog(&self, _k: &str, _s: Option<&str>, _skip: usize) -> Vec<CatalogMeta> { Vec::new() }
+        fn meta(&self, _k: &str, _id: &str) -> Option<MetaResponse> { None }
+        fn streams(&self, _k: &str, _id: &str) -> Vec<StreamResponse> { Vec::new() }
+        fn subtitles(&self, _k: &str, _id: &str) -> Vec<SubtitleResponse> { Vec::new() }
+        async fn read_range(
+            &self, _r: &str, _s: u64, _l: u64, _c: CancellationToken,
+        ) -> Result<Bytes, String> {
+            Err("use read_range_stream".into())
+        }
+        async fn read_range_stream(
+            &self, _release_id: &str, _start: u64, _length: u64, cancel: CancellationToken,
+        ) -> Result<RecordStream, String> {
+            *self.last_token.lock().unwrap() = Some(cancel);
+            let s = futures::stream::unfold(0u8, |step| async move {
+                match step {
+                    0 => Some((Ok(Bytes::from(vec![0x42u8; 1024])), 1)),
+                    1 => {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        Some((Ok(Bytes::from(vec![0x43u8; 1024])), 2))
+                    }
+                    _ => None,
+                }
+            });
+            Ok(Box::pin(s))
+        }
+        fn manifest_of(&self, _r: &str) -> Option<Arc<mv_protocol::Manifest>> {
+            Some(Arc::new(FakeCore::manifest(self.file_size)))
+        }
+    }
+
+    let core = Arc::new(StallAfterFirstCore {
+        last_token: Mutex::new(None),
+        file_size: 2048,
+    });
+    let deadlines = mv_http::StreamingDeadlines {
+        cold_start: Duration::from_secs(5),
+        mid_stream_idle: Duration::from_millis(200),
+    };
+    let router = mv_http::router_with_deadlines(
+        core.clone() as Arc<dyn ServerCore>,
+        "org.test".into(),
+        "127.0.0.1".into(),
+        9750,
+        deadlines,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let t0 = std::time::Instant::now();
+    let r = client.get(format!("http://{addr}/m/tok")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let mut stream = r.bytes_stream();
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.len(), 1024);
+    let mut aborted = false;
+    while let Some(item) = stream.next().await {
+        if item.is_err() {
+            aborted = true;
+            break;
+        }
+    }
+    assert!(aborted, "mid-stream idle stall must abort the HTTP body");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "body aborted too slowly: {:?}",
+        t0.elapsed()
+    );
+    let cancelled = core
+        .last_token
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|t| t.is_cancelled())
+        .unwrap_or(false);
+    assert!(cancelled, "mid-stream idle timeout must cancel the engine token");
+}

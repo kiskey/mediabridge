@@ -78,4 +78,3 @@ class CoreInitCoordinator<T : Any>(
         }
     }
 }
-

@@ -110,4 +110,3 @@ mod tests {
         assert_eq!(RejectReason::KeyBinding.error_code(), "crypto_auth");
     }
 }
-

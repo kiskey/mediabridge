@@ -116,4 +116,3 @@ pub trait TelegramTransport: Send + Sync {
     /// any learned access hashes internally and MUST NOT expose them.
     async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError>;
 }
-

@@ -38,6 +38,8 @@ pub enum TelegramError {
     NotLoggedIn,
     #[error("cancelled")]
     Cancelled,
+    #[error("deadline exceeded")]
+    DeadlineExceeded,
     #[error("other: {0}")]
     Other(String),
 }
@@ -120,4 +122,3 @@ mod tests {
         assert!(!map_rpc_error("CHANNEL_PRIVATE").is_retriable());
     }
 }
-

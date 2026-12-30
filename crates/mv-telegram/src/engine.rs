@@ -242,7 +242,7 @@ pub async fn upload_engine(
         if cancel.is_cancelled() {
             return Err(TelegramError::Cancelled);
         }
-        governor.acquire(key).await;
+        governor.acquire_cancellable(key, &cancel, None).await?;
         match transport.begin_upload(candidate_id, resumed_fid.is_some(), size, cfg.part_size).await {
             Ok(id) => break id,
             Err(e) if matches!(e, TelegramError::FloodWait { .. } | TelegramError::SpeedCapped { .. }) => {
@@ -378,7 +378,7 @@ pub async fn upload_engine(
         if cancel.is_cancelled() {
             return Err(TelegramError::Cancelled);
         }
-        governor.acquire(key).await;
+        governor.acquire_cancellable(key, &cancel, None).await?;
         let res = tokio::time::timeout(
             Duration::from_secs(cfg.timeout_seconds),
             transport.finalize_upload(&channel, file_id, total_parts, big, &md5_hex, cancel.clone()),
@@ -460,7 +460,11 @@ async fn upload_worker(
             if cancel.is_cancelled() || shared.child.is_cancelled() {
                 return Err(TelegramError::Cancelled);
             }
-            governor.acquire(key).await;
+            tokio::select! {
+                biased;
+                _ = shared.child.cancelled() => return Err(TelegramError::Cancelled),
+                res = governor.acquire_cancellable(key, &cancel, None) => res?,
+            }
             let _permits = governor.acquire_upload(channel_id).await;
             let res = tokio::time::timeout(
                 Duration::from_secs(timeout_s),
@@ -597,11 +601,21 @@ pub struct DownloadEngineConfig {
     pub workers: usize,        // 1..=8
     pub timeout_seconds: u64,  // 120
     pub max_retries: u32,
+    /// Optional absolute deadline (seconds) covering governor waits and all
+    /// retries for one record fetch. When None, callers derive a bound from
+    /// `timeout_seconds * (max_retries + 1) + 15`.
+    pub record_deadline_seconds: Option<u64>,
 }
 
 impl Default for DownloadEngineConfig {
     fn default() -> Self {
-        Self { part_bytes: 524288, workers: 4, timeout_seconds: 120, max_retries: 4 }
+        Self {
+            part_bytes: 524288,
+            workers: 4,
+            timeout_seconds: 120,
+            max_retries: 4,
+            record_deadline_seconds: None,
+        }
     }
 }
 
@@ -621,6 +635,26 @@ pub async fn download_range_with_retry(
     length: u64,
     cfg: &DownloadEngineConfig,
     cancel: CancellationToken,
+) -> Result<bytes::Bytes, TelegramError> {
+    let deadline = cfg
+        .record_deadline_seconds
+        .map(|s| std::time::Instant::now() + Duration::from_secs(s.max(1)));
+    download_range_with_retry_deadline(transport, governor, doc, start, length, cfg, cancel, deadline)
+        .await
+}
+
+/// Same as [`download_range_with_retry`], enforcing an explicit absolute
+/// `deadline` across both governor cooldown waits and per-request retry loops.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_range_with_retry_deadline(
+    transport: &dyn TelegramTransport,
+    governor: &TelegramGovernor,
+    doc: &DocumentRef,
+    start: u64,
+    length: u64,
+    cfg: &DownloadEngineConfig,
+    cancel: CancellationToken,
+    deadline: Option<std::time::Instant>,
 ) -> Result<bytes::Bytes, TelegramError> {
     let key = GovernorKey { dc: 0, class: MethodClass::GetFileRead };
     let end = start + length;
@@ -655,9 +689,25 @@ pub async fn download_range_with_retry(
                 if cancel.is_cancelled() {
                     return Err(TelegramError::Cancelled);
                 }
-                governor.acquire(key).await;
+                if let Some(dl) = deadline {
+                    if std::time::Instant::now() >= dl {
+                        return Err(TelegramError::DeadlineExceeded);
+                    }
+                }
+                governor.acquire_cancellable(key, &cancel, deadline).await?;
+                let per_req = Duration::from_secs(cfg.timeout_seconds);
+                let wait_dur = match deadline {
+                    Some(dl) => {
+                        let rem = dl.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            return Err(TelegramError::DeadlineExceeded);
+                        }
+                        per_req.min(rem)
+                    }
+                    None => per_req,
+                };
                 let res = tokio::time::timeout(
-                    std::time::Duration::from_secs(cfg.timeout_seconds),
+                    wait_dur,
                     transport.download_range(&current, off, limit, cancel.clone()),
                 )
                 .await;
@@ -691,6 +741,14 @@ pub async fn download_range_with_retry(
                         if ref_attempts >= 2 {
                             return Err(TelegramError::FileReferenceExpired);
                         }
+                        if cancel.is_cancelled() {
+                            return Err(TelegramError::Cancelled);
+                        }
+                        if let Some(dl) = deadline {
+                            if std::time::Instant::now() >= dl {
+                                return Err(TelegramError::DeadlineExceeded);
+                            }
+                        }
                         ref_attempts += 1;
                         current = transport.refresh_file_reference(&current).await?;
                         continue;
@@ -701,6 +759,9 @@ pub async fn download_range_with_retry(
                     }
                     Ok(Err(e)) => return Err(e),
                     Err(_) => {
+                        if deadline.map(|dl| std::time::Instant::now() >= dl).unwrap_or(false) {
+                            return Err(TelegramError::DeadlineExceeded);
+                        }
                         governor.on_flood_wait(key, 1);
                         attempt += 1;
                         if attempt > cfg.max_retries {
@@ -780,4 +841,3 @@ mod tests {
         assert_eq!(r[1], (524288, 524288));
     }
 }
-

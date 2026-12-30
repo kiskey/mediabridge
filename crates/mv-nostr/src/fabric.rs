@@ -487,4 +487,3 @@ pub async fn discover(
     report.records = records;
     report
 }
-

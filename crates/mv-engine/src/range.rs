@@ -209,6 +209,66 @@ pub struct RangeStatsSnapshot {
     pub prefetch_records_aborted: u64,
 }
 
+struct InflightEntry {
+    generation: u64,
+    deadline: std::time::Instant,
+    tx: Arc<tokio::sync::broadcast::Sender<Arc<Result<bytes::Bytes, EngineError>>>>,
+}
+
+struct InflightGuard<'a> {
+    map: &'a std::sync::Mutex<std::collections::HashMap<u64, InflightEntry>>,
+    index: u64,
+    generation: u64,
+    tx: Arc<tokio::sync::broadcast::Sender<Arc<Result<bytes::Bytes, EngineError>>>>,
+    active: bool,
+}
+
+impl<'a> InflightGuard<'a> {
+    fn finish(mut self, result: Result<bytes::Bytes, EngineError>) {
+        self.active = false;
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if m.get(&self.index)
+            .map(|e| e.generation == self.generation)
+            .unwrap_or(false)
+        {
+            m.remove(&self.index);
+        }
+        drop(m);
+        let _ = self.tx.send(Arc::new(result));
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if m.get(&self.index)
+            .map(|e| e.generation == self.generation)
+            .unwrap_or(false)
+        {
+            m.remove(&self.index);
+        }
+        drop(m);
+        // Wake subscribed followers immediately instead of waiting out the
+        // leader deadline when a leader future is cancelled/dropped mid-await.
+        let _ = self.tx.send(Arc::new(Err(EngineError::Telegram(
+            mv_telegram::TelegramError::Cancelled,
+        ))));
+    }
+}
+
+enum Admission<'a> {
+    Leader(InflightGuard<'a>, std::time::Instant),
+    Follower {
+        generation: u64,
+        deadline: std::time::Instant,
+        rx: tokio::sync::broadcast::Receiver<Arc<Result<bytes::Bytes, EngineError>>>,
+    },
+}
+
 pub struct RangeSource {
     manifest: Manifest,
     dek: Zeroizing<[u8; 32]>,
@@ -218,14 +278,12 @@ pub struct RangeSource {
     cfg: EngineConfig,
     health: std::sync::Arc<ReplicaHealth>,
     record_cache: tokio::sync::Mutex<lru::LruCache<String, bytes::Bytes>>,
-    /// SB-102 singleflight: record index -> leader broadcast of the shared
-    /// result. Followers `subscribe()` and await the leader's outcome.
-    inflight: tokio::sync::Mutex<
-        std::collections::HashMap<
-            u64,
-            Arc<tokio::sync::broadcast::Sender<Arc<Result<bytes::Bytes, EngineError>>>>,
-        >,
-    >,
+    /// Generation-safe singleflight map: record index -> generation-owned
+    /// leader broadcast sender and explicit deadline. Uses `std::sync::Mutex`
+    /// (never held across `.await`) so RAII Drop guards can clean up
+    /// deterministically when a leader future is dropped.
+    inflight: std::sync::Mutex<std::collections::HashMap<u64, InflightEntry>>,
+    next_generation: std::sync::atomic::AtomicU64,
     disk_cache: Option<std::sync::Arc<crate::disk_cache::DiskCache>>,
     /// throughput EWMA over the last 16 requests (bytes/sec) — diagnostics.
     pub throughput_ewma: std::sync::Mutex<f64>,
@@ -258,7 +316,8 @@ impl RangeSource {
             record_cache: tokio::sync::Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(cap.max(1)).unwrap(),
             )),
-            inflight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_generation: std::sync::atomic::AtomicU64::new(1),
             throughput_ewma: std::sync::Mutex::new(0.0),
             stats: std::sync::Arc::new(RangeStats::default()),
         })
@@ -267,6 +326,55 @@ impl RangeSource {
     /// v3.8 (SRD §T): aggregate playback counters of this engine.
     pub fn stats_snapshot(&self) -> RangeStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// Diagnostics for the engine's GetFile Telegram governor class.
+    pub fn governor_diagnostics(&self) -> mv_telegram::GovernorDiagnostics {
+        self.governor.diagnostics(mv_telegram::governor::GovernorKey {
+            dc: 0,
+            class: mv_telegram::governor::MethodClass::GetFileRead,
+        })
+    }
+
+    /// Number of active in-flight singleflight generations (diagnostics/tests).
+    pub fn inflight_len(&self) -> usize {
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Current generation id for `index`, if a leader is registered.
+    pub fn inflight_generation(&self, index: u64) -> Option<u64> {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&index)
+            .map(|e| e.generation)
+    }
+
+    fn remove_inflight_if_generation(&self, index: u64, expected_gen: u64) -> bool {
+        let mut m = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if m.get(&index)
+            .map(|e| e.generation == expected_gen)
+            .unwrap_or(false)
+        {
+            m.remove(&index);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_deadline(&self) -> std::time::Instant {
+        let secs = match self.cfg.download.record_deadline_seconds {
+            Some(s) => s.max(1),
+            None => self
+                .cfg
+                .download
+                .timeout_seconds
+                .saturating_mul((self.cfg.download.max_retries as u64).saturating_add(1))
+                .saturating_add(15)
+                .max(10),
+        };
+        std::time::Instant::now() + std::time::Duration::from_secs(secs)
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -317,90 +425,146 @@ impl RangeSource {
         }
     }
 
-    /// Fetch + decrypt a full record (cache-first, SINGLEFLIGHT coalescing,
-    /// replica failover, per-record AEAD verify). Concurrent callers of the
-    /// same record share ONE download: the first becomes the leader, the
-    /// rest subscribe to its result (v3.6 SB-102, review §7C).
+    /// Fetch + decrypt a full record (cache-first, generation-safe SINGLEFLIGHT
+    /// coalescing, replica failover, per-record AEAD verify). Concurrent
+    /// callers of the same record share ONE download: the first becomes the
+    /// leader holding a RAII `InflightGuard`, the rest subscribe to its result.
+    /// Leader cancellation or drop immediately cleans up only its own
+    /// generation and wakes followers without risking ABA eviction of a newer
+    /// healthy leader.
     async fn fetch_record(
         &self,
         index: u64,
         cancel: CancellationToken,
     ) -> Result<bytes::Bytes, EngineError> {
+        const MAX_READMISSIONS: u32 = 4;
         let cache_key = format!("{}:{}", self.manifest.release_id, index);
-        if let Some(b) = self.cache_lookup(&cache_key, index).await {
-            return Ok(b);
-        }
-        // --- singleflight admission ---
-        let rx = {
-            let mut m = self.inflight.lock().await;
-            if let Some(tx) = m.get(&index) {
-                // follower: the leader (or a previous leader that already
-                // finished but not yet deregistered) will deliver the result
-                Some(tx.subscribe())
-            } else {
-                let (tx, _rx) = tokio::sync::broadcast::channel(4);
-                m.insert(index, Arc::new(tx));
-                None
+        let mut readmissions = 0u32;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Telegram(mv_telegram::TelegramError::Cancelled));
             }
-        };
-        if let Some(mut rx) = rx {
-            // Follower path. The map lock is released; the leader's send (or
-            // its deregistration) happens under that same lock, so a
-            // subscribed follower ALWAYS receives the message.
-            // v3.8 §T: one duplicate download suppressed.
-            self.stats.coalesced_followers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // 30.6 ROOT-CAUSE FIX (Android "downloaded 1 MB / served 0 B /
-            // Source error after minutes of nothing"): if the LEADER future is
-            // dropped before completing (client disconnect → axum drops the
-            // body stream → the engine's buffered fetch futures die at their
-            // await points), its deregistration never runs. The stale
-            // `inflight` entry holds the broadcast SENDER, so the channel
-            // NEVER closes and every later fetch of this record became a
-            // follower waiting on a message that can never arrive — the record
-            // was poisoned until process restart, and the player hung forever.
-            // A follower therefore waits only up to the leader's own worst
-            // case (download timeout + slack); on expiry it removes the dead
-            // entry and retries as a REAL leader.
-            let follower_wait = std::time::Duration::from_secs(
-                (self.cfg.download.timeout_seconds as u64 + 5).max(10),
-            );
-            return match tokio::time::timeout(follower_wait, rx.recv()).await {
-                Ok(Ok(shared)) => shared.as_ref().clone(),
-                _ => {
-                    // closed (leader sent+dropped) OR stale (leader died):
-                    // drop the entry — a live newer leader re-inserts its own —
-                    // then re-admit (this call becomes leader or follower of a
-                    // live generation).
-                    let mut m = self.inflight.lock().await;
-                    m.remove(&index);
-                    drop(m);
-                    Box::pin(self.fetch_record(index, cancel)).await
+            if let Some(b) = self.cache_lookup(&cache_key, index).await {
+                return Ok(b);
+            }
+            // --- generation-safe singleflight admission ---
+            let admission = {
+                let mut m = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = m.get(&index) {
+                    Admission::Follower {
+                        generation: entry.generation,
+                        deadline: entry.deadline,
+                        rx: entry.tx.subscribe(),
+                    }
+                } else {
+                    let generation = self
+                        .next_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let deadline = self.record_deadline();
+                    let (tx, _rx) = tokio::sync::broadcast::channel(4);
+                    let tx = Arc::new(tx);
+                    m.insert(
+                        index,
+                        InflightEntry {
+                            generation,
+                            deadline,
+                            tx: Arc::clone(&tx),
+                        },
+                    );
+                    Admission::Leader(
+                        InflightGuard {
+                            map: &self.inflight,
+                            index,
+                            generation,
+                            tx,
+                            active: true,
+                        },
+                        deadline,
+                    )
                 }
             };
-        }
-        // --- leader path: download WITHOUT holding any lock ---
-        let result = self.download_and_decrypt(index, cancel).await;
-        // deliver to followers, then deregister
-        {
-            let mut m = self.inflight.lock().await;
-            if let Some(tx) = m.remove(&index) {
-                let _ = tx.send(Arc::new(result.clone()));
+            let (guard, deadline) = match admission {
+                Admission::Follower {
+                    generation,
+                    deadline,
+                    mut rx,
+                } => {
+                    self.stats
+                        .coalesced_followers
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let follower_wait = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .saturating_add(std::time::Duration::from_secs(1));
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(EngineError::Telegram(
+                                mv_telegram::TelegramError::Cancelled,
+                            ));
+                        }
+                        res = tokio::time::timeout(follower_wait, rx.recv()) => res,
+                    };
+                    match outcome {
+                        Ok(Ok(shared)) => {
+                            let res = shared.as_ref().clone();
+                            // If the leader was cancelled/dropped (e.g. another
+                            // viewer disconnected) while this follower is still
+                            // live, iteratively re-admit as a fresh leader.
+                            if matches!(
+                                res,
+                                Err(EngineError::Telegram(
+                                    mv_telegram::TelegramError::Cancelled
+                                ))
+                            ) && !cancel.is_cancelled()
+                                && readmissions < MAX_READMISSIONS
+                            {
+                                readmissions += 1;
+                                continue;
+                            }
+                            return res;
+                        }
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed))
+                        | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_)))
+                        | Err(_) => {
+                            self.remove_inflight_if_generation(index, generation);
+                            if cancel.is_cancelled() {
+                                return Err(EngineError::Telegram(
+                                    mv_telegram::TelegramError::Cancelled,
+                                ));
+                            }
+                            if readmissions >= MAX_READMISSIONS {
+                                return Err(EngineError::Telegram(
+                                    mv_telegram::TelegramError::DeadlineExceeded,
+                                ));
+                            }
+                            readmissions += 1;
+                            continue;
+                        }
+                    }
+                }
+                Admission::Leader(guard, deadline) => (guard, deadline),
+            };
+            // --- leader path: download WITHOUT holding any lock ---
+            let result = self
+                .download_and_decrypt_with_deadline(index, cancel, Some(deadline))
+                .await;
+            guard.finish(result.clone());
+            if let Ok(b) = &result {
+                self.cache_store(&cache_key, index, b).await;
             }
+            return result;
         }
-        if let Ok(b) = &result {
-            self.cache_store(&cache_key, index, b).await;
-        }
-        result
     }
 
     /// One record download + decrypt + health bookkeeping (no locks held
     /// across the network call).
-    async fn download_and_decrypt(
+    async fn download_and_decrypt_with_deadline(
         &self,
         index: u64,
         cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
     ) -> Result<bytes::Bytes, EngineError> {
-        let wire = self.download_record_raw(index, cancel).await?;
+        let wire = self.download_record_raw_with_deadline(index, cancel, deadline).await?;
         let pt = mv_crypto::decrypt_record(&self.ctx, index, &wire)?;
         Ok(bytes::Bytes::from(pt))
     }
@@ -412,6 +576,15 @@ impl RangeSource {
         &self,
         index: u64,
         cancel: CancellationToken,
+    ) -> Result<bytes::Bytes, EngineError> {
+        self.download_record_raw_with_deadline(index, cancel, None).await
+    }
+
+    async fn download_record_raw_with_deadline(
+        &self,
+        index: u64,
+        cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
     ) -> Result<bytes::Bytes, EngineError> {
         let rs = self.manifest.encryption.record_size;
         let file_size = self.manifest.release.file_size;
@@ -436,8 +609,16 @@ impl RangeSource {
             .collect();
         let mut last_err: Option<EngineError> = None;
         for loc in locs {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Telegram(mv_telegram::TelegramError::Cancelled));
+            }
+            if let Some(dl) = deadline {
+                if std::time::Instant::now() >= dl {
+                    return Err(EngineError::Telegram(mv_telegram::TelegramError::DeadlineExceeded));
+                }
+            }
             let t0 = std::time::Instant::now();
-            let res = mv_telegram::engine::download_range_with_retry(
+            let res = mv_telegram::engine::download_range_with_retry_deadline(
                 self.transport.as_ref(),
                 &self.governor,
                 &mv_telegram::DocumentRef {
@@ -451,6 +632,7 @@ impl RangeSource {
                 wire_len,
                 &self.cfg.download,
                 cancel.clone(),
+                deadline,
             )
             .await;
             match res {
@@ -471,6 +653,12 @@ impl RangeSource {
                     self.stats.bytes_downloaded.fetch_add(wire_len, Relaxed);
                     self.health.record_success(&obj.object_id, &loc, t0.elapsed().as_millis() as f64);
                     return Ok(wire);
+                }
+                Err(e @ mv_telegram::TelegramError::Cancelled)
+                | Err(e @ mv_telegram::TelegramError::DeadlineExceeded) => {
+                    // Caller-initiated cancellation or operation deadline expiry
+                    // is NOT a replica fault — do not trip the circuit breaker.
+                    return Err(e.into());
                 }
                 Err(e) => {
                     self.health.record_failure(&obj.object_id, &loc, matches!(e, mv_telegram::TelegramError::ChannelAccessDenied));
@@ -1454,5 +1642,123 @@ mod tests {
             "cancellation stops further record downloads (had {calls_at_cancel})"
         );
     }
-}
 
+    #[tokio::test]
+    async fn dropped_leader_cleans_up_generation_and_recovers_immediately() {
+        let rs = 1_048_576u64;
+        let file_size = rs;
+        let (wire, dek) = e2e_bytes(file_size, rs);
+        let manifest = test_manifest(file_size, rs);
+        let starts = object_starts(&manifest);
+        let mt = std::sync::Arc::new(MockT::new(wire, starts));
+        mt.delay_ms.store(300, std::sync::atomic::Ordering::SeqCst);
+        let src = std::sync::Arc::new(
+            RangeSource::new(
+                manifest,
+                dek,
+                std::sync::Arc::clone(&mt) as std::sync::Arc<dyn TelegramTransport>,
+                EngineConfig::default(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        // Start a leader future and drop it mid-await.
+        {
+            let fut = src.fetch_record(0, CancellationToken::new());
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), fut).await;
+        }
+        assert_eq!(src.inflight_len(), 0, "RAII guard must clear inflight on leader drop");
+        // Immediate follow-up request succeeds promptly with a fresh leader.
+        mt.delay_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        let data = src
+            .fetch_record(0, CancellationToken::new())
+            .await
+            .expect("recovery fetch succeeds");
+        assert_eq!(data.len() as u64, rs);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(src.inflight_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_followers_never_evict_newer_generation() {
+        let rs = 1_048_576u64;
+        let file_size = rs;
+        let (wire, dek) = e2e_bytes(file_size, rs);
+        let manifest = test_manifest(file_size, rs);
+        let starts = object_starts(&manifest);
+        let src = RangeSource::new(
+            manifest,
+            dek,
+            std::sync::Arc::new(MockT::new(wire, starts)),
+            EngineConfig::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let (tx1, _rx1) = tokio::sync::broadcast::channel(4);
+        let (tx2, _rx2) = tokio::sync::broadcast::channel(4);
+        {
+            let mut m = src.inflight.lock().unwrap();
+            m.insert(
+                0,
+                InflightEntry {
+                    generation: 1,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+                    tx: Arc::new(tx1),
+                },
+            );
+        }
+        // First stale follower cleans generation 1.
+        assert!(src.remove_inflight_if_generation(0, 1));
+        // New healthy leader registers generation 2.
+        {
+            let mut m = src.inflight.lock().unwrap();
+            m.insert(
+                0,
+                InflightEntry {
+                    generation: 2,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+                    tx: Arc::new(tx2),
+                },
+            );
+        }
+        // Second stale follower racing with generation 1 MUST NOT evict generation 2.
+        assert!(!src.remove_inflight_if_generation(0, 1));
+        assert_eq!(src.inflight_generation(0), Some(2));
+    }
+
+    #[tokio::test]
+    async fn follower_readmits_when_first_leader_cancels() {
+        let rs = 1_048_576u64;
+        let file_size = rs;
+        let (wire, dek) = e2e_bytes(file_size, rs);
+        let manifest = test_manifest(file_size, rs);
+        let starts = object_starts(&manifest);
+        let mt = std::sync::Arc::new(MockT::new(wire, starts));
+        mt.delay_ms.store(60, std::sync::atomic::Ordering::SeqCst);
+        let src = std::sync::Arc::new(
+            RangeSource::new(
+                manifest,
+                dek,
+                std::sync::Arc::clone(&mt) as std::sync::Arc<dyn TelegramTransport>,
+                EngineConfig::default(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let src_a = Arc::clone(&src);
+        let src_b = Arc::clone(&src);
+        let ca = cancel_a.clone();
+        let h_a = tokio::spawn(async move { src_a.fetch_record(0, ca).await });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let h_b = tokio::spawn(async move { src_b.fetch_record(0, cancel_b).await });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        cancel_a.cancel();
+        let _res_a = h_a.await.unwrap();
+        let res_b = h_b.await.unwrap().expect("follower must re-admit and succeed");
+        assert_eq!(res_b.len() as u64, rs);
+        assert_eq!(src.inflight_len(), 0);
+    }
+}

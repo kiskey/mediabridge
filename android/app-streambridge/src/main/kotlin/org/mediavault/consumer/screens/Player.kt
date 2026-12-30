@@ -30,9 +30,11 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.random.Random
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mediavault.consumer.PlayerRecoveryAction
@@ -44,6 +46,17 @@ import org.mediavault.shared.*
 
 private const val MAX_REMINT_ATTEMPTS = 3
 private const val MAX_RECONNECT_ATTEMPTS = 3
+private const val DEFAULT_RETRY_AFTER_SECS = 2L
+private const val STABLE_READY_RESET_MS = 3_000L
+
+/**
+ * Computes the retry delay honoring the server's minimum `Retry-After` floor
+ * plus randomized jitter so multiple clients do not retry in lockstep.
+ */
+internal fun computeRetryDelayMs(
+    retryAfterSecs: Long,
+    jitterMs: Long = Random.nextLong(250L, 1_250L),
+): Long = retryAfterSecs.coerceAtLeast(1L) * 1_000L + jitterMs.coerceAtLeast(0L)
 
 /**
  * SB-S7 Player: Media3/ExoPlayer against the local loopback `/m/{token}` server (P1.1, P1.2, P1.11).
@@ -72,19 +85,29 @@ fun PlayerScreen(
     var reconnecting by remember { mutableStateOf(false) }
     // audit §5.2: Retry-After seconds from the last transient failure (1.2s
     // floor; capped backoff up to 30s across repeats; reset on READY)
-    var retryAfterSecs by remember { mutableStateOf(2L) }
+    var retryAfterSecs by remember { mutableStateOf(DEFAULT_RETRY_AFTER_SECS) }
     var error by remember { mutableStateOf<MvException?>(null) }
     var recoveryAction by remember { mutableStateOf<PlayerRecoveryAction?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     var remintAttempts by remember { mutableIntStateOf(0) }
     var reconnectAttempts by remember { mutableIntStateOf(0) }
     var resumePositionMs by remember { mutableLongStateOf(0L) }
+    var retryJob by remember { mutableStateOf<Job?>(null) }
+    var readyResetJob by remember { mutableStateOf<Job?>(null) }
 
     var titleLabel by remember(id) { mutableStateOf(id.substringBefore(':')) }
     var availableStreams by remember { mutableStateOf<JSONArray?>(null) }
     var showCopyPicker by remember { mutableStateOf(false) }
     var showTransportAdvanced by remember { mutableStateOf(false) }
     var fullscreen by remember { mutableStateOf(false) }
+
+    // Cancel any pending backoff retry if the screen leaves composition
+    DisposableEffect(Unit) {
+        onDispose {
+            retryJob?.cancel()
+            readyResetJob?.cancel()
+        }
+    }
 
     // Keep screen awake during active playback
     DisposableEffect(context) {
@@ -201,28 +224,38 @@ fun PlayerScreen(
         url?.let { u ->
             val player = remember(u) {
                 ExoPlayer.Builder(context).build().apply {
+                    val activePlayer = this
                     addListener(object : Player.Listener {
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             if (playbackState == Player.STATE_READY && resumePositionMs > 0L) {
                                 seekTo(resumePositionMs)
                                 resumePositionMs = 0L
                             }
-                            // audit §5.2: reset backoff only after playback is
-                            // stable again (READY)
+                            // audit §3.6: reset backoff/retry counters only after
+                            // playback stays healthy in STATE_READY for a short window.
                             if (playbackState == Player.STATE_READY) {
-                                retryAfterSecs = 2L
-                                reconnectAttempts = 0
-                                remintAttempts = 0
+                                readyResetJob?.cancel()
+                                readyResetJob = scope.launch {
+                                    delay(STABLE_READY_RESET_MS)
+                                    if (activePlayer.playbackState == Player.STATE_READY) {
+                                        retryAfterSecs = DEFAULT_RETRY_AFTER_SECS
+                                        reconnectAttempts = 0
+                                        remintAttempts = 0
+                                    }
+                                }
+                            } else {
+                                readyResetJob?.cancel()
                             }
                         }
 
                         override fun onPlayerError(playbackError: PlaybackException) {
+                            readyResetJob?.cancel()
+                            retryJob?.cancel()
                             val currentPos = currentPosition.coerceAtLeast(0L)
                             val httpCause = findHttpStatusCause(playbackError)
-                            // audit §5.2: honor the server's Retry-After on the
-                            // cold-start 503 (the Rust contract) — never re-hit
-                            // the server sooner than told; exponential backoff
-                            // for repeated transients.
+                            // audit §3.6 / §5.2: honor the server's Retry-After on the
+                            // cold-start 503 — never re-hit the server sooner than told;
+                            // capped exponential backoff for repeated transients.
                             retryAfterSecs = extractRetryAfterSeconds(playbackError)
                                 ?: (retryAfterSecs * 2).coerceAtMost(30)
                             val classified = if (httpCause != null) {
@@ -244,10 +277,9 @@ fun PlayerScreen(
                                     resumePositionMs = currentPos
                                     reconnectAttempts += 1
                                     reconnecting = true
-                                    scope.launch {
-                                        // audit §5.2: Retry-After (server contract) with
-                                        // jittered exponential backoff — not a fixed 1.2 s
-                                        delay((retryAfterSecs * 1000L).coerceAtLeast(1200L))
+                                    val waitMs = computeRetryDelayMs(retryAfterSecs)
+                                    retryJob = scope.launch {
+                                        delay(waitMs)
                                         attempt += 1
                                     }
                                 }
@@ -286,7 +318,10 @@ fun PlayerScreen(
                 }
             }
             DisposableEffect(player) {
-                onDispose { player.release() }
+                onDispose {
+                    readyResetJob?.cancel()
+                    player.release()
+                }
             }
 
             Box(
@@ -335,6 +370,9 @@ fun PlayerScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
+                                retryJob?.cancel()
+                                readyResetJob?.cancel()
+                                retryAfterSecs = DEFAULT_RETRY_AFTER_SECS
                                 remintAttempts = 0
                                 reconnectAttempts = 0
                                 attempt += 1
@@ -389,6 +427,9 @@ fun PlayerScreen(
                     detail = err.detail,
                     retriable = true,
                     onRetry = {
+                        retryJob?.cancel()
+                        readyResetJob?.cancel()
+                        retryAfterSecs = DEFAULT_RETRY_AFTER_SECS
                         remintAttempts = 0
                         reconnectAttempts = 0
                         attempt += 1
@@ -438,6 +479,9 @@ fun PlayerScreen(
                                 onClick = {
                                     showCopyPicker = false
                                     if (rid.isNotBlank() && rid != activeReleaseId) {
+                                        retryJob?.cancel()
+                                        readyResetJob?.cancel()
+                                        retryAfterSecs = DEFAULT_RETRY_AFTER_SECS
                                         activeReleaseId = rid
                                         remintAttempts = 0
                                         reconnectAttempts = 0
@@ -490,4 +534,3 @@ private fun findHttpStatusCause(error: Throwable?): Int? {
     }
     return null
 }
-

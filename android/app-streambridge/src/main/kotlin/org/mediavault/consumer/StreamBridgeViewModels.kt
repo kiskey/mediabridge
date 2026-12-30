@@ -161,6 +161,7 @@ enum class SbLibrarySort(val label: String) {
     YEAR("Year"),
     QUALITY("Quality"),
     SIZE("Size"),
+    PUBLISHER("Publishers"),
 }
 
 internal fun resolutionRank(resolution: String?): Int {
@@ -194,11 +195,11 @@ internal fun appendTitlesPage(
 
 /** audit §4.2: map the UI sort to the Rust server-side ORDER BY key. */
 internal fun sortWire(sort: SbLibrarySort): String = when (sort) {
+    SbLibrarySort.TITLE -> "title"
     SbLibrarySort.YEAR -> "year"
     SbLibrarySort.QUALITY -> "quality"
     SbLibrarySort.SIZE -> "size"
     SbLibrarySort.PUBLISHER -> "publisher"
-    else -> "title"
 }
 
 internal fun sortCatalogTitles(
@@ -219,7 +220,23 @@ internal fun sortCatalogTitles(
         compareByDescending<org.mediavault.shared.SbCatalogTitle> { it.totalSize }
             .thenBy(String.CASE_INSENSITIVE_ORDER) { it.primaryTitle },
     )
+    SbLibrarySort.PUBLISHER -> titles.sortedWith(
+        compareByDescending<org.mediavault.shared.SbCatalogTitle> { it.publisherCount }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.primaryTitle },
+    )
 }
+
+private data class PendingReload(
+    val core: SbAndroidCore,
+    val append: Boolean,
+    val kind: String,
+    val sort: SbLibrarySort,
+    val query: String,
+    val skip: Long,
+    val gen: Long,
+)
+
+private const val RELOAD_DEBOUNCE_MS = 180L
 
 data class SbLibraryUiState(
     val kind: String = "movie",
@@ -252,7 +269,7 @@ class SbLibraryViewModel : ViewModel() {
         _uiState.update {
             it.copy(kind = kind, searchOpen = false, searchQuery = "", searchTooShort = false, skip = 0L, error = null)
         }
-        reloadLocal(core, append = false)
+        reloadLocal(core, append = false, debounceMs = RELOAD_DEBOUNCE_MS)
     }
 
     fun setSort(core: SbAndroidCore, sort: SbLibrarySort) {
@@ -261,7 +278,7 @@ class SbLibraryViewModel : ViewModel() {
         // Keep the local re-sort as an instant preview; the reload re-queries
         // with the sort parameter for the authoritative global order.
         _uiState.update { it.copy(sort = sort, titles = sortCatalogTitles(it.titles, sort)) }
-        reloadLocal(core, append = false)
+        reloadLocal(core, append = false, debounceMs = RELOAD_DEBOUNCE_MS)
     }
 
     fun toggleSearch(core: SbAndroidCore) {
@@ -305,49 +322,102 @@ class SbLibraryViewModel : ViewModel() {
     }
 
     private var reloadGen = 0L
-    private var reloadJob: kotlinx.coroutines.Job? = null
+    private var debounceJob: kotlinx.coroutines.Job? = null
+    private var reloadInFlight = false
+    private var pendingReload: PendingReload? = null
 
     /**
-     * 30.4 audit: uses `catalogTitlesPage(kind, skip, query)` for BOTH browse
-     * and kind-aware search so poster URLs, HDR, episode/release/publisher
-     * counts, and pagination metadata are always authoritative from Rust.
+     * 30.4 / 30.7 audit: uses `catalogTitlesPage(kind, skip, query, sort)` for BOTH browse
+     * and kind-aware search so poster URLs, HDR, episode/release/publisher counts, and
+     * pagination metadata are authoritative from Rust.
+     *
+     * Because synchronous JNI/SQLite calls cannot be interrupted mid-flight, requests are
+     * optionally debounced and strictly serialized: at most one native call runs at a time,
+     * and superseded requests coalesce into a single [pendingReload] containing only the
+     * latest parameters.
      */
-    fun reloadLocal(core: SbAndroidCore, append: Boolean = false) {
+    fun reloadLocal(
+        core: SbAndroidCore,
+        append: Boolean = false,
+        debounceMs: Long = 0L,
+    ) {
         val snap = _uiState.value
         val q = if (snap.searchOpen) snap.searchQuery.trim() else ""
         if (snap.searchOpen && q.length == 1) {
-            reloadJob?.cancel()
+            debounceJob?.cancel()
+            pendingReload = null
+            ++reloadGen
             _uiState.update {
                 it.copy(titles = emptyList(), skip = 0L, hasMore = false, totalMatching = 0, loading = false, searchTooShort = true)
             }
             return
         }
-        val kindAtRequest = snap.kind
-        val sortAtRequest = snap.sort
-        val targetSkip = if (append) snap.titles.size.toLong() else 0L
-        val gen = ++reloadGen
-        reloadJob?.cancel()
-        reloadJob = viewModelScope.launch(Dispatchers.IO) {
+        val req = PendingReload(
+            core = core,
+            append = append,
+            kind = snap.kind,
+            sort = snap.sort,
+            query = q,
+            skip = if (append) snap.titles.size.toLong() else 0L,
+            gen = ++reloadGen,
+        )
+        debounceJob?.cancel()
+        if (debounceMs > 0L && !append) {
             _uiState.update { it.copy(loading = true, searchTooShort = false, error = null) }
+            debounceJob = viewModelScope.launch(Dispatchers.Main.immediate) {
+                kotlinx.coroutines.delay(debounceMs)
+                enqueueReload(req)
+            }
+        } else {
+            enqueueReload(req)
+        }
+    }
+
+    private fun enqueueReload(req: PendingReload) {
+        pendingReload = req
+        if (reloadInFlight) {
+            _uiState.update { it.copy(loading = true, searchTooShort = false, error = null) }
+            return
+        }
+        reloadInFlight = true
+        drainReloadQueue()
+    }
+
+    private fun drainReloadQueue() {
+        viewModelScope.launch(Dispatchers.Main.immediate) {
             try {
-                val page = ffi { core.catalogTitlesPage(kindAtRequest, targetSkip, q, sortWire(sortAtRequest)) }
-                if (gen == reloadGen) {
-                    _uiState.update { cur ->
-                        val merged = if (append) appendTitlesPage(cur.titles, page.rows) else page.rows
-                        cur.copy(
-                            titles = merged,
-                            skip = (targetSkip + page.rows.size.toLong()),
-                            hasMore = page.hasMore,
-                            totalMatching = page.totalMatching,
-                            loading = false,
-                            kind = kindAtRequest,
-                        )
+                while (pendingReload != null) {
+                    val next = pendingReload ?: break
+                    pendingReload = null
+                    reloadInFlight = true
+                    _uiState.update { it.copy(loading = true, searchTooShort = false, error = null) }
+                    try {
+                        val page = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                            ffi {
+                                next.core.catalogTitlesPage(next.kind, next.skip, next.query, sortWire(next.sort))
+                            }
+                        }
+                        if (next.gen == reloadGen) {
+                            _uiState.update { cur ->
+                                val merged = if (next.append) appendTitlesPage(cur.titles, page.rows) else page.rows
+                                cur.copy(
+                                    titles = merged,
+                                    skip = (next.skip + page.rows.size.toLong()),
+                                    hasMore = page.hasMore,
+                                    totalMatching = page.totalMatching,
+                                    loading = false,
+                                    kind = next.kind,
+                                )
+                            }
+                        }
+                    } catch (e: MvException) {
+                        if (next.gen == reloadGen) {
+                            _uiState.update { it.copy(loading = false, error = e) }
+                        }
                     }
                 }
-            } catch (e: MvException) {
-                if (gen == reloadGen) {
-                    _uiState.update { it.copy(loading = false, error = e) }
-                }
+            } finally {
+                reloadInFlight = false
             }
         }
     }
@@ -361,4 +431,3 @@ class SbLibraryViewModel : ViewModel() {
         DiscoveryCoordinator.checkNow(core, prefs)
     }
 }
-

@@ -220,10 +220,12 @@ fn migrate_streambridge(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS ce_title ON catalog_entry(title_id);
         CREATE INDEX IF NOT EXISTS ce_filter_res ON catalog_entry(resolution, codec, hdr);
         CREATE INDEX IF NOT EXISTS ce_status ON catalog_entry(status);
+        CREATE INDEX IF NOT EXISTS ce_kind_status_title ON catalog_entry(kind, status, title_id);
         CREATE TABLE IF NOT EXISTS manifest_cache (
           manifest_hash TEXT PRIMARY KEY, release_id TEXT NOT NULL, verified INTEGER NOT NULL,
           fetched_at TEXT NOT NULL, envelope BLOB NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS mc_hash_fetched ON manifest_cache(manifest_hash, fetched_at DESC);
         CREATE TABLE IF NOT EXISTS playback_session (
           token TEXT PRIMARY KEY, publisher_id TEXT NOT NULL, release_id TEXT NOT NULL,
           created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, expires_at TEXT NOT NULL
@@ -373,39 +375,94 @@ pub fn search(conn: &Connection, q: &SearchQuery, limit: usize, skip: usize) -> 
     }
 }
 
-fn search_fts(conn: &Connection, text: &str, limit: usize, skip: usize) -> Result<Vec<CatalogRow>> {
+/// Sanitize free-text into an FTS5 prefix query (`"term"* ...`).
+/// Returns `None` when the input has no alphanumeric tokens.
+pub fn fts_prefix_query(text: &str) -> Option<String> {
     let terms: Vec<String> = text
         .split_whitespace()
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .filter_map(|t| {
+            let clean: String = t.chars().filter(|c| *c != '"' && *c != '\0').collect();
+            if clean.is_empty() || !clean.chars().any(|c| c.is_alphanumeric()) {
+                None
+            } else {
+                Some(format!("\"{clean}\"*"))
+            }
+        })
         .collect();
-    let fts_query = terms.join(" ");
-    let sql = format!(
-        "SELECT e.title_id, e.release_id, e.publisher_id, e.kind, e.primary_title, e.year, e.resolution, e.codec, e.hdr, e.size, e.season, e.episode, e.manifest_hash, e.status
-         FROM catalog_entry e
-         JOIN catalog_fts_map m ON m.publisher_id=e.publisher_id AND m.release_id=e.release_id
-         JOIN catalog_fts f ON f.rowid=m.fts_rowid
-         WHERE catalog_fts MATCH ?1 AND e.status='active'
-         ORDER BY e.primary_title, e.year, e.publisher_id LIMIT ?2 OFFSET ?3"
-    );
-    let mut st = conn.prepare(&sql)?;
-    let rows = st
-        .query_map(params![fts_query, limit as i64, skip as i64], row_to_catalog)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if !rows.is_empty() {
-        return Ok(rows);
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
     }
-    // LIKE substring fallback on lowercased search_blob
+}
+
+/// Build an escaped lowercase SQLite `LIKE '%...%' ESCAPE '\'` pattern.
+pub fn like_contains_pattern(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len() + 2);
+    escaped.push('%');
+    for ch in text.to_lowercase().chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('%');
+    escaped
+}
+
+/// Prefix + substring union search contract:
+/// returns the deduplicated union of FTS5 prefix hits (`catalog_fts`) and
+/// case-insensitive substring hits across `search_blob`, `primary_title`, and
+/// `external_ids` for active entries, ordered deterministically before paging.
+fn search_fts(conn: &Connection, text: &str, limit: usize, skip: usize) -> Result<Vec<CatalogRow>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let like_pat = like_contains_pattern(trimmed);
+    if let Some(fts_query) = fts_prefix_query(trimmed) {
+        let union_sql = "WITH matched AS (
+                SELECT e.publisher_id, e.release_id
+                FROM catalog_entry e
+                JOIN catalog_fts_map m ON m.publisher_id=e.publisher_id AND m.release_id=e.release_id
+                JOIN catalog_fts f ON f.rowid=m.fts_rowid
+                WHERE catalog_fts MATCH ?1 AND e.status='active'
+                UNION
+                SELECT e.publisher_id, e.release_id
+                FROM catalog_entry e
+                WHERE e.status='active' AND (
+                    lower(e.search_blob) LIKE ?2 ESCAPE '\\'
+                    OR lower(COALESCE(e.primary_title, '')) LIKE ?2 ESCAPE '\\'
+                    OR lower(COALESCE(e.external_ids, '')) LIKE ?2 ESCAPE '\\'
+                )
+             )
+             SELECT e.title_id, e.release_id, e.publisher_id, e.kind, e.primary_title, e.year,
+                    e.resolution, e.codec, e.hdr, e.size, e.season, e.episode, e.manifest_hash, e.status
+             FROM matched x
+             JOIN catalog_entry e ON e.publisher_id=x.publisher_id AND e.release_id=x.release_id
+             ORDER BY e.primary_title, e.year, e.publisher_id, e.release_id
+             LIMIT ?3 OFFSET ?4";
+        if let Ok(mut st) = conn.prepare(union_sql) {
+            if let Ok(mapped) = st.query_map(
+                params![fts_query, like_pat, limit as i64, skip as i64],
+                row_to_catalog,
+            ) {
+                return Ok(mapped.collect::<std::result::Result<Vec<_>, _>>()?);
+            }
+        }
+    }
     let sql = format!(
         "SELECT {CATALOG_COLS} FROM catalog_entry
-         WHERE lower(search_blob) LIKE ?1 AND status='active'
-         ORDER BY primary_title, year, publisher_id LIMIT ?2 OFFSET ?3"
+         WHERE status='active' AND (
+             lower(search_blob) LIKE ?1 ESCAPE '\\'
+             OR lower(COALESCE(primary_title, '')) LIKE ?1 ESCAPE '\\'
+             OR lower(COALESCE(external_ids, '')) LIKE ?1 ESCAPE '\\'
+         )
+         ORDER BY primary_title, year, publisher_id, release_id LIMIT ?2 OFFSET ?3"
     );
     let mut st = conn.prepare(&sql)?;
     let rows = st
-        .query_map(
-            params![format!("%{}%", text.to_lowercase()), limit as i64, skip as i64],
-            row_to_catalog,
-        )?
+        .query_map(params![like_pat, limit as i64, skip as i64], row_to_catalog)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -729,6 +786,33 @@ mod tests {
     }
 
     #[test]
+    fn search_unions_fts_prefix_and_substring_without_duplicates() {
+        let c = conn();
+        // Matches FTS prefix "star*" AND substring "%star%".
+        let prefix_hit = entry("rl_prefix", "Starlight", "starlight drama 2024");
+        upsert(&c, &prefix_hit);
+        // Matches ONLY substring "%star%" inside token "megastar".
+        let mut sub_hit = entry("rl_sub", "Megastar", "megastar action 2025");
+        sub_hit.title_id = "ti_sub".into();
+        sub_hit.external_ids = vec![ExternalId {
+            provider: "tmdb".into(),
+            entity: "movie".into(),
+            id: "555".into(),
+        }];
+        upsert(&c, &sub_hit);
+        let rows = search(&c, &SearchQuery::Text("star".into()), 10, 0).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.release_id.as_str()).collect();
+        assert_eq!(ids, vec!["rl_sub", "rl_prefix"]);
+        // Empty and punctuation-only inputs never error.
+        assert!(search(&c, &SearchQuery::Text("   ".into()), 10, 0).unwrap().is_empty());
+        assert!(search(&c, &SearchQuery::Text("\":*".into()), 10, 0).unwrap().is_empty());
+        // External id substring is also matched via Text search.
+        let ext = search(&c, &SearchQuery::Text("tt1234567".into()), 10, 0).unwrap();
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext[0].release_id, "rl_prefix");
+    }
+
+    #[test]
     fn upsert_tombstone_removes_from_search() {
         let c = conn();
         let mut e = entry("rl_1", "Example", "example");
@@ -813,4 +897,3 @@ mod tests {
         let _ = tid;
     }
 }
-

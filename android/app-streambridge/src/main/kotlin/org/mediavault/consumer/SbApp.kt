@@ -49,4 +49,3 @@ class SbApp : Application() {
         }
     }
 }
-

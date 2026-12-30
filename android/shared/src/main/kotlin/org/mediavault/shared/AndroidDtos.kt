@@ -298,8 +298,9 @@ data class SbCatalogTitlePage(
 }
 
 /**
- * Shared DTO for `JobGroupSummaryDto` in `crates/mv-android/src/types.rs` (Audit §5.4).
- * Replaces unbounded `libraryList()` fetches when rendering the Jobs screen.
+ * Shared DTO for `JobGroupSummaryDto` in `crates/mv-android/src/types.rs` (Audit §5.4 / 30.8).
+ * Distinguishes replica-upload rows (`totalRows`/`verifiedRows`) from distinct media objects
+ * (`distinctObjectCount`/`verifiedObjectCount`).
  */
 data class MvJobGroupSummary(
     val releaseId: String,
@@ -310,6 +311,8 @@ data class MvJobGroupSummary(
     val runningRows: Int,
     val failedRows: Int,
     val pendingRows: Int,
+    val distinctObjectCount: Int = 0,
+    val verifiedObjectCount: Int = 0,
     val lastError: String?,
     val updatedAt: String?,
 ) {
@@ -336,12 +339,186 @@ data class MvJobGroupSummary(
                             runningRows = o.optInt("running_rows", 0).coerceAtLeast(0),
                             failedRows = o.optInt("failed_rows", 0).coerceAtLeast(0),
                             pendingRows = o.optInt("pending_rows", 0).coerceAtLeast(0),
+                            distinctObjectCount = o.optInt("distinct_object_count", 0).coerceAtLeast(0),
+                            verifiedObjectCount = o.optInt("verified_object_count", 0).coerceAtLeast(0),
                             lastError = if (!o.has("last_error") || o.isNull("last_error")) null else o.optString("last_error").takeIf { it.isNotBlank() && it != "null" },
                             updatedAt = if (!o.has("updated_at") || o.isNull("updated_at")) null else o.optString("updated_at").takeIf { it.isNotBlank() && it != "null" },
                         )
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * Shared DTO for `TitleGroupRowDto` / `TitleGroupPageDto` (30.8 audit).
+ * Represents one complete logical title group aggregated in Rust across ALL editions.
+ */
+data class MvTitleGroup(
+    val titleId: String,
+    val primaryTitle: String,
+    val kind: String,
+    val year: Int?,
+    val editionCount: Int,
+    val activeCount: Int,
+    val publishingCount: Int,
+    val failedCount: Int,
+    val stagedCount: Int,
+    val withdrawnCount: Int,
+    val latestStatus: String,
+    val lastPublishedAt: String?,
+    val verifiedReplicaCount: Int,
+    val requiredReplicaCount: Int,
+    val totalSize: Long,
+    val lastError: String?,
+) {
+    companion object {
+        fun fromJsonObject(o: JSONObject): MvTitleGroup {
+            val tid = o.optString("title_id")
+            fun optClean(k: String): String? =
+                if (!o.has(k) || o.isNull(k)) null else o.optString(k).takeIf { it.isNotBlank() && it != "null" }
+            return MvTitleGroup(
+                titleId = tid,
+                primaryTitle = optClean("primary_title") ?: tid,
+                kind = optClean("kind") ?: "movie",
+                year = if (!o.has("year") || o.isNull("year")) null else o.optInt("year", 0).takeIf { it > 0 },
+                editionCount = o.optInt("edition_count", 0).coerceAtLeast(0),
+                activeCount = o.optInt("active_count", 0).coerceAtLeast(0),
+                publishingCount = o.optInt("publishing_count", 0).coerceAtLeast(0),
+                failedCount = o.optInt("failed_count", 0).coerceAtLeast(0),
+                stagedCount = o.optInt("staged_count", 0).coerceAtLeast(0),
+                withdrawnCount = o.optInt("withdrawn_count", 0).coerceAtLeast(0),
+                latestStatus = optClean("latest_status") ?: "staged",
+                lastPublishedAt = optClean("last_published_at"),
+                verifiedReplicaCount = o.optInt("verified_replica_count", 0).coerceAtLeast(0),
+                requiredReplicaCount = o.optInt("required_replica_count", 0).coerceAtLeast(0),
+                totalSize = o.optLong("total_size", 0L).coerceAtLeast(0L),
+                lastError = optClean("last_error"),
+            )
+        }
+    }
+}
+
+data class MvTitleGroupPage(
+    val rows: List<MvTitleGroup>,
+    val skip: Int,
+    val hasMore: Boolean,
+    val totalMatching: Int,
+    val publishingGroups: Int = 0,
+    val failedGroups: Int = 0,
+    val stagedGroups: Int = 0,
+    val activeGroups: Int = 0,
+    val withdrawnGroups: Int = 0,
+) {
+    companion object {
+        fun parse(json: String): MvTitleGroupPage {
+            val o = try {
+                JSONObject(json)
+            } catch (e: Exception) {
+                throw MvException(
+                    """{"domain":"mv","code":"E_JSON","kind":"runtime","detail":${escapeJsonString("Malformed MvTitleGroupPage JSON: ${e.message}")},"retriable":false}"""
+                )
+            }
+            val arr = o.optJSONArray("rows") ?: JSONArray()
+            val rows = buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { add(MvTitleGroup.fromJsonObject(it)) }
+                }
+            }
+            return MvTitleGroupPage(
+                rows = rows,
+                skip = o.optInt("skip", 0).coerceAtLeast(0),
+                hasMore = o.optBoolean("has_more", false),
+                totalMatching = o.optInt("total_matching", rows.size).coerceAtLeast(0),
+                publishingGroups = o.optInt("publishing_groups", 0).coerceAtLeast(0),
+                failedGroups = o.optInt("failed_groups", 0).coerceAtLeast(0),
+                stagedGroups = o.optInt("staged_groups", 0).coerceAtLeast(0),
+                activeGroups = o.optInt("active_groups", 0).coerceAtLeast(0),
+                withdrawnGroups = o.optInt("withdrawn_groups", 0).coerceAtLeast(0),
+            )
+        }
+    }
+}
+
+/**
+ * Shared DTO for lazy-loaded edition rows (`TitleEditionDto` / `TitleEditionPageDto`).
+ */
+data class MvTitleEdition(
+    val releaseId: String,
+    val titleId: String,
+    val label: String?,
+    val originalFilename: String?,
+    val resolution: String?,
+    val codec: String?,
+    val hdr: String?,
+    val container: String?,
+    val fileSize: Long,
+    val status: String,
+    val verifiedReplicaCount: Int,
+    val requiredReplicaCount: Int,
+    val lastError: String?,
+    val publishedAt: String?,
+    val manifestHash: String?,
+    val recordCount: Long,
+    val distinctObjectCount: Int,
+) {
+    companion object {
+        fun fromJsonObject(o: JSONObject): MvTitleEdition {
+            fun optClean(k: String): String? =
+                if (!o.has(k) || o.isNull(k)) null else o.optString(k).takeIf { it.isNotBlank() && it != "null" }
+            return MvTitleEdition(
+                releaseId = o.optString("release_id"),
+                titleId = o.optString("title_id"),
+                label = optClean("label"),
+                originalFilename = optClean("original_filename"),
+                resolution = optClean("resolution"),
+                codec = optClean("codec"),
+                hdr = optClean("hdr"),
+                container = optClean("container"),
+                fileSize = o.optLong("file_size", 0L).coerceAtLeast(0L),
+                status = optClean("status") ?: "staged",
+                verifiedReplicaCount = o.optInt("verified_replica_count", 0).coerceAtLeast(0),
+                requiredReplicaCount = o.optInt("required_replica_count", 0).coerceAtLeast(0),
+                lastError = optClean("last_error"),
+                publishedAt = optClean("published_at"),
+                manifestHash = optClean("manifest_hash"),
+                recordCount = o.optLong("record_count", 0L).coerceAtLeast(0L),
+                distinctObjectCount = o.optInt("distinct_object_count", 0).coerceAtLeast(0),
+            )
+        }
+    }
+}
+
+data class MvTitleEditionPage(
+    val titleId: String,
+    val rows: List<MvTitleEdition>,
+    val skip: Int,
+    val hasMore: Boolean,
+    val totalMatching: Int,
+) {
+    companion object {
+        fun parse(json: String): MvTitleEditionPage {
+            val o = try {
+                JSONObject(json)
+            } catch (e: Exception) {
+                throw MvException(
+                    """{"domain":"mv","code":"E_JSON","kind":"runtime","detail":${escapeJsonString("Malformed MvTitleEditionPage JSON: ${e.message}")},"retriable":false}"""
+                )
+            }
+            val arr = o.optJSONArray("rows") ?: JSONArray()
+            val rows = buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { add(MvTitleEdition.fromJsonObject(it)) }
+                }
+            }
+            return MvTitleEditionPage(
+                titleId = o.optString("title_id"),
+                rows = rows,
+                skip = o.optInt("skip", 0).coerceAtLeast(0),
+                hasMore = o.optBoolean("has_more", false),
+                totalMatching = o.optInt("total_matching", rows.size).coerceAtLeast(0),
+            )
         }
     }
 }

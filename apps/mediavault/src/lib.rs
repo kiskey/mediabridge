@@ -10,4 +10,3 @@ pub mod publishers;
 
 pub use config::Config;
 pub use pipeline::publish_path;
-

@@ -1069,4 +1069,3 @@ fun SbNostrDirectoryScreen(core: SbAndroidCore) {
         )
     }
 }
-

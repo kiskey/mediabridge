@@ -2,10 +2,6 @@ package org.mediavault.publisher.screens
 
 import android.app.Activity
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -57,8 +53,7 @@ fun LibraryScreen(
             .getBoolean("identity_backed_up", false)
     }
     var selectedReleaseId by remember { mutableStateOf<String?>(null) }
-    var gridMode by remember { mutableStateOf(false) }
-    var expandedGroups by remember { mutableStateOf(setOf<String>()) }
+    var advancedEditions by remember { mutableStateOf(setOf<String>()) }
     var actionMessage by remember { mutableStateOf<String?>(null) }
     var actionError by remember { mutableStateOf<MvException?>(null) }
     var confirmWithdrawId by remember { mutableStateOf<String?>(null) }
@@ -72,7 +67,7 @@ fun LibraryScreen(
         state.hasMetadataChannel,
         state.hasStorageChannel,
         state.hasConfirmedChannel,
-        state.releases.size,
+        state.titleGroups.size,
     ) {
         MetaReviewHelper.buildSetupChecklist(
             hasIdentity = state.hasIdentity,
@@ -81,7 +76,7 @@ fun LibraryScreen(
             hasMetadataChannel = state.hasMetadataChannel,
             hasStorageChannel = state.hasStorageChannel,
             hasConfirmedChannel = state.hasConfirmedChannel,
-            hasRelease = state.releases.isNotEmpty(),
+            hasRelease = state.titleGroups.isNotEmpty(),
             onOpenIdentity = onOpenIdentity,
             onOpenTelegram = onOpenTelegram,
             onOpenChannels = onOpenChannels,
@@ -90,9 +85,25 @@ fun LibraryScreen(
     }
     val incompleteCount = checklist.count { !it.done }
 
+    fun sectionLabel(status: String): String = when (status) {
+        "publishing" -> "Publishing"
+        "failed", "error", "paused" -> "Needs attention"
+        "staged" -> "Staged"
+        "active", "published" -> "Published"
+        "withdrawn" -> "Withdrawn"
+        else -> "Staged"
+    }
+
+    fun statusBadge(status: String): Pair<String, androidx.compose.ui.graphics.Color> = when (status) {
+        "active", "published" -> "Published" to MvColors.StatusOk
+        "publishing" -> "Publishing" to MvColors.StatusBusy
+        "withdrawn" -> "Withdrawn" to MvColors.StatusFail
+        "failed", "error", "paused" -> "Needs attention" to MvColors.StatusFail
+        else -> "Staged" to MvColors.StatusNeutral
+    }
+
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val twoPane = maxWidth >= 840.dp
-        val gridCols = if (twoPane) GridCells.Adaptive(180.dp) else GridCells.Adaptive(160.dp)
 
         Scaffold(
             floatingActionButton = {
@@ -114,25 +125,12 @@ fun LibraryScreen(
                             Text("Release Manager", style = MaterialTheme.typography.headlineSmall)
                             state.status?.let {
                                 Text(
-                                    "active ${it.optInt("active")} • staged ${it.optInt("staged")} • withdrawn ${it.optInt("withdrawn")}",
+                                    "published ${it.optInt("active")} • staged ${it.optInt("staged")} • withdrawn ${it.optInt("withdrawn")}",
                                     style = tabularLabelSmall(),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
-                        FilterChip(
-                            selected = !gridMode,
-                            onClick = { gridMode = false },
-                            label = { Text("List") },
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("mv_library_list_toggle"),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        FilterChip(
-                            selected = gridMode,
-                            onClick = { gridMode = true },
-                            label = { Text("Grid") },
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("mv_library_grid_toggle"),
-                        )
                         IconButton(
                             onClick = { vm.refresh() },
                             modifier = Modifier.testTag("mv_library_refresh_button"),
@@ -180,7 +178,7 @@ fun LibraryScreen(
                     OutlinedTextField(
                         value = state.query,
                         onValueChange = { vm.setQuery(it) },
-                        label = { Text("Search releases") },
+                        label = { Text("Search titles, editions, filenames, IDs") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -188,6 +186,16 @@ fun LibraryScreen(
                             .testTag("mv_library_search"),
                     )
 
+                    val totalAll = state.publishingGroups + state.failedGroups +
+                        state.stagedGroups + state.activeGroups + state.withdrawnGroups
+                    val filterOptions = listOf(
+                        "All" to totalAll,
+                        "Publishing" to state.publishingGroups,
+                        "Needs attention" to state.failedGroups,
+                        "Draft / Staged" to state.stagedGroups,
+                        "Published" to state.activeGroups,
+                        "Withdrawn" to state.withdrawnGroups,
+                    )
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -195,11 +203,12 @@ fun LibraryScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        listOf("All", "Draft / Staged", "Publishing", "Published", "Needs attention", "Withdrawn").forEach { f ->
+                        filterOptions.forEach { (label, count) ->
+                            val chipText = if (label == "Draft / Staged") "Staged ($count)" else "$label ($count)"
                             FilterChip(
-                                selected = state.filter == f,
-                                onClick = { vm.setFilter(f) },
-                                label = { Text(f) },
+                                selected = state.filter == label,
+                                onClick = { vm.setFilter(label) },
+                                label = { Text(chipText) },
                                 modifier = Modifier.heightIn(min = 48.dp),
                             )
                         }
@@ -213,113 +222,206 @@ fun LibraryScreen(
                         }
                     }
 
-                    val visible = state.releases
-                    val grouped = remember(visible) {
-                        visible.groupBy { r ->
-                            r.optString("title_id").ifBlank { r.optString("title").ifBlank { r.optString("release_id") } }
-                        }
-                    }
-
-                    if (state.loading && state.releases.isEmpty()) {
+                    if (state.loading && state.titleGroups.isEmpty()) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             repeat(3) {
                                 Surface(
                                     shape = MaterialTheme.shapes.medium,
                                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                    modifier = Modifier.fillMaxWidth().height(72.dp),
+                                    modifier = Modifier.fillMaxWidth().height(64.dp),
                                 ) {}
                             }
                         }
-                    } else if (!gridMode) {
+                    } else {
+                        val sectionOrder = listOf("Publishing", "Needs attention", "Staged", "Published", "Withdrawn")
+                        val bySection = remember(state.titleGroups) {
+                            state.titleGroups.groupBy { sectionLabel(it.latestStatus) }
+                        }
+                        val sectionCounts = mapOf(
+                            "Publishing" to state.publishingGroups,
+                            "Needs attention" to state.failedGroups,
+                            "Staged" to state.stagedGroups,
+                            "Published" to state.activeGroups,
+                            "Withdrawn" to state.withdrawnGroups,
+                        )
+
                         androidx.compose.foundation.lazy.LazyColumn(
                             modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(bottom = 88.dp),
                         ) {
-                            grouped.forEach { (groupKey, groupRows) ->
-                                item(key = "grp_$groupKey") {
-                                    val expanded = groupKey in expandedGroups || groupRows.size == 1
-                                    val headerTitle = groupRows.first().optString("title").ifBlank { groupKey }
-                                    val activeCount = groupRows.count { it.optString("status") in setOf("active", "published") }
-                                    val failedCount = groupRows.count { it.optString("status") == "failed" }
-                                    val statusSummary = buildString {
-                                        append("${groupRows.size} release(s)")
-                                        if (activeCount > 0) append(" • $activeCount published")
-                                        if (failedCount > 0) append(" • $failedCount failed")
+                            sectionOrder.forEach { sec ->
+                                val groupsInSection = bySection[sec].orEmpty()
+                                if (groupsInSection.isEmpty()) return@forEach
+                                item(key = "sec_$sec") {
+                                    val secCount = sectionCounts[sec] ?: groupsInSection.size
+                                    val secActivity = when (sec) {
+                                        "Publishing" -> "active uploads"
+                                        "Needs attention" -> "retry or inspect"
+                                        "Staged" -> "ready to publish"
+                                        "Published" -> "live in catalog"
+                                        else -> "tombstoned"
                                     }
-                                    Card(Modifier.fillMaxWidth()) {
-                                        Column(Modifier.padding(vertical = 4.dp)) {
-                                            Row(
-                                                Modifier
-                                                    .fillMaxWidth()
-                                                    .heightIn(min = 48.dp)
-                                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                Column(Modifier.weight(1f)) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                sec,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Text(
+                                                "$secCount • $secActivity",
+                                                style = tabularLabelSmall(),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                                items(
+                                    count = groupsInSection.size,
+                                    key = { idx -> "tg_${groupsInSection[idx].titleId}" },
+                                ) { idx ->
+                                    val g = groupsInSection[idx]
+                                    val expanded = g.titleId in state.expandedTitles
+                                    val chip = statusBadge(g.latestStatus)
+                                    val edPage = state.editionsByTitle[g.titleId]
+                                    val isLoadingEd = g.titleId in state.loadingEditions
+
+                                    Column(Modifier.fillMaxWidth()) {
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 56.dp)
+                                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                                .testTag("title_group_${g.titleId}"),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                val heading = listOfNotNull(
+                                                    g.primaryTitle,
+                                                    g.year?.toString(),
+                                                    if (g.kind == "series") "Series" else "Movie",
+                                                ).joinToString(" • ")
+                                                Text(
+                                                    heading,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                val metaLine = buildString {
+                                                    append("${g.editionCount} edition(s)")
+                                                    if (g.requiredReplicaCount > 0) {
+                                                        append(" • ${g.verifiedReplicaCount}/${g.requiredReplicaCount} replicas")
+                                                    }
+                                                    append(" • ${formatBytes(g.totalSize)}")
+                                                    g.lastPublishedAt?.take(10)?.let { append(" • pub $it") }
+                                                }
+                                                Text(
+                                                    metaLine,
+                                                    style = tabularLabelSmall(),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                                g.lastError?.let { err ->
                                                     Text(
-                                                        headerTitle,
-                                                        style = MaterialTheme.typography.titleSmall,
+                                                        err,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.error,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
-                                                    Text(
-                                                        statusSummary,
-                                                        style = tabularLabelSmall(),
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    )
-                                                }
-                                                if (groupRows.size > 1) {
-                                                    TextButton(
-                                                        onClick = {
-                                                            expandedGroups = if (groupKey in expandedGroups) {
-                                                                expandedGroups - groupKey
-                                                            } else {
-                                                                expandedGroups + groupKey
-                                                            }
-                                                        },
-                                                        modifier = Modifier.heightIn(min = 48.dp),
-                                                    ) { Text(if (expanded) "Collapse" else "Expand") }
                                                 }
                                             }
-                                            if (expanded) {
-                                                groupRows.forEach { r ->
-                                                    val rid = r.optString("release_id")
-                                                    val st = r.optString("status")
-                                                    var menuOpen by remember { mutableStateOf(false) }
-                                                    val chip = when (st) {
-                                                        "active", "published" -> "Published" to MvColors.StatusOk
-                                                        "publishing" -> "Publishing" to MvColors.StatusBusy
-                                                        "withdrawn" -> "Withdrawn" to MvColors.StatusFail
-                                                        "failed" -> "Needs attention" to MvColors.StatusFail
-                                                        else -> "Draft / Staged" to MvColors.StatusNeutral
-                                                    }
-                                                    HorizontalDivider()
+                                            Spacer(Modifier.width(8.dp))
+                                            StatusChip(chip.first, chip.second)
+                                            TextButton(
+                                                onClick = { vm.toggleGroupExpanded(g.titleId) },
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("toggle_group_${g.titleId}"),
+                                            ) {
+                                                Text(if (expanded) "Hide" else "Editions")
+                                            }
+                                        }
+
+                                        if (expanded) {
+                                            if (isLoadingEd && edPage == null) {
+                                                Row(
+                                                    Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                                    Text("Loading editions…", style = MaterialTheme.typography.bodySmall)
+                                                }
+                                            }
+                                            edPage?.rows?.forEach { ed ->
+                                                val rid = ed.releaseId
+                                                var menuOpen by remember(rid) { mutableStateOf(false) }
+                                                val showAdv = rid in advancedEditions
+                                                val edChip = statusBadge(ed.status)
+                                                val tech = listOfNotNull(
+                                                    ed.resolution,
+                                                    ed.codec?.uppercase(),
+                                                    ed.hdr,
+                                                    ed.container?.uppercase(),
+                                                ).joinToString(" • ")
+
+                                                Column(
+                                                    Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(start = 24.dp, end = 8.dp, top = 4.dp, bottom = 6.dp)
+                                                        .testTag("release_card_$rid"),
+                                                ) {
                                                     Row(
-                                                        Modifier
-                                                            .fillMaxWidth()
-                                                            .heightIn(min = 52.dp)
-                                                            .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                                        Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                                         verticalAlignment = Alignment.CenterVertically,
                                                     ) {
-                                                        Column(
-                                                            Modifier
-                                                                .weight(1f)
-                                                                .testTag("release_card_$rid"),
-                                                        ) {
+                                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                             Text(
-                                                                r.optString("label").takeIf { it.isNotBlank() && it != "null" } ?: rid,
+                                                                ed.label ?: ed.originalFilename ?: "Edition",
                                                                 style = MaterialTheme.typography.bodyMedium,
                                                                 maxLines = 1,
                                                                 overflow = TextOverflow.Ellipsis,
                                                             )
+                                                            val detailLine = buildString {
+                                                                if (tech.isNotBlank()) append("$tech • ")
+                                                                append(formatBytes(ed.fileSize))
+                                                                if (ed.requiredReplicaCount > 0) {
+                                                                    append(" • ${ed.verifiedReplicaCount}/${ed.requiredReplicaCount} replicas")
+                                                                }
+                                                            }
                                                             Text(
-                                                                "${formatBytes(r.optLong("file_size"))} • ${rid.take(14)}",
+                                                                detailLine,
                                                                 style = tabularBodySmall(),
                                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                             )
+                                                            ed.originalFilename?.takeIf { it != ed.label }?.let { fn ->
+                                                                Text(
+                                                                    fn,
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                            }
+                                                            ed.lastError?.let { err ->
+                                                                Text(
+                                                                    err,
+                                                                    style = MaterialTheme.typography.bodySmall,
+                                                                    color = MaterialTheme.colorScheme.error,
+                                                                    maxLines = 2,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                            }
                                                         }
-                                                        StatusChip(chip.first, chip.second)
+                                                        StatusChip(edChip.first, edChip.second)
                                                         Box {
                                                             TextButton(
                                                                 onClick = { menuOpen = true },
@@ -341,6 +443,13 @@ fun LibraryScreen(
                                                                     },
                                                                 )
                                                                 DropdownMenuItem(
+                                                                    text = { Text(if (showAdv) "Hide advanced IDs" else "Show advanced IDs") },
+                                                                    onClick = {
+                                                                        menuOpen = false
+                                                                        advancedEditions = if (showAdv) advancedEditions - rid else advancedEditions + rid
+                                                                    },
+                                                                )
+                                                                DropdownMenuItem(
                                                                     text = { Text("Copy release ID") },
                                                                     onClick = {
                                                                         menuOpen = false
@@ -348,22 +457,26 @@ fun LibraryScreen(
                                                                         actionMessage = "Copied $rid"
                                                                     },
                                                                 )
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Retry") },
-                                                                    onClick = {
-                                                                        menuOpen = false
-                                                                        scope.launch(Dispatchers.IO) {
-                                                                            try {
-                                                                                ffi { core.jobRetry(rid) }
-                                                                                withContext(Dispatchers.Main) { actionMessage = "Queued retry for $rid" }
-                                                                                vm.refresh()
-                                                                            } catch (e: MvException) {
-                                                                                withContext(Dispatchers.Main) { actionError = e }
+                                                                if (ed.status in setOf("failed", "error", "paused", "staged")) {
+                                                                    DropdownMenuItem(
+                                                                        text = { Text(if (ed.status == "staged") "Publish" else "Retry") },
+                                                                        onClick = {
+                                                                            menuOpen = false
+                                                                            scope.launch(Dispatchers.IO) {
+                                                                                try {
+                                                                                    if (ed.status != "staged") ffi { core.jobRetry(rid) }
+                                                                                    withContext(Dispatchers.Main) {
+                                                                                        actionMessage = if (ed.status == "staged") "Opening publish job…" else "Queued retry for edition"
+                                                                                        onOpenJob(rid)
+                                                                                    }
+                                                                                } catch (e: MvException) {
+                                                                                    withContext(Dispatchers.Main) { actionError = e }
+                                                                                }
                                                                             }
-                                                                        }
-                                                                    },
-                                                                )
-                                                                if (st == "active" || st == "published") {
+                                                                        },
+                                                                    )
+                                                                }
+                                                                if (ed.status == "active" || ed.status == "published") {
                                                                     DropdownMenuItem(
                                                                         text = { Text("Withdraw") },
                                                                         onClick = { menuOpen = false; confirmWithdrawId = rid },
@@ -372,107 +485,71 @@ fun LibraryScreen(
                                                             }
                                                         }
                                                     }
+                                                    if (showAdv) {
+                                                        Surface(
+                                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                                            shape = MaterialTheme.shapes.small,
+                                                            modifier = Modifier.fillMaxWidth().padding(end = 8.dp, bottom = 4.dp),
+                                                        ) {
+                                                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                                Text("release_id: $rid", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+                                                                ed.manifestHash?.let { mh ->
+                                                                    Text("manifest_hash: $mh", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+                                                                }
+                                                                Text(
+                                                                    "records: ${ed.recordCount} • distinct objects: ${ed.distinctObjectCount}",
+                                                                    fontFamily = FontFamily.Monospace,
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (edPage?.hasMore == true) {
+                                                TextButton(
+                                                    enabled = !isLoadingEd,
+                                                    onClick = { vm.loadEditions(g.titleId, append = true) },
+                                                    modifier = Modifier
+                                                        .padding(start = 24.dp)
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("load_more_editions_${g.titleId}"),
+                                                ) {
+                                                    Text(
+                                                        if (isLoadingEd) "Loading…" else
+                                                            "Load more editions (${edPage.rows.size} of ${edPage.totalMatching})",
+                                                    )
                                                 }
                                             }
                                         }
+                                        HorizontalDivider()
                                     }
                                 }
                             }
                             if (state.hasMore) {
                                 item(key = "load_more") {
-                                    OutlinedButton(
-                                        enabled = !state.loadingMore,
-                                        onClick = { vm.loadMore() },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 48.dp)
-                                            .testTag("mv_library_load_more"),
-                                    ) {
-                                        Text(
-                                            if (state.loadingMore) "Loading…" else
-                                                "Load more (${state.releases.size} of ${state.totalMatching})"
-                                        )
+                                    Box(Modifier.padding(16.dp)) {
+                                        OutlinedButton(
+                                            enabled = !state.loadingMore,
+                                            onClick = { vm.loadMore() },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .testTag("mv_library_load_more"),
+                                        ) {
+                                            Text(
+                                                if (state.loadingMore) "Loading…" else
+                                                    "Load more titles (${state.titleGroups.size} of ${state.totalMatching})"
+                                            )
+                                        }
                                     }
                                 }
                             }
-                            if (visible.isEmpty()) {
+                            if (state.titleGroups.isEmpty()) {
                                 item(key = "empty") {
                                     EmptyState(
                                         if (state.query.isNotBlank()) {
-                                            "No releases matching \"${state.query.trim()}\"."
-                                        } else {
-                                            "Your shelf is empty. Add your first file or folder to prepare a release."
-                                        },
-                                        actionText = if (state.query.isNotBlank()) "Clear search" else "Add media",
-                                        onAction = if (state.query.isNotBlank()) ({ vm.setQuery("") }) else onAddMedia,
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        LazyVerticalGrid(
-                            columns = gridCols,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            items(visible, key = { it.optString("release_id") }) { r ->
-                                val rid = r.optString("release_id")
-                                Card(
-                                    modifier = Modifier.fillMaxWidth().testTag("release_card_$rid"),
-                                    onClick = {
-                                        if (twoPane) selectedReleaseId = rid else onOpenRelease(rid)
-                                    },
-                                ) {
-                                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                r.optString("title").ifBlank { rid },
-                                                style = MaterialTheme.typography.titleSmall,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            val chip = when (r.optString("status")) {
-                                                "active", "published" -> "Published" to MvColors.StatusOk
-                                                "publishing" -> "Publishing" to MvColors.StatusBusy
-                                                "withdrawn" -> "Withdrawn" to MvColors.StatusFail
-                                                "failed" -> "Needs attention" to MvColors.StatusFail
-                                                else -> "Draft / Staged" to MvColors.StatusNeutral
-                                            }
-                                            StatusChip(chip.first, chip.second)
-                                        }
-                                        Text(
-                                            formatBytes(r.optLong("file_size")),
-                                            style = tabularBodySmall(),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
-                            if (state.hasMore) {
-                                item(span = { GridItemSpan(maxLineSpan) }) {
-                                    OutlinedButton(
-                                        enabled = !state.loadingMore,
-                                        onClick = { vm.loadMore() },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 48.dp)
-                                            .testTag("mv_library_load_more"),
-                                    ) {
-                                        Text(
-                                            if (state.loadingMore) "Loading…" else
-                                                "Load more (${state.releases.size} of ${state.totalMatching})"
-                                        )
-                                    }
-                                }
-                            }
-                            if (visible.isEmpty()) {
-                                item(span = { GridItemSpan(maxLineSpan) }) {
-                                    EmptyState(
-                                        if (state.query.isNotBlank()) {
-                                            "No releases matching \"${state.query.trim()}\"."
+                                            "No titles matching \"${state.query.trim()}\"."
                                         } else {
                                             "Your shelf is empty. Add your first file or folder to prepare a release."
                                         },
@@ -643,4 +720,3 @@ fun ReleaseDetailScreen(
         )
     }
 }
-

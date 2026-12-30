@@ -217,8 +217,73 @@ pub enum RangeParseError {
     MultiRange,
 }
 
-/// Media endpoint handler (§16.1 table).
+/// Separate, configurable deadlines for HTTP media streaming:
+/// - `cold_start`: max time waiting for the first chunk before headers commit
+///   (returns a clean retriable `503 Service Unavailable` + `Retry-After`).
+/// - `mid_stream_idle`: max time waiting between subsequent chunks after HTTP
+///   headers have committed (cancels the engine token and aborts the body with
+///   an identifiable `mid_stream_idle_timeout` error).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamingDeadlines {
+    pub cold_start: std::time::Duration,
+    pub mid_stream_idle: std::time::Duration,
+}
+
+impl Default for StreamingDeadlines {
+    fn default() -> Self {
+        Self {
+            cold_start: std::time::Duration::from_secs(15),
+            mid_stream_idle: std::time::Duration::from_secs(20),
+        }
+    }
+}
+
+fn with_idle_deadline(
+    rest: RecordStream,
+    idle: std::time::Duration,
+    cancel: CancellationToken,
+) -> RecordStream {
+    Box::pin(futures::stream::unfold(
+        (rest, cancel, false),
+        move |(mut stream, cancel, done)| async move {
+            if done {
+                return None;
+            }
+            match tokio::time::timeout(idle, stream.next()).await {
+                Ok(Some(Ok(chunk))) => Some((Ok(chunk), (stream, cancel, false))),
+                Ok(Some(Err(e))) => {
+                    cancel.cancel();
+                    Some((Err(e), (stream, cancel, true)))
+                }
+                Ok(None) => None,
+                Err(_elapsed) => {
+                    cancel.cancel();
+                    tracing::warn!(
+                        "media mid-stream idle deadline exceeded ({idle:?}); aborting body"
+                    );
+                    Some((
+                        Err(format!("mid_stream_idle_timeout after {}s", idle.as_secs())),
+                        (stream, cancel, true),
+                    ))
+                }
+            }
+        },
+    ))
+}
+
+/// Media endpoint handler (§16.1 table) using [`StreamingDeadlines::default`].
 pub async fn media_handler(core: Arc<dyn ServerCore>, method: Method, path_token: String, headers: HeaderMap) -> Response {
+    media_handler_with_deadlines(core, method, path_token, headers, StreamingDeadlines::default()).await
+}
+
+/// Media endpoint handler with explicit cold-start and mid-stream idle deadlines.
+pub async fn media_handler_with_deadlines(
+    core: Arc<dyn ServerCore>,
+    method: Method,
+    path_token: String,
+    headers: HeaderMap,
+    deadlines: StreamingDeadlines,
+) -> Response {
     let Some(session) = core.session(&path_token) else {
         return (StatusCode::NOT_FOUND, "unknown or expired session").into_response();
     };
@@ -279,14 +344,8 @@ pub async fn media_handler(core: Arc<dyn ServerCore>, method: Method, path_token
         }
     };
     // 30.5 cold-start deadline: the FIRST record must arrive within this
-    // window or the client gets a clean, retriable 503. Before this fix the
-    // handler held the connection with NO response while the engine waited
-    // out a Telegram governor cooldown (FLOOD_PREMIUM_WAIT can be ~300s on
-    // free accounts — the GetFileRead class is global) or retried inside
-    // download.timeout_seconds(120)×max_retries(4) — the player sat in
-    // silence for minutes and then surfaced a bare "Source error".
-    const COLD_START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
-    let (first, rest) = match tokio::time::timeout(COLD_START_DEADLINE, record_stream.into_future()).await
+    // window or the client gets a clean, retriable 503.
+    let (first, rest) = match tokio::time::timeout(deadlines.cold_start, record_stream.into_future()).await
     {
         Ok(v) => v,
         Err(_elapsed) => {
@@ -294,7 +353,8 @@ pub async fn media_handler(core: Arc<dyn ServerCore>, method: Method, path_token
             // alone does not reliably abort workers that are mid-await.
             cancel.cancel();
             tracing::warn!(
-                "media cold-start deadline exceeded at {start}+{length} (governor cooldown or slow first record)"
+                "media cold-start deadline exceeded ({:?}) at {start}+{length} (governor cooldown or slow first record)",
+                deadlines.cold_start
             );
             let mut h = HeaderMap::new();
             h.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
@@ -313,9 +373,11 @@ pub async fn media_handler(core: Arc<dyn ServerCore>, method: Method, path_token
             return StatusCode::BAD_GATEWAY.into_response();
         }
         Some(Ok(chunk)) => {
+            let guarded_rest =
+                with_idle_deadline(rest, deadlines.mid_stream_idle, cancel.clone());
             let cancel_on_drop = CancelOnDrop {
                 token: cancel,
-                inner: stream::iter(vec![Ok::<Bytes, String>(chunk)]).chain(rest),
+                inner: stream::iter(vec![Ok::<Bytes, String>(chunk)]).chain(guarded_rest),
             };
             Body::from_stream(cancel_on_drop)
         }
@@ -361,6 +423,17 @@ pub fn addon_manifest(addon_id: &str) -> serde_json::Value {
 
 /// Build the full add-on router (all /stremio routes + CORS *, §15).
 pub fn router(core: Arc<dyn ServerCore>, addon_id: String, advertise: String, port: u16) -> Router {
+    router_with_deadlines(core, addon_id, advertise, port, StreamingDeadlines::default())
+}
+
+/// Build the full add-on router with explicit streaming deadlines.
+pub fn router_with_deadlines(
+    core: Arc<dyn ServerCore>,
+    addon_id: String,
+    advertise: String,
+    port: u16,
+    deadlines: StreamingDeadlines,
+) -> Router {
     Router::new()
         .route(
             "/stremio/manifest.json",
@@ -458,7 +531,7 @@ pub fn router(core: Arc<dyn ServerCore>, addon_id: String, advertise: String, po
                 let core = core.clone();
                 get(move |Path(token): Path<String>, req: Request| {
                 let core = core.clone();
-                async move { media_handler(core, req.method().clone(), token, req.headers().clone()).await }
+                async move { media_handler_with_deadlines(core, req.method().clone(), token, req.headers().clone(), deadlines).await }
                 })
             },
         )
@@ -581,4 +654,3 @@ mod tests {
         assert!(m["resources"][1]["idPrefixes"][0] == "mv");
     }
 }
-

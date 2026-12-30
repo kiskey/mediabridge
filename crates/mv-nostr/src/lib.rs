@@ -29,4 +29,3 @@ pub use verify::{verify_event, verify_publisher_record, AcceptedRecord};
 pub mod live;
 #[cfg(feature = "live-nostr")]
 pub use live::{subscribe_updates, LiveNostrTransport, UpdateRx};
-

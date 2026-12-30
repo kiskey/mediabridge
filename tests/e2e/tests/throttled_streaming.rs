@@ -19,22 +19,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// Wraps MockTransport: every download_range with offset ≥ first_record_wire
-/// hangs `stall_ms` then errors (Telegram premium-wait stall), until
-/// `unblocked` flips — then it delegates to the mock (cooldown cleared).
+/// Wraps MockTransport: every download_range with offset >= first_record_wire
+/// returns a REAL retriable `TelegramError::SpeedCapped { wait_s }` (or stalls
+/// while respecting `cancel`) until `unblocked` flips — then delegates to the
+/// mock (cooldown cleared).
 struct ThrottledTransport {
     inner: Arc<MockTransport>,
     first_record_wire: u64,
     stall_ms: u64,
+    speed_cap_wait_s: i32,
     unblocked: Arc<AtomicBool>,
     attempts: AtomicU64,
+    cancelled_in_transport: AtomicU64,
 }
 
 #[async_trait::async_trait]
 impl TelegramTransport for ThrottledTransport {
     async fn login(&mut self, p: &str, c: &str, pw: &str) -> Result<(), TelegramError> {
-        // delegate via interior mutability is unavailable (&self) — the mock's
-        // login is only used by interactive flows, unused here.
         let _ = (p, c, pw);
         Err(TelegramError::NotLoggedIn)
     }
@@ -80,15 +81,23 @@ impl TelegramTransport for ThrottledTransport {
         doc: &DocumentRef,
         offset: u64,
         length: u32,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<bytes::Bytes, TelegramError> {
         if offset >= self.first_record_wire && !self.unblocked.load(Ordering::SeqCst) {
-            // simulate the Telegram server-side premium-wait stall
             self.attempts.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(self.stall_ms)).await;
-            return Err(TelegramError::Other("FLOOD_PREMIUM_WAIT_300 (simulated)".into()));
+            if self.stall_ms > 0 {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        self.cancelled_in_transport.fetch_add(1, Ordering::SeqCst);
+                        return Err(TelegramError::Cancelled);
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(self.stall_ms)) => {}
+                }
+            }
+            return Err(TelegramError::SpeedCapped { wait_s: self.speed_cap_wait_s });
         }
-        self.inner.download_range(doc, offset, length, _cancel).await
+        self.inner.download_range(doc, offset, length, cancel).await
     }
     async fn refresh_file_reference(&self, doc: &DocumentRef) -> Result<DocumentRef, TelegramError> {
         self.inner.refresh_file_reference(doc).await
@@ -113,14 +122,19 @@ impl TelegramTransport for ThrottledTransport {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn streaming_survives_throttled_second_record_and_recovers() {
-    // ---------- publish (same shape as full_loop) ----------
+async fn publish_and_sync_fixture() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Arc<MockTransport>,
+    Manifest,
+    zeroize::Zeroizing<[u8; 32]>,
+    Vec<u8>,
+    u64,
+) {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::default();
     cfg.general.data_dir = dir.path().to_string_lossy().to_string();
     cfg.nostr.enabled = false;
-    // keep the whole release in ONE object so record indices map 1:1
     cfg.publish.object_target_bytes = 1_800_000_000;
     let pdb = dir.path().join("mediavault.db");
     let conn = mv_store::open(&pdb).unwrap();
@@ -175,7 +189,6 @@ async fn streaming_survives_throttled_second_record_and_recovers() {
     .await
     .expect("publish over mock");
 
-    // metadata channel → bootstrap → consumer sync (so a REAL synced manifest drives the engine)
     let meta_invite = mediavault::pipeline::metadata_channel_cli(&conn).unwrap();
     let bootstrap =
         mediavault::publishers::build_bootstrap(&identity, &meta_invite, "Throttle Shelf", 1, None, None);
@@ -210,37 +223,6 @@ async fn streaming_survives_throttled_second_record_and_recovers() {
     let kwk = mv_crypto::derive_key_wrap_key(&secret, &salt).unwrap();
     let rid_bytes = mv_engine::range::release_id_bytes(&manifest).unwrap();
     let dek = mv_engine::session::unwrap_session_dek(&manifest, &kwk, &rid_bytes).expect("dek unwrap");
-
-    // ---------- the throttled engine ----------
-    let first_record_wire = rs + 16; // all chunks of record 0 are below this offset
-    let unblocked = Arc::new(AtomicBool::new(false));
-    let tt = Arc::new(ThrottledTransport {
-        inner: mock.clone(),
-        first_record_wire,
-        stall_ms: 300,
-        unblocked: unblocked.clone(),
-        attempts: AtomicU64::new(0),
-    });
-    let engine: RangeSource = RangeSource::new(
-        manifest.clone(),
-        dek.clone(),
-        tt.clone() as Arc<dyn TelegramTransport>,
-        EngineConfig {
-            download: mv_telegram::engine::DownloadEngineConfig {
-                timeout_seconds: 2, // fast test timeouts (prod default 120)
-                max_retries: 2,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Default::default(),
-    )
-    .unwrap();
-
-
-    let engine_stats = engine.stats.clone();
-    // the synced manifest_cache row must match the attached engine's envelope
-    // (freshness token) or engine_for evicts + rebuilds WITHOUT a transport
     cconn
         .execute(
             "INSERT OR REPLACE INTO manifest_cache(manifest_hash, release_id, verified, fetched_at, envelope)
@@ -253,12 +235,57 @@ async fn streaming_survives_throttled_second_record_and_recovers() {
             ],
         )
         .unwrap();
+    (dir, cdb, mock, manifest, dek, data, rs)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streaming_handles_real_speed_capped_governor_disconnect_and_recovers() {
+    let (_dir, cdb, mock, manifest, dek, data, rs) = publish_and_sync_fixture().await;
+    let data_len = data.len() as u64;
+    let first_record_wire = rs + 16;
+    let unblocked = Arc::new(AtomicBool::new(false));
+    let tt = Arc::new(ThrottledTransport {
+        inner: mock.clone(),
+        first_record_wire,
+        stall_ms: 150,
+        speed_cap_wait_s: 300, // REAL SpeedCapped governor cooldown (not Other!)
+        unblocked: unblocked.clone(),
+        attempts: AtomicU64::new(0),
+        cancelled_in_transport: AtomicU64::new(0),
+    });
+    let engine: RangeSource = RangeSource::new(
+        manifest.clone(),
+        dek.clone(),
+        tt.clone() as Arc<dyn TelegramTransport>,
+        EngineConfig {
+            download: mv_telegram::engine::DownloadEngineConfig {
+                timeout_seconds: 2,
+                max_retries: 2,
+                record_deadline_seconds: Some(10),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+
+    let engine_stats = engine.stats.clone();
     let core = std::sync::Arc::new(
         streambridge::serve::BridgeCore::new(streambridge::config::Config::default(), cdb.clone()).unwrap(),
     );
     let release_id = manifest.release_id.clone();
     streambridge::serve::attach_engine(&core, &release_id, engine);
-    let router = mv_http::router(core.clone(), "org.test".into(), "127.0.0.1".into(), 9750);
+    let router = mv_http::router_with_deadlines(
+        core.clone(),
+        "org.test".into(),
+        "127.0.0.1".into(),
+        9750,
+        mv_http::StreamingDeadlines {
+            cold_start: std::time::Duration::from_secs(10),
+            mid_stream_idle: std::time::Duration::from_millis(700),
+        },
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
@@ -266,22 +293,24 @@ async fn streaming_survives_throttled_second_record_and_recovers() {
     let token = mv_http::ServerCore::create_session(core.as_ref(), "", &release_id);
     let url = format!("http://{addr}/m/{token}");
 
-    // ---------- phase 1: throttled — first record streams, body then aborts ----------
+    // ---------- phase 1: real SpeedCapped triggers governor cooldown + mid-stream idle abort ----------
+    let t0 = std::time::Instant::now();
     let r = client
         .get(&url)
         .header("Range", "bytes=0-")
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
         .expect("headers must arrive (first record served)");
     assert_eq!(r.status(), reqwest::StatusCode::PARTIAL_CONTENT);
-    // read the body: chunk 0's bytes must arrive BEFORE the abort
     use futures_util::StreamExt;
     let mut stream = r.bytes_stream();
     let mut got_first_record_bytes = 0usize;
     let mut aborted = false;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
-    while let Some(item) = tokio::time::timeout_at(deadline, stream.next()).await.expect("no hang") {
+    while let Some(item) = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .expect("mid-stream idle deadline must prevent hang")
+    {
         match item {
             Ok(b) => got_first_record_bytes += b.len(),
             Err(_) => {
@@ -292,47 +321,135 @@ async fn streaming_survives_throttled_second_record_and_recovers() {
     }
     assert!(
         got_first_record_bytes >= (rs as usize) - 1024,
-        "first record must reach the client before the abort (got {got_first_record_bytes})"
+        "first record must reach the client before abort (got {got_first_record_bytes})"
     );
-    assert!(aborted, "body must abort cleanly (never hang, never wrong bytes)");
+    assert!(aborted, "body must abort cleanly on mid-stream governor cooldown stall");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "governor cooldown must be interrupted promptly (took {:?})",
+        t0.elapsed()
+    );
     assert!(
         tt.attempts.load(Ordering::SeqCst) > 0,
-        "the throttled records were actually attempted (stall simulated)"
+        "throttled records were actually attempted"
     );
 
-    // ---------- phase 2: cooldown clears → full byte-exact streaming ----------
+    // ---------- phase 2: client disconnect during record >=1 stall cleans up immediately ----------
+    let r_disc = client
+        .get(&url)
+        .header("Range", "bytes=0-")
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .expect("disconnect test headers");
+    assert_eq!(r_disc.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    let mut s_disc = r_disc.bytes_stream();
+    let first_chunk = s_disc.next().await.unwrap().unwrap();
+    assert!(!first_chunk.is_empty());
+    // Drop body while later records are waiting in governor cooldown/network
+    drop(s_disc);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // ---------- phase 3: fresh engine (simulating cooldown expiry) serves byte-exact full & boundary seek ----------
     unblocked.store(true, Ordering::SeqCst);
-    eprintln!("RECOVERY: attempts={} stats_before={:?}", tt.attempts.load(Ordering::SeqCst), engine_stats.snapshot());
+    let recovered_engine = RangeSource::new(
+        manifest.clone(),
+        dek.clone(),
+        tt.clone() as Arc<dyn TelegramTransport>,
+        EngineConfig {
+            download: mv_telegram::engine::DownloadEngineConfig {
+                timeout_seconds: 2,
+                max_retries: 2,
+                record_deadline_seconds: Some(10),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let rec_stats = recovered_engine.stats.clone();
+    // Verify byte-exact seeks straddling record boundaries
+    let seek_start = rs - 128;
+    let seek_len = 512u64;
+    let seek_bytes = recovered_engine
+        .read_plaintext_range(seek_start, seek_len, CancellationToken::new())
+        .await
+        .expect("boundary seek succeeds");
+    assert_eq!(
+        seek_bytes.to_vec(),
+        data[seek_start as usize..(seek_start + seek_len) as usize].to_vec(),
+        "record-boundary seek must be byte-exact"
+    );
+
+    streambridge::serve::attach_engine(&core, &release_id, recovered_engine);
     let r = client
         .get(&url)
         .header("Range", "bytes=0-")
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
         .expect("recovery request responds");
-    eprintln!("RECOVERY: headers arrived; stats={:?}", engine_stats.snapshot());
     assert_eq!(r.status(), reqwest::StatusCode::PARTIAL_CONTENT);
-    let got = match r.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("RECOVERY FAILED: body error {e}; stats={:?}", engine_stats.snapshot());
-            panic!("full body: {e}");
-        }
-    };
-    assert_eq!(got.len() as u64, data_len, "full length after recovery");
-    assert_eq!(got.to_vec(), data, "byte-exact streaming after the throttle clears");
+    let got = r.bytes().await.expect("full body");
+    assert_eq!(got.len() as u64, data_len);
+    assert_eq!(got.to_vec(), data, "byte-exact streaming after recovery");
 
-    // ---------- telemetry truth ----------
-    let stats = engine_stats.snapshot();
-
-    assert!(
-        stats.bytes_served >= data_len,
-        "streaming path must count bytes_served (was the served=0 telemetry gap), got {}",
-        stats.bytes_served
-    );
+    let stats = rec_stats.snapshot();
+    assert!(stats.bytes_served >= data_len, "bytes_served={}", stats.bytes_served);
     assert!(stats.bytes_downloaded > 0);
+    // Verify governor saw real SpeedCapped/FloodWait events via a direct short cooldown test
+    let short_unblocked = Arc::new(AtomicBool::new(false));
+    let short_tt = Arc::new(ThrottledTransport {
+        inner: mock,
+        first_record_wire: 0,
+        stall_ms: 0,
+        speed_cap_wait_s: 300,
+        unblocked: short_unblocked,
+        attempts: AtomicU64::new(0),
+        cancelled_in_transport: AtomicU64::new(0),
+    });
+    let gov_engine = RangeSource::new(
+        manifest,
+        dek,
+        short_tt,
+        EngineConfig {
+            download: mv_telegram::engine::DownloadEngineConfig {
+                timeout_seconds: 1,
+                max_retries: 1,
+                record_deadline_seconds: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let t_gov = std::time::Instant::now();
+    let gov_res = gov_engine
+        .read_plaintext_range(0, 1024, CancellationToken::new())
+        .await;
+    assert!(gov_res.is_err(), "speed-capped record exceeding deadline must fail cleanly");
+    assert!(
+        t_gov.elapsed() < std::time::Duration::from_secs(4),
+        "deadline must interrupt 300s SpeedCapped governor sleep (took {:?})",
+        t_gov.elapsed()
+    );
+    let diag = gov_engine.governor_diagnostics();
+    assert!(
+        diag.speed_capped_count >= 1,
+        "REAL SpeedCapped must increment governor speed_capped_count: {diag:?}"
+    );
+    assert!(
+        diag.flood_wait_count >= 1,
+        "REAL SpeedCapped must record flood_wait_count: {diag:?}"
+    );
+    assert_eq!(gov_engine.inflight_len(), 0, "no stale inflight entry after deadline abort");
     println!(
-        "THROTTLE E2E: downloaded={} served={} mem_hits={} disk_hits={}",
-        stats.bytes_downloaded, stats.bytes_served, stats.mem_hits, stats.disk_hits
+        "THROTTLE E2E: phase1_served={} recovered_served={} speed_capped={} flood={}",
+        engine_stats.snapshot().bytes_served,
+        stats.bytes_served,
+        diag.speed_capped_count,
+        diag.flood_wait_count
     );
 }

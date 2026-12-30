@@ -10,4 +10,3 @@ pub mod serve;
 
 pub use config::Config;
 pub use serve::BridgeCore;
-

@@ -59,4 +59,3 @@ pub fn libsql_initialized_first() -> bool {
 pub fn sqlite_init_order_checkpoint() -> bool {
     cfg!(feature = "live-telegram")
 }
-

@@ -190,4 +190,3 @@ pub fn status(conn: &Connection) -> String {
     }
     out
 }
-

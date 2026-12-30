@@ -13,4 +13,3 @@ mv-protocol = { path = "../mv-protocol" }
 
 [dev-dependencies]
 tempfile.workspace = true
-

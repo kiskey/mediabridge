@@ -170,5 +170,46 @@ class StreamBridgeLogicTest {
         assertEquals(2, groupedFlat[0].copies.size)
         assertEquals(listOf("r1", "r2"), groupedFlat[0].copies.map { it.releaseId })
     }
-}
 
+    @Test
+    fun sortWireAndPublisherSortCoverAllEnumValues() {
+        assertEquals("title", sortWire(SbLibrarySort.TITLE))
+        assertEquals("year", sortWire(SbLibrarySort.YEAR))
+        assertEquals("quality", sortWire(SbLibrarySort.QUALITY))
+        assertEquals("size", sortWire(SbLibrarySort.SIZE))
+        assertEquals("publisher", sortWire(SbLibrarySort.PUBLISHER))
+
+        val onePub = org.mediavault.shared.SbCatalogTitle("a", "movie", "Alpha", 2020, null, 1, 1, 0, 100L, "1080p", false)
+        val threePubs = org.mediavault.shared.SbCatalogTitle("b", "movie", "Zulu", 2020, null, 3, 3, 0, 300L, "1080p", false)
+        val twoPubs = org.mediavault.shared.SbCatalogTitle("c", "movie", "Beta", 2020, null, 2, 2, 0, 200L, "1080p", false)
+        assertEquals(
+            listOf("b", "c", "a"),
+            sortCatalogTitles(listOf(onePub, threePubs, twoPubs), SbLibrarySort.PUBLISHER).map { it.titleId },
+        )
+    }
+
+    @Test
+    fun computeRetryDelayMsHonorsFloorAndAddsJitter() {
+        assertEquals(5_250L, org.mediavault.consumer.screens.computeRetryDelayMs(5L, jitterMs = 250L))
+        assertEquals(1_000L, org.mediavault.consumer.screens.computeRetryDelayMs(0L, jitterMs = -100L))
+        val sampled = org.mediavault.consumer.screens.computeRetryDelayMs(4L)
+        assertTrue(sampled >= 4_250L)
+        assertTrue(sampled < 5_250L)
+    }
+
+    @Test
+    fun groupEpisodesBySeasonAndSelectBestCopyOrderCorrectly() {
+        val copy720 = org.mediavault.consumer.screens.EpisodeCopyUi("r720", "p1", "720p", "h264", null, 500L)
+        val copy4kSdr = org.mediavault.consumer.screens.EpisodeCopyUi("r4k_sdr", "p2", "2160p", "hevc", null, 2_000L)
+        val copy4kHdr = org.mediavault.consumer.screens.EpisodeCopyUi("r4k_hdr", "p3", "2160p", "hevc", "hdr10", 1_800L)
+        val epS2E2 = org.mediavault.consumer.screens.GroupedEpisode(2, 2, "S2E2", "r720", listOf(copy720))
+        val epS1E2 = org.mediavault.consumer.screens.GroupedEpisode(1, 2, "S1E2", "r720", listOf(copy720, copy4kSdr, copy4kHdr))
+        val epS1E1 = org.mediavault.consumer.screens.GroupedEpisode(1, 1, "S1E1", "r720", listOf(copy720))
+
+        val seasons = org.mediavault.consumer.screens.groupEpisodesBySeason(listOf(epS2E2, epS1E2, epS1E1))
+        assertEquals(listOf(1, 2), seasons.map { it.first })
+        assertEquals(listOf(1, 2), seasons[0].second.map { it.episode })
+        assertEquals("r4k_hdr", org.mediavault.consumer.screens.selectBestEpisodeCopy(epS1E2.copies)?.releaseId)
+        assertNull(org.mediavault.consumer.screens.selectBestEpisodeCopy(emptyList()))
+    }
+}

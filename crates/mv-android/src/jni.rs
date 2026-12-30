@@ -1410,6 +1410,40 @@ pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeLibraryListP
     })
 }
 
+/// 30.8 audit: title-group paginated MediaVault Library query.
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeLibraryTitleGroupsPage<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    query: JString<'local>,
+    status_filter: JString<'local>,
+    skip: jlong,
+    limit: jlong,
+) -> jstring {
+    let q = to_rs(&mut env, &query);
+    let f = to_rs(&mut env, &status_filter);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
+        core.library_title_groups_page(&q, &f, skip.max(0) as usize, limit.max(1) as usize)
+    })
+}
+
+/// 30.8 audit: lazy-loaded editions for one MediaVault title group.
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeLibraryTitleEditions<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    title_id: JString<'local>,
+    status_filter: JString<'local>,
+    skip: jlong,
+    limit: jlong,
+) -> jstring {
+    let tid = to_rs(&mut env, &title_id);
+    let f = to_rs(&mut env, &status_filter);
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
+        core.library_title_editions(&tid, &f, skip.max(0) as usize, limit.max(1) as usize)
+    })
+}
+
 // ---- Follow-up2 30.3: Nostr relay topology options (both apps) ----
 
 #[no_mangle]
@@ -1471,4 +1505,3 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeNostrRelayUp
         core.nostr_relay_update(&m, enabled != 0, &root_list, &pool_list, replace_pool != 0)
     })
 }
-

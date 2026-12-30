@@ -256,4 +256,3 @@ pub fn transport_for(relays: &[String]) -> Result<std::sync::Arc<dyn crate::tran
         Err("wss:// relays require --features live-nostr".to_string())
     }
 }
-

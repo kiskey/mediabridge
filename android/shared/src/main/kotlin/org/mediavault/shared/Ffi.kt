@@ -6,6 +6,8 @@ import org.json.JSONObject
 import org.mediavault.shared.MvException
 import org.mediavault.shared.MvJobGroupSummary
 import org.mediavault.shared.MvLibraryPage
+import org.mediavault.shared.MvTitleEditionPage
+import org.mediavault.shared.MvTitleGroupPage
 import org.mediavault.shared.NostrRelayOptions
 import org.mediavault.shared.SbCatalogTitle
 import org.mediavault.shared.SbCatalogTitlePage
@@ -280,6 +282,8 @@ class MvAndroidCore(dataDir: String) {
     external fun nativeStagingClean(days: Long, dryRun: Boolean): String?
     external fun nativeLibraryList(): String?
     external fun nativeLibraryListPage(query: String, statusFilter: String, skip: Long, limit: Long): String?
+    external fun nativeLibraryTitleGroupsPage(query: String, statusFilter: String, skip: Long, limit: Long): String?
+    external fun nativeLibraryTitleEditions(titleId: String, statusFilter: String, skip: Long, limit: Long): String?
     external fun nativeReleaseShow(releaseId: String): String?
     external fun nativeCatalogStatus(): String?
     external fun nativeCatalogSnapshot(): String?
@@ -510,6 +514,28 @@ class MvAndroidCore(dataDir: String) {
         limit: Long = 100L,
     ): MvLibraryPage =
         MvLibraryPage.parse(reqStr("nativeLibraryListPage", nativeLibraryListPage(query, statusFilter, skip, limit)))
+
+    /** 30.8 audit: title-group paginated MediaVault Library query. */
+    fun libraryTitleGroupsPage(
+        query: String = "",
+        statusFilter: String = "",
+        skip: Long = 0L,
+        limit: Long = 50L,
+    ): MvTitleGroupPage =
+        MvTitleGroupPage.parse(
+            reqStr("nativeLibraryTitleGroupsPage", nativeLibraryTitleGroupsPage(query, statusFilter, skip, limit)),
+        )
+
+    /** 30.8 audit: lazy-loaded paginated editions for one title group. */
+    fun libraryTitleEditions(
+        titleId: String,
+        statusFilter: String = "",
+        skip: Long = 0L,
+        limit: Long = 50L,
+    ): MvTitleEditionPage =
+        MvTitleEditionPage.parse(
+            reqStr("nativeLibraryTitleEditions", nativeLibraryTitleEditions(titleId, statusFilter, skip, limit)),
+        )
     fun releaseShow(releaseId: String): String = reqStr("nativeReleaseShow", nativeReleaseShow(releaseId))
     fun catalogStatus(): String = reqStr("nativeCatalogStatus", nativeCatalogStatus())
     fun catalogSnapshot(): String = decodeJsonString(reqStr("nativeCatalogSnapshot", nativeCatalogSnapshot()))
@@ -816,4 +842,3 @@ class SbAndroidCore(dataDir: String) {
         }
     }
 }
-

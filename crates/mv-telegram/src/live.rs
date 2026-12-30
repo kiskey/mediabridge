@@ -1108,4 +1108,3 @@ fn first_message_id(updates: &mut tl::enums::Updates) -> Option<i64> {
     }
     None
 }
-

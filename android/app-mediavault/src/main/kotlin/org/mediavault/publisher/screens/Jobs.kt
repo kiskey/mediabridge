@@ -82,11 +82,14 @@ fun JobsScreen(core: MvAndroidCore, onOpen: (String) -> Unit) {
         state.infoLine?.let { Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { InfoBanner(it, BannerTone.Ok) } }
         state.error?.let { Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { ErrorCard(it.headline, it.detail, it.retriable, onRetry = { vm.refresh() }) } }
 
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        var expandedJobs by remember { mutableStateOf(setOf<String>()) }
+
+        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(vertical = 8.dp)) {
             items(state.groups, key = { it.releaseId }) { g ->
                 val serviceOwnsThis = runtime.activeReleaseId == g.releaseId
                 val isGroupPublished = (g.verifiedCount == g.totalCount && g.totalCount > 0) ||
                     g.releaseStatus == "active" || g.releaseStatus == "published"
+                val isActiveOrFailed = serviceOwnsThis || g.failedCount > 0 || g.uploadingCount > 0
                 val phaseLabel: String
                 val chipColor: androidx.compose.ui.graphics.Color
                 when {
@@ -103,7 +106,6 @@ fun JobsScreen(core: MvAndroidCore, onOpen: (String) -> Unit) {
                         chipColor = MvColors.StatusFail
                     }
                     g.uploadingCount > 0 -> {
-                        // P0.2: journal says uploading while service is NOT active -> interrupted/resumable
                         phaseLabel = "Interrupted — Resumable"
                         chipColor = MvColors.StatusWarn
                     }
@@ -112,29 +114,103 @@ fun JobsScreen(core: MvAndroidCore, onOpen: (String) -> Unit) {
                         chipColor = MvColors.StatusNeutral
                     }
                 }
+                val isExpanded = g.releaseId in expandedJobs
 
-                ElevatedCard(
-                    onClick = { onOpen(g.releaseId) },
-                    modifier = Modifier.fillMaxWidth().testTag("job_group_${g.releaseId}"),
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .testTag("job_group_${g.releaseId}"),
                 ) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(g.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                            StatusChip(phaseLabel, chipColor)
-                        }
-                        Text(
-                            "${g.verifiedCount} of ${g.totalCount} copy object(s) verified",
-                            style = tabularBodySmall(),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (serviceOwnsThis && runtime.bytesTotal > 0L) {
-                            DeterminateProgress(
-                                done = runtime.bytesDone,
-                                total = runtime.bytesTotal,
-                                label = "${formatBytes(runtime.bytesDone)} / ${formatBytes(runtime.bytesTotal)}",
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(g.title, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                formatJobReplicaSummary(g),
+                                style = tabularBodySmall(),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            if (!g.lastError.isNullOrBlank()) {
+                                Text(
+                                    g.lastError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            if (serviceOwnsThis && runtime.bytesTotal > 0L) {
+                                DeterminateProgress(
+                                    done = runtime.bytesDone,
+                                    total = runtime.bytesTotal,
+                                    label = "${formatBytes(runtime.bytesDone)} / ${formatBytes(runtime.bytesTotal)}",
+                                )
+                            } else if (g.totalCount > 0 && !isGroupPublished) {
+                                DeterminateProgress(
+                                    done = g.verifiedCount.toLong(),
+                                    total = g.totalCount.toLong(),
+                                    label = "${g.verifiedCount}/${g.totalCount} replica uploads",
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Column(horizontalAlignment = Alignment.End) {
+                            StatusChip(phaseLabel, chipColor)
+                            Row {
+                                if (isActiveOrFailed) {
+                                    TextButton(
+                                        onClick = {
+                                            expandedJobs = if (isExpanded) {
+                                                expandedJobs - g.releaseId
+                                            } else {
+                                                expandedJobs + g.releaseId
+                                            }
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) { Text(if (isExpanded) "Less" else "Diag") }
+                                }
+                                TextButton(
+                                    onClick = { onOpen(g.releaseId) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) { Text("Open") }
+                            }
                         }
                     }
+                    if (isExpanded && isActiveOrFailed) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        ) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    "replica uploads: ${g.verifiedCount} verified, ${g.uploadingCount} active, ${g.failedCount} failed, ${g.pendingCount} pending (${g.totalCount} total)",
+                                    style = tabularLabelSmall(),
+                                )
+                                if (g.distinctObjectCount > 0) {
+                                    Text(
+                                        "media objects: ${g.verifiedObjectCount} of ${g.distinctObjectCount} fully verified",
+                                        style = tabularLabelSmall(),
+                                    )
+                                }
+                                g.updatedAt?.let {
+                                    Text("last update: $it", style = tabularLabelSmall(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Text(
+                                    "release_id: ${g.releaseId}",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider()
                 }
             }
             if (!state.loading && state.groups.isEmpty()) {
@@ -470,18 +546,19 @@ fun JobDetailScreen(
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("job_cancel_retry_button"),
                         onClick = {
                             scope.launch(Dispatchers.IO) {
-                                // audit §3.6: a FAILED reset is a hard stop — never
+                                // audit §3.6 / §5.5: a FAILED reset is a hard stop — never
                                 // start the service with unchanged failed/paused rows.
-                                val reset = runCatching { ffi { core.jobRetry(releaseId) } }
-                                if (reset.isFailure) {
-                                    withContext(Dispatchers.Main) {
-                                        error = (reset.exceptionOrNull() as? MvException) ?: MvException(
-                                            """{"domain":"mv","code":"E_RETRY","kind":"runtime","detail":"Resetting the failed objects failed — the service was NOT started.","retriable":true}"""
-                                        )
-                                    }
-                                    return@launch
-                                }
-                                triggerServiceStart()
+                                executeJobRetryAndStart(
+                                    reset = { ffi { core.jobRetry(releaseId) } },
+                                    onStart = { triggerServiceStart() },
+                                    onError = { cause ->
+                                        scope.launch(Dispatchers.Main) {
+                                            error = (cause as? MvException) ?: MvException(
+                                                """{"domain":"mv","code":"E_RETRY","kind":"runtime","detail":"Resetting the failed objects failed — the service was NOT started.","retriable":true}"""
+                                            )
+                                        }
+                                    },
+                                )
                             }
                         },
                     ) { Text("Reset & retry") }
@@ -508,4 +585,3 @@ fun JobDetailScreen(
         )
     }
 }
-

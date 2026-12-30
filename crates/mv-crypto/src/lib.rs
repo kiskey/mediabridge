@@ -361,4 +361,3 @@ mod kat {
         assert_eq!(&*dek, &hx(&f["dek_wrap"]["dek_hex"])[..]);
     }
 }
-

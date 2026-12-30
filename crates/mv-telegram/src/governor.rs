@@ -17,6 +17,25 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+/// Typed outcome when waiting for governor admission cannot complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GovernorWaitError {
+    #[error("cancelled while waiting for telegram governor")]
+    Cancelled,
+    #[error("deadline exceeded while waiting for telegram governor")]
+    DeadlineExceeded,
+}
+
+impl From<GovernorWaitError> for crate::error::TelegramError {
+    fn from(err: GovernorWaitError) -> Self {
+        match err {
+            GovernorWaitError::Cancelled => crate::error::TelegramError::Cancelled,
+            GovernorWaitError::DeadlineExceeded => crate::error::TelegramError::DeadlineExceeded,
+        }
+    }
+}
 
 /// Default global in-flight upload part budget (review §2B: the 4–8 figure is
 /// per-file tuning; the account-wide budget must dominate it).
@@ -118,22 +137,75 @@ impl TelegramGovernor {
     /// Wait (async) until the class is allowed to proceed. Call before every
     /// network call of that class.
     pub async fn acquire(&self, key: GovernorKey) {
+        let never = CancellationToken::new();
+        let _ = self.acquire_cancellable(key, &never, None).await;
+    }
+
+    /// Wait (async) until the class is allowed to proceed, interrupting
+    /// immediately when `cancel` fires or `deadline` expires.
+    pub async fn acquire_cancellable(
+        &self,
+        key: GovernorKey,
+        cancel: &CancellationToken,
+        deadline: Option<Instant>,
+    ) -> Result<(), GovernorWaitError> {
         loop {
-            let st = self.state(key);
+            if cancel.is_cancelled() {
+                return Err(GovernorWaitError::Cancelled);
+            }
             let now = Instant::now();
+            if let Some(dl) = deadline {
+                if now >= dl {
+                    return Err(GovernorWaitError::DeadlineExceeded);
+                }
+            }
+            let st = self.state(key);
             if let Some(until) = st.cooldown_until {
                 if until > now {
-                    tokio::time::sleep(until - now).await;
-                    continue;
+                    let sleep_until = match deadline {
+                        Some(dl) if dl < until => dl,
+                        _ => until,
+                    };
+                    let dur = sleep_until.saturating_duration_since(now);
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(GovernorWaitError::Cancelled);
+                        }
+                        _ = tokio::time::sleep(dur) => {
+                            if let Some(dl) = deadline {
+                                if Instant::now() >= dl {
+                                    return Err(GovernorWaitError::DeadlineExceeded);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
             }
             if let Some(until) = st.halved_until {
                 if until > now {
                     // halved rate: small pacing delay (reactive smoothing)
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let pace = Duration::from_millis(20);
+                    let sleep_dur = match deadline {
+                        Some(dl) => pace.min(dl.saturating_duration_since(now)),
+                        None => pace,
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(GovernorWaitError::Cancelled);
+                        }
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                    }
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            return Err(GovernorWaitError::DeadlineExceeded);
+                        }
+                    }
                 }
             }
-            return;
+            return Ok(());
         }
     }
 
@@ -237,5 +309,42 @@ mod tests {
             .await
             .expect("other channel unaffected by one channel's budget");
     }
-}
 
+    #[tokio::test]
+    async fn acquire_cancellable_interrupts_cooldown_immediately() {
+        let g = TelegramGovernor::new();
+        let k = GovernorKey { dc: 0, class: MethodClass::GetFileRead };
+        g.on_speed_capped(k, 300); // long cooldown that must NOT be waited out
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+        let t0 = Instant::now();
+        let res = g.acquire_cancellable(k, &cancel, None).await;
+        assert_eq!(res, Err(GovernorWaitError::Cancelled));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "cancel must interrupt cooldown sleep promptly (took {:?})",
+            t0.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_cancellable_respects_absolute_deadline() {
+        let g = TelegramGovernor::new();
+        let k = GovernorKey { dc: 0, class: MethodClass::GetFileRead };
+        g.on_flood_wait(k, 300);
+        let cancel = CancellationToken::new();
+        let dl = Instant::now() + Duration::from_millis(60);
+        let t0 = Instant::now();
+        let res = g.acquire_cancellable(k, &cancel, Some(dl)).await;
+        assert_eq!(res, Err(GovernorWaitError::DeadlineExceeded));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "deadline must abort cooldown sleep promptly (took {:?})",
+            t0.elapsed()
+        );
+    }
+}
