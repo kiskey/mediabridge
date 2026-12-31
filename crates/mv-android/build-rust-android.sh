@@ -1,3 +1,4 @@
+
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -33,7 +34,7 @@ cargo ndk \
     -t arm64-v8a \
     -t armeabi-v7a \
     -t x86_64 \
-    build --release --features "${FEATURES}"
+    build --profile android-release --features "${FEATURES}"
 
 for abi in arm64-v8a armeabi-v7a x86_64; do
     src="${OUT_MV}/${abi}/libmv_android.so"

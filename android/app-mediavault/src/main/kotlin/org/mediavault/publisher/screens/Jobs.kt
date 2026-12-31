@@ -60,12 +60,13 @@ fun JobsScreen(core: MvAndroidCore, onOpen: (String) -> Unit) {
                 modifier = Modifier.heightIn(min = 48.dp).testTag("jobs_refresh_button"),
             ) { Text("Refresh") }
         }
+        val context = LocalContext.current
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedButton(
-                onClick = { vm.retryAllPending() },
+                onClick = { vm.retryAllPending(context) },
                 modifier = Modifier.heightIn(min = 48.dp).testTag("jobs_retry_all_button"),
             ) { Text("Retry paused") }
             OutlinedButton(

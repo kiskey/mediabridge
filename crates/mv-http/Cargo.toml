@@ -1,3 +1,4 @@
+
 [package]
 name = "mv-http"
 version.workspace = true
@@ -7,6 +8,7 @@ edition.workspace = true
 mv-protocol = { path = "../mv-protocol" }
 mv-crypto = { path = "../mv-crypto" }
 mv-engine = { path = "../mv-engine" }
+mv-telegram = { path = "../mv-telegram" }
 mv-store = { path = "../mv-store" }
 tokio.workspace = true
 tokio-util.workspace = true

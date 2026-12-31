@@ -465,8 +465,9 @@ fun LibraryScreen(
                                                                             scope.launch(Dispatchers.IO) {
                                                                                 try {
                                                                                     if (ed.status != "staged") ffi { core.jobRetry(rid) }
+                                                                                    org.mediavault.publisher.PublishService.startPublish(context, rid)
                                                                                     withContext(Dispatchers.Main) {
-                                                                                        actionMessage = if (ed.status == "staged") "Opening publish job…" else "Queued retry for edition"
+                                                                                        actionMessage = if (ed.status == "staged") "Starting publish…" else "Retrying edition…"
                                                                                         onOpenJob(rid)
                                                                                     }
                                                                                 } catch (e: MvException) {

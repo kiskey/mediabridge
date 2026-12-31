@@ -1,3 +1,4 @@
+
 //! streambridge configuration (SRD Appendix A.2). Unknown keys rejected.
 /// Authoritative default config (SRD Appendix A) — shared by the CLI
 /// `init` and the mv-android FFI crate (D10: config.rs defaults rule).
@@ -432,11 +433,20 @@ impl Config {
         if self.playback.target_buffer_bytes > 67_108_864 {
             return Err(format!("playback.target_buffer_bytes cap is 67108864, got {}", self.playback.target_buffer_bytes));
         }
+        if self.download.timeout_seconds == 0 {
+            return Err("download.timeout_seconds must be > 0".into());
+        }
+        if self.playback.session_idle_timeout_seconds == 0 {
+            return Err("playback.session_idle_timeout_seconds must be > 0".into());
+        }
         if self.cache.allow_plaintext {
-            tracing::warn!("cache.allow_plaintext = true — plaintext media cache ENABLED (opt-in, warning per SRD §14.7)");
+            return Err("cache.allow_plaintext = true is not supported in this build".into());
         }
         if self.network.lan && self.network.lan_token.is_empty() {
             return Err("network.lan = true requires network.lan_token (SRD §16.3)".into());
+        }
+        if self.network.bind_ipv6 && !self.network.bind.contains(':') {
+            return Err("network.bind_ipv6 = true requires an IPv6 address in network.bind".into());
         }
         // v3.6 SB-105: overlap window bounds how much history a reconnect
         // re-requests; keep it sane (1 h cap).
@@ -468,6 +478,13 @@ mod tests {
     #[test]
     fn lan_requires_token() {
         let text = "[network]\nlan = true\n";
+        let c: Config = toml::from_str(text).unwrap();
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn unsupported_allow_plaintext_rejected() {
+        let text = "[cache]\nallow_plaintext = true\n";
         let c: Config = toml::from_str(text).unwrap();
         assert!(c.validate().is_err());
     }

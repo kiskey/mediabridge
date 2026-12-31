@@ -33,6 +33,8 @@ pub struct MediaVaultCore {
     transport: Mutex<Option<Arc<mv_telegram::LiveTransport>>>,
     #[cfg(feature = "live-telegram")]
     transport_connect_lock: Mutex<()>,
+    #[cfg(feature = "live-telegram")]
+    last_connect_fail: Mutex<Option<std::time::Instant>>,
     cancel_tokens: Mutex<HashMap<String, CancellationToken>>,
     /// Follow-up2 audit P1.2: serializes ALL settings/config mutations so two
     /// concurrent saves can never interleave read→write sequences.
@@ -62,6 +64,32 @@ pub(crate) fn load_identity(data_dir: &Path) -> anyhow::Result<PublisherIdentity
     PublisherIdentity::restore(&blob, &key).map_err(|e| anyhow::anyhow!("identity restore: {e}"))
 }
 
+fn write_atomic_0600(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|s| s.to_str()).unwrap_or("dat")
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn save_identity(data_dir: &Path, id: &PublisherIdentity) -> anyhow::Result<()> {
     let key_path = identity_key_path(data_dir);
     let key = if key_path.exists() {
@@ -71,18 +99,12 @@ pub(crate) fn save_identity(data_dir: &Path, id: &PublisherIdentity) -> anyhow::
         let mut kb = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut kb);
         let k: String = kb.iter().map(|b| format!("{b:02x}")).collect();
-        std::fs::write(&key_path, &k)?;
+        write_atomic_0600(&key_path, k.as_bytes())?;
         k
     };
     let blob = id.backup(&key)?;
     let p = data_dir.join("identity.backup");
-    std::fs::write(&p, blob)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
-    }
+    write_atomic_0600(&p, &blob)?;
     Ok(())
 }
 
@@ -310,7 +332,8 @@ impl MediaVaultCore {
             let session_path = data_dir.join(&session_file);
             if let Ok(cfg) = load_cfg(&data_dir) {
                 if cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty() {
-                    let lc = mv_telegram::LiveConfig {
+                    let api_id_i32 = i32::try_from(cfg.telegram.api_id).ok().filter(|v| *v > 0);
+                    let lc = api_id_i32.map(|api_id| mv_telegram::LiveConfig {
                         // 3.9 (audit §4.1 completed): the transport OWNS the
                         // account governor — every RPC it issues (playback
                         // chunks, discovery metadata scans, sync document
@@ -322,10 +345,11 @@ impl MediaVaultCore {
                             // carry the documented account-wide budgets.
                             mv_telegram::TelegramGovernor::default(),
                         )),
-                        api_id: cfg.telegram.api_id as i32,
+                        api_id,
                         api_hash: cfg.telegram.api_hash.clone(),
                         session_path: session_path.clone(),
-                    };
+                    });
+                    if let Some(lc) = lc {
                     let mut t = mv_telegram::LiveTransport::new(lc);
                     // 30.5: bounded connect (same rationale as transport()).
                     let connect_res = rt.block_on(async {
@@ -348,6 +372,15 @@ impl MediaVaultCore {
                             });
                             None
                         }
+                    }
+                    } else {
+                        let _ = rt.block_on(async {
+                            if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
+                                crate::mark_libsql_initialized_first();
+                                drop(sess);
+                            }
+                        });
+                        None
                     }
                 } else {
                     let _ = rt.block_on(async {
@@ -380,6 +413,8 @@ impl MediaVaultCore {
             transport: Mutex::new(pre_transport),
             #[cfg(feature = "live-telegram")]
             transport_connect_lock: Mutex::new(()),
+            #[cfg(feature = "live-telegram")]
+            last_connect_fail: Mutex::new(None),
             cancel_tokens: Mutex::new(HashMap::new()),
             settings_mutex: Mutex::new(()),
         })
@@ -460,6 +495,15 @@ impl MediaVaultCore {
         Ok((identity_info(&id), b64))
     }
 
+    /// A8: read a stored signed rotation statement from `identity.backup`.
+    pub fn identity_rotation_statement(&self, index: usize) -> FfiResult<String> {
+        let id = load_identity(&self.data_dir)?;
+        let entry = id.key_history.get(index).ok_or_else(|| {
+            FfiError::usage("E_INDEX", format!("no rotation statement at index {index}"))
+        })?;
+        Ok(entry.signed_statement.clone())
+    }
+
     /// Argon2id backup envelope bytes (caller saves via SAF as
     /// `identity-backup.json`). Restores with `identity_restore`.
     pub fn identity_backup(&self, passphrase: &str) -> FfiResult<Vec<u8>> {
@@ -473,9 +517,21 @@ impl MediaVaultCore {
 
     /// Restore from a passphrase backup envelope (works on an empty data dir
     /// — §C.1 MV-S3 state deps). Wrong passphrase → AUTH_FAILED.
-    pub fn identity_restore(&self, bytes: &[u8], passphrase: &str) -> FfiResult<IdentityInfo> {
+    /// A6: refuses to overwrite an existing identity unless `confirm_overwrite` is true.
+    pub fn identity_restore(
+        &self,
+        bytes: &[u8],
+        passphrase: &str,
+        confirm_overwrite: bool,
+    ) -> FfiResult<IdentityInfo> {
         if passphrase.is_empty() {
             return Err(FfiError::usage("E_PASSPHRASE", "passphrase must not be empty"));
+        }
+        if self.identity_exists() && !confirm_overwrite {
+            return Err(FfiError::usage(
+                "E_EXISTS",
+                "An identity already exists on this device. Export a backup first and confirm overwrite.",
+            ));
         }
         let id = PublisherIdentity::restore(bytes, passphrase).map_err(|_| {
             FfiError::verification("AUTH_FAILED", "Authentication failed (wrong passphrase?)")
@@ -490,8 +546,26 @@ impl MediaVaultCore {
     /// mutex across async connect (B-6).
     #[cfg(feature = "live-telegram")]
     fn transport(&self) -> FfiResult<Arc<mv_telegram::LiveTransport>> {
+        self.transport_with_timeout(std::time::Duration::from_secs(30))
+    }
+
+    #[cfg(feature = "live-telegram")]
+    fn transport_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> FfiResult<Arc<mv_telegram::LiveTransport>> {
         if let Some(t) = self.transport.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(t.clone());
+        }
+        // A10: back off 60s after a connect failure so offline status probes fail fast.
+        if let Some(last) = *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) {
+            if last.elapsed() < std::time::Duration::from_secs(60) {
+                return Err(FfiError::network(
+                    "E_CONNECT_BACKOFF",
+                    "Telegram unreachable recently — backing off before retrying",
+                    true,
+                ));
+            }
         }
         let _connect_guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = self.transport.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -504,34 +578,35 @@ impl MediaVaultCore {
                 "telegram not configured: set api_id/api_hash first",
             ));
         }
+        let api_id = i32::try_from(cfg.telegram.api_id)
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| FfiError::config("E_CONFIG", "telegram.api_id must be in 1..=2147483647"))?;
         let lc = mv_telegram::LiveConfig {
-                        // 3.9 (audit §4.1 completed): the transport OWNS the
-            // account governor — every RPC it issues (playback
-            // chunks, discovery metadata scans, sync document
-            // downloads) is admitted and cooldown-tracked here.
-            governor: Some(std::sync::Arc::new(
-                // MediaVault is the PUBLISHER app — its Config has no
-                // read-tuning section (that belongs to StreamBridge's
-                // [download]). The governor defaults carry the documented
-                // account-wide budgets.
-                mv_telegram::TelegramGovernor::default(),
-            )),
-            api_id: cfg.telegram.api_id as i32,
+            governor: Some(std::sync::Arc::new(mv_telegram::TelegramGovernor::default())),
+            api_id,
             api_hash: cfg.telegram.api_hash.clone(),
             session_path: self.data_dir.join(&cfg.telegram.session_file),
         };
         let mut t = mv_telegram::LiveTransport::new(lc);
-        // 30.5: bounded transport connect — an unreachable Telegram host must
-        // fail fast with a clear code instead of hanging serve-start / URL
-        // minting for minutes inside block_on.
-        match self.rt.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(30), t.connect()).await
-        }) {
-            Ok(res) => res.map_err(FfiError::from)?,
+        match self.rt.block_on(async { tokio::time::timeout(timeout, t.connect()).await }) {
+            Ok(Ok(())) => {
+                *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            Ok(Err(e)) => {
+                *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::time::Instant::now());
+                return Err(FfiError::from(e));
+            }
             Err(_) => {
+                *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::time::Instant::now());
                 return Err(FfiError::runtime(
                     "E_CONNECT_TIMEOUT",
-                    "Telegram connect timed out (30s) — check network and try again",
+                    format!(
+                        "Telegram connect timed out ({}s) — check network and try again",
+                        timeout.as_secs()
+                    ),
                 ));
             }
         };
@@ -556,11 +631,7 @@ impl MediaVaultCore {
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
         self.save_config_locked(&txt)?;
-        #[cfg(feature = "live-telegram")]
-        {
-            let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
-            *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
+        self.invalidate_transport();
         Ok(())
     }
 
@@ -568,11 +639,14 @@ impl MediaVaultCore {
         let cfg = self.cfg()?;
         let configured = cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty();
         // D9: status MUST call is_authorized (not just config presence).
+        // A10: bounded probe timeout (8s) so offline checks do not hang 30s.
         #[cfg(feature = "live-telegram")]
-        let authorized = match self.transport() {
-            Ok(t) => match self.rt.block_on(t.is_authorized()) {
-                Ok(auth) => auth,
-                Err(_) => {
+        let authorized = match self.transport_with_timeout(std::time::Duration::from_secs(8)) {
+            Ok(t) => match self.rt.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(8), t.is_authorized()).await
+            }) {
+                Ok(Ok(auth)) => auth,
+                _ => {
                     *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     false
                 }
@@ -643,6 +717,7 @@ impl MediaVaultCore {
         #[cfg(feature = "live-telegram")]
         {
             let taken = self.transport.lock().unwrap_or_else(|e| e.into_inner()).take();
+            *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if let Some(t) = taken {
                 self.rt.block_on(t.logout()).map_err(FfiError::from)?;
             }
@@ -748,6 +823,7 @@ impl MediaVaultCore {
     pub(crate) fn invalidate_transport(&self) {
         let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
         *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     #[cfg(not(feature = "live-telegram"))]
@@ -1315,21 +1391,50 @@ impl MediaVaultCore {
     ) -> FfiResult<(String, u64, String)> {
         let inbox = self.data_dir.join("inbox");
         std::fs::create_dir_all(&inbox)?;
-        let safe_name: String = name
+        let sanitized: String = name
             .chars()
             .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == ' ' {
+                if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' || c == ' ' {
                     c
                 } else {
                     '_'
                 }
             })
             .collect();
-        let dest = inbox.join(&safe_name);
+        // P2-1/A9: cap UTF-8 byte length preserving extension when possible,
+        // and place each copy inside a unique subdirectory to avoid collisions.
+        let mut safe_name = sanitized;
+        if safe_name.len() > 120 {
+            let ext = Path::new(&safe_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| e.len() <= 16)
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
+            let keep = 120usize.saturating_sub(ext.len());
+            let mut end = keep.min(safe_name.len());
+            while end > 0 && !safe_name.is_char_boundary(end) {
+                end -= 1;
+            }
+            safe_name = format!("{}{}", &safe_name[..end], ext);
+        }
+        if safe_name.trim().is_empty() {
+            safe_name = "upload.bin".to_string();
+        }
+        let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let item_dir = inbox.join(format!("{}-{nanos}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&item_dir)?;
+        let dest = item_dir.join(&safe_name);
         let mut out = std::fs::File::create(&dest)?;
         let mut written: u64 = 0;
         let mut buf = vec![0u8; 64 * 1024];
+        use sha2::{Digest, Sha256};
         use std::io::Write;
+        let mut hasher = Sha256::new();
         loop {
             let n = read.read(&mut buf)?;
             if n == 0 {
@@ -1339,16 +1444,18 @@ impl MediaVaultCore {
             if let Some(cap) = max_bytes {
                 if written > cap {
                     let _ = std::fs::remove_file(&dest);
+                    let _ = std::fs::remove_dir(&item_dir);
                     return Err(FfiError::usage(
                         "E_TOO_LARGE",
                         format!("file exceeds the {cap} byte ingest cap"),
                     ));
                 }
             }
+            hasher.update(&buf[..n]);
             out.write_all(&buf[..n])?;
         }
         out.flush()?;
-        let (_size, hash) = map_anyhow(mediavault::pipeline::file_sha256(&dest))?;
+        let hash = hasher.finalize();
         Ok((dest.to_string_lossy().into_owned(), written, hex::encode(hash)))
     }
 
@@ -1399,6 +1506,17 @@ impl MediaVaultCore {
             reviewed_ai.as_ref(),
         ))?;
         drop(meta_guard);
+        // A9/P2-2: remove staged SAF inbox copy on success.
+        let src_path = Path::new(source_path);
+        let inbox_root = self.data_dir.join("inbox");
+        if src_path.starts_with(&inbox_root) {
+            let _ = std::fs::remove_file(src_path);
+            if let Some(parent) = src_path.parent() {
+                if parent != inbox_root.as_path() && parent.starts_with(&inbox_root) {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+        }
         Ok(StagedJobDto {
             release_id: job.release_id,
             source_path: job.source_path,
@@ -1422,7 +1540,10 @@ impl MediaVaultCore {
         let conn = self.conn()?;
         let t: Arc<dyn mv_telegram::TelegramTransport> = self.transport()?;
         let cancel = CancellationToken::new();
-        let token_key = release_id.unwrap_or("*").to_string();
+        let token_key = match release_id {
+            Some(rid) => rid.to_string(),
+            None => format!("*:{}", META_TMP_SEQ.fetch_add(1, Ordering::Relaxed)),
+        };
         self.cancel_tokens.lock().unwrap_or_else(|e| e.into_inner()).insert(token_key.clone(), cancel.clone());
         let db_path = self.data_dir.join("mediavault.db");
         let manifests = self.rt.block_on(pipeline::publish_staged(
@@ -1438,24 +1559,35 @@ impl MediaVaultCore {
         let mut tokens = self.cancel_tokens.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tok) = tokens.remove(release_id) {
             tok.cancel();
-        } else if let Some(tok) = tokens.remove("*") {
-            tok.cancel();
+        } else {
+            let wildcard_keys: Vec<String> = tokens
+                .keys()
+                .filter(|k| k.as_str() == "*" || k.starts_with("*:"))
+                .cloned()
+                .collect();
+            for k in wildcard_keys {
+                if let Some(tok) = tokens.remove(&k) {
+                    tok.cancel();
+                }
+            }
         }
         Ok(())
     }
 
     /// A11: job_retry — resets journal rows for a release (or all failed/paused if empty).
+    /// U2: also clears `file_id` and `uploaded_doc` so stale Telegram upload sessions are discarded.
     pub fn job_retry(&self, release_id: &str) -> FfiResult<()> {
         let conn = self.conn()?;
         if release_id.trim().is_empty() {
             conn.execute(
-                "UPDATE upload_job SET state='pending', error=NULL WHERE state IN ('failed','error','paused')",
+                "UPDATE upload_job SET state='pending', error=NULL, file_id=NULL, next_part=0, part_acks=NULL, uploaded_doc=NULL \
+                 WHERE state IN ('failed','error','paused')",
                 [],
             )?;
         } else {
             let prefix = format!("{release_id}_ob_%");
             conn.execute(
-                "UPDATE upload_job SET state='pending', error=NULL, next_part=0, part_acks=NULL \
+                "UPDATE upload_job SET state='pending', error=NULL, file_id=NULL, next_part=0, part_acks=NULL, uploaded_doc=NULL \
                  WHERE release_id=?1 OR object_id LIKE ?2",
                 rusqlite::params![release_id, prefix],
             )?;
@@ -1712,7 +1844,7 @@ impl MediaVaultCore {
 
         let running = {
             let tokens = self.cancel_tokens.lock().unwrap_or_else(|e| e.into_inner());
-            tokens.contains_key(release_id) || tokens.contains_key("*")
+            tokens.keys().any(|k| k == release_id || k == "*" || k.starts_with("*:"))
         };
 
         if rel_status == "active" || rel_status == "published" {

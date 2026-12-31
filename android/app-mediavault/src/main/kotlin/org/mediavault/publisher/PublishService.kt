@@ -10,8 +10,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -222,6 +224,21 @@ object PublishCoordinator {
         return next
     }
 
+    internal fun removeQueued(releaseId: String) {
+        _state.update { st ->
+            st.copy(queuedReleaseIds = st.queuedReleaseIds.filterNot { it == releaseId })
+        }
+    }
+
+    internal fun reset(active: String? = null, queued: List<String> = emptyList()) {
+        _state.update { st ->
+            st.copy(
+                activeReleaseId = active,
+                queuedReleaseIds = queued,
+            )
+        }
+    }
+
     fun clearBanner() {
         _state.update {
             it.copy(
@@ -242,10 +259,42 @@ class PublishService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeUploadJob: Job? = null
     private var currentReleaseId: String? = null
+    @Volatile
+    private var latestStartId: Int = 0
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private fun acquireLocks() {
+        runCatching {
+            if (wakeLock == null) {
+                val pm = getSystemService(PowerManager::class.java)
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MediaVault::Publish")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld != true) wakeLock?.acquire(6 * 60 * 60 * 1000L)
+        }
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(WifiManager::class.java)
+                @Suppress("DEPRECATION")
+                wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "MediaVault::PublishWifi")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld != true) wifiLock?.acquire()
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         ensureChannel(this)
         val action = intent?.action ?: ACTION_RECONCILE
         val releaseId = intent?.getStringExtra(EXTRA_RELEASE)?.takeIf { it.isNotBlank() }
@@ -253,58 +302,68 @@ class PublishService : Service() {
         when (action) {
             ACTION_START -> {
                 val rid = releaseId ?: run {
-                    stopSelf(startId)
+                    stopSelfResult(latestStartId)
                     return START_NOT_STICKY
                 }
                 val notif = buildNotification(this, rid, "Preparing encrypted upload…", -1L, -1L, ongoing = true)
                 if (!runCatching { startForeground(NOTIFICATION_ID, notif) }.isSuccess) {
-                    stopSelf(startId)
+                    stopSelfResult(latestStartId)
                     return START_NOT_STICKY
                 }
+                acquireLocks()
                 if (activeUploadJob?.isActive == true) {
                     if (currentReleaseId != rid) {
                         PublishCoordinator.onQueued(rid)
                     }
                     return START_NOT_STICKY
                 }
-                launchUpload(rid, startId)
+                launchUpload(rid)
             }
 
             ACTION_CANCEL -> {
                 val target = releaseId ?: currentReleaseId ?: PublishCoordinator.state.value.activeReleaseId
-                serviceScope.launch {
-                    val core = (application as MvApp).awaitCore()
-                    if (core != null && !target.isNullOrBlank()) {
-                        runCatching { ffi { core.jobCancel(target) } }
-                        val snap = runCatching { JSONObject(ffi { core.jobShow(target) }) }.getOrNull()
-                        PublishCoordinator.onCancelled(target, snap)
+                // P1-7: cancelling a queued job must never cancel the active coroutine.
+                if (target != null && target != currentReleaseId) {
+                    PublishCoordinator.removeQueued(target)
+                    return START_NOT_STICKY
+                }
+                if (!target.isNullOrBlank()) {
+                    // Signal native cancellation only; the active upload's finally
+                    // block will either start the next queued job or stop the service.
+                    serviceScope.launch {
+                        val core = (application as MvApp).awaitCore()
+                        if (core != null) {
+                            runCatching { ffi { core.jobCancel(target) } }
+                            val snap = runCatching { JSONObject(ffi { core.jobShow(target) }) }.getOrNull()
+                            PublishCoordinator.onCancelled(target, snap)
+                        }
                     }
-                    activeUploadJob?.cancel()
-                    stopForegroundCompat()
-                    stopSelf(startId)
                 }
             }
 
             ACTION_STOP_IF_IDLE -> {
                 if (activeUploadJob?.isActive != true) {
+                    releaseLocks()
                     stopForegroundCompat()
-                    stopSelf(startId)
+                    stopSelfResult(latestStartId)
                 }
             }
 
             else -> {
                 // Reconcile state with core if started cleanly without action
                 if (activeUploadJob?.isActive != true) {
+                    releaseLocks()
                     stopForegroundCompat()
-                    stopSelf(startId)
+                    stopSelfResult(latestStartId)
                 }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun launchUpload(rid: String, startId: Int) {
+    private fun launchUpload(rid: String) {
         currentReleaseId = rid
+        acquireLocks()
         PublishCoordinator.onStarting(rid)
         activeUploadJob = serviceScope.launch {
             val core = (application as MvApp).awaitCore()
@@ -314,8 +373,9 @@ class PublishService : Service() {
                         """{"domain":"mv","code":"E_INIT","kind":"runtime","detail":"Core engine not ready for publish.","retriable":true}"""
                     )
                 )
+                releaseLocks()
                 stopForegroundCompat()
-                stopSelf(startId)
+                stopSelfResult(latestStartId)
                 return@launch
             }
 
@@ -356,19 +416,27 @@ class PublishService : Service() {
             } catch (e: MvException) {
                 poller.cancel()
                 val latest = runCatching { JSONObject(ffi { core.jobShow(rid) }) }.getOrNull()
-                if (e.code == "CANCELLED" || PublishCoordinator.state.value.phase == PublishPhase.CANCELLED) {
-                    PublishCoordinator.onCancelled(rid, latest)
+                val phase = PublishCoordinator.state.value.phase
+                if (e.code == "CANCELLED" ||
+                    e.detail == "cancelled" ||
+                    phase == PublishPhase.CANCELLED ||
+                    phase == PublishPhase.PAUSED_TIMEOUT
+                ) {
+                    if (phase != PublishPhase.PAUSED_TIMEOUT) {
+                        PublishCoordinator.onCancelled(rid, latest)
+                    }
                 } else {
                     PublishCoordinator.onError(e)
                 }
             } finally {
                 val nextRid = PublishCoordinator.popNextQueued()
                 if (nextRid != null && PublishCoordinator.state.value.phase != PublishPhase.PAUSED_TIMEOUT) {
-                    launchUpload(nextRid, startId)
+                    launchUpload(nextRid)
                 } else {
                     currentReleaseId = null
+                    releaseLocks()
                     stopForegroundCompat()
-                    stopSelf(startId)
+                    stopSelfResult(latestStartId)
                 }
             }
         }
@@ -377,21 +445,15 @@ class PublishService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         val rid = currentReleaseId
         PublishCoordinator.onTimeout(rid)
+        PublishCoordinator.reset(active = null, queued = emptyList())
         activeUploadJob?.cancel()
         if (!rid.isNullOrBlank()) {
-            // Review 3.0 §11.1: the native cancellation request must REACH the
-            // Rust core and the durable journal before service teardown. The
-            // previous best-effort coroutine could be cancelled by onDestroy()
-            // before it ever ran. Block briefly here (onTimeout runs on a
-            // binder thread, not the main thread) so the cancellation is
-            // guaranteed to have been delivered before stopSelf().
-            val delivered = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-                val core = (application as MvApp).awaitCore() ?: (application as MvApp).core
-                if (core == null) {
-                    false
-                } else {
-                    runCatching { ffi { core.jobCancel(rid) } }.isSuccess
-                }
+            // P1-7: onTimeout runs on the main thread; signal cancellation directly without runBlocking.
+            val core = (application as MvApp).core
+            val delivered = if (core == null) {
+                false
+            } else {
+                runCatching { ffi { core.jobCancel(rid) } }.isSuccess
             }
             PublishCoordinator.noteTimeoutCancellation(rid, delivered)
             postCompleteNotification(
@@ -400,6 +462,7 @@ class PublishService : Service() {
                 "Paused by Android background time limit — open MediaVault to resume.",
             )
         }
+        releaseLocks()
         stopForegroundCompat()
         stopSelf(startId)
     }
@@ -407,6 +470,8 @@ class PublishService : Service() {
     override fun onDestroy() {
         activeUploadJob?.cancel()
         serviceScope.cancel()
+        releaseLocks()
+        PublishCoordinator.reset(active = null, queued = emptyList())
         super.onDestroy()
     }
 

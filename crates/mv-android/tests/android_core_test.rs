@@ -28,7 +28,7 @@ fn mv_config_validate_roundtrip() {
     // the default config must validate (A2)
     core.config_validate(&txt).unwrap();
     // an invalid value must carry the engine's validation string
-    let bad = txt.replace("upload_inflight_parts = 3", "upload_inflight_parts = 99");
+    let bad = txt.replace("upload_inflight_parts = 6", "upload_inflight_parts = 99");
     let err = core.config_validate(&bad).unwrap_err();
     assert_eq!(err.kind, "config");
     assert!(err.detail.contains("1..=8") || err.detail.contains("upload_inflight_parts"), "{err}");
@@ -51,12 +51,16 @@ fn mv_identity_create_backup_restore() {
     let blob = core.identity_backup("correct horse").unwrap();
     let dir2 = tmpdir("id2");
     let core2 = MediaVaultCore::init(dir2.to_str().unwrap()).unwrap();
-    let restored = core2.identity_restore(&blob, "correct horse").unwrap();
+    let restored = core2.identity_restore(&blob, "correct horse", false).unwrap();
     assert_eq!(restored.publisher_id, info.publisher_id);
+    // A6: restoring over an existing identity without confirm_overwrite is refused
+    let exists_err = core2.identity_restore(&blob, "correct horse", false).unwrap_err();
+    assert_eq!(exists_err.code, "E_EXISTS");
+    let _ = core2.identity_restore(&blob, "correct horse", true).unwrap();
     // wrong passphrase → AUTH_FAILED with the engine message (§C.1 MV-S3)
     let dir3 = tmpdir("id3");
     let core3 = MediaVaultCore::init(dir3.to_str().unwrap()).unwrap();
-    let err = core3.identity_restore(&blob, "wrong").unwrap_err();
+    let err = core3.identity_restore(&blob, "wrong", false).unwrap_err();
     assert_eq!(err.code, "AUTH_FAILED");
 }
 

@@ -388,11 +388,28 @@ class JobsViewModel(private val core: MvAndroidCore) : ViewModel() {
         }
     }
 
-    fun retryAllPending() {
+    fun retryAllPending(context: android.content.Context? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val targetIds = runCatching { core.jobGroupsSummary() }
+                    .getOrDefault(emptyList())
+                    .filter { g -> g.failedRows > 0 || g.pendingRows > 0 }
+                    .map { it.releaseId }
+                    .distinct()
                 ffi { core.jobRetry("") }
-                _state.update { it.copy(infoLine = "Paused and failed jobs reset to pending.") }
+                if (context != null && targetIds.isNotEmpty()) {
+                    targetIds.drop(1).forEach { PublishCoordinator.onQueued(it) }
+                    PublishService.startPublish(context, targetIds.first())
+                }
+                _state.update {
+                    it.copy(
+                        infoLine = if (targetIds.isNotEmpty()) {
+                            "Reset and queued ${targetIds.size} release(s) to retry."
+                        } else {
+                            "Paused and failed jobs reset to pending."
+                        },
+                    )
+                }
                 refresh()
             } catch (e: MvException) {
                 _state.update { it.copy(error = e) }

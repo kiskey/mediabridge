@@ -33,6 +33,11 @@ class MvException(val json: String) : RuntimeException(json) {
             code == "E_TOO_LARGE" -> "File exceeds the configured size cap"
             code == "E_PASSPHRASE" -> "A passphrase is required"
             code == "E_NO_STREAM" -> "No playable copies available for this title"
+            code == "E_NO_COPY" -> detail.ifBlank { "No playable copies available" }
+            code == "E_SERVER_UNREACHABLE" -> detail.ifBlank { "Local server is unreachable" }
+            code == "E_BUSY" -> detail.ifBlank { "Operation already running" }
+            code == "E_NO_OPERATION" -> detail.ifBlank { "No active operation found" }
+            code == "CANCELLED" -> detail.ifBlank { "Operation cancelled" }
             code == "E_NO_TITLE" -> "Title not found in the local catalog"
             code == "E_NO_RELEASE" -> "Release not found"
             code == "E_BIND" -> "Local server port is unavailable"

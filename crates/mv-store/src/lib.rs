@@ -1,3 +1,4 @@
+
 //! mv-store: SQLite (WAL, per-app) DDL + migrations + repositories for both
 //! apps, with FTS5 search (SRD §13.2, Appendix B).
 
@@ -162,6 +163,14 @@ fn migrate_mediavault(conn: &Connection) -> Result<()> {
     if !has_uploaded_doc {
         conn.execute_batch("ALTER TABLE upload_job ADD COLUMN uploaded_doc TEXT;")?;
     }
+    conn.execute(
+        "DELETE FROM upload_job WHERE id NOT IN (SELECT MIN(id) FROM upload_job GROUP BY object_id, replica_index)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS upload_job_obj ON upload_job(object_id, replica_index)",
+        [],
+    )?;
     // v3.8 (SRD §13.1.3/§13.1.4, §D): staged artifacts are sealed at `add`
     // time. `sealed_stat` = the generation tuple (size, mtime_ns, inode)
     // observed when the packer sealed the artifact (fsync + chmod 0400);
@@ -559,14 +568,18 @@ pub fn resolve_streams(
         } else {
             ("tvdb", base.strip_prefix("tvdb:").unwrap().to_string())
         };
-        let sql = format!(
+        let mut st = conn.prepare(
             "SELECT DISTINCT title_id FROM catalog_entry
-             WHERE status='active' AND external_ids LIKE '%\"provider\":\"{provider}\"%'
-               AND external_ids LIKE '%\"id\":\"{ext}\"%' LIMIT 64"
-        );
-        let mut st = conn.prepare(&sql)?;
+             WHERE status='active' AND external_ids LIKE ?1 AND external_ids LIKE ?2 LIMIT 64",
+        )?;
         let rows = st
-            .query_map([], |r| r.get::<_, String>(0))?
+            .query_map(
+                rusqlite::params![
+                    format!("%\"provider\":\"{provider}\"%"),
+                    format!("%\"id\":\"{ext}\"%")
+                ],
+                |r| r.get::<_, String>(0),
+            )?
             .filter_map(|r| r.ok())
             .collect();
         title_ids = rows;
@@ -895,5 +908,38 @@ mod tests {
         let rows_mv = resolve_streams(&c, "movie", "mvdeadbeefdeadbeef");
         let _ = rows_mv; // mv ids that do not exist resolve empty
         let _ = tid;
+    }
+
+    #[test]
+    fn u4_upload_job_dedup_and_unique_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let c = open(&path).unwrap();
+        c.execute(
+            "INSERT INTO upload_job(release_id, object_id, replica_index, channel_label, state)
+             VALUES ('rel1', 'rel1_ob_0', 0, 'ch', 'pending')",
+            [],
+        )
+        .unwrap();
+        let inserted = c
+            .execute(
+                "INSERT OR IGNORE INTO upload_job(release_id, object_id, replica_index, channel_label, state)
+                 VALUES ('rel1', 'rel1_ob_0', 0, 'ch', 'pending')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(inserted, 0);
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM upload_job", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn x1_resolve_streams_handles_quotes_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("db.sqlite")).unwrap();
+        let rows = resolve_streams(&c, "movie", "tt' OR '1'='1").unwrap();
+        assert!(rows.is_empty());
     }
 }

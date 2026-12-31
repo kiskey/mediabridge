@@ -202,4 +202,35 @@ class SharedCoreLogicTest {
         assertEquals(140L, snap.catalogTitles)
         assertTrue(snap.serveRunning)
     }
+
+    @Test
+    fun redactAndRestoreSingleQuotedTomlSecrets() {
+        val raw = """
+            [telegram]
+            api_id = 42
+            api_hash = 'single_quoted_hash_abc'
+
+            [ai]
+            api_key = 'sk-single-quoted'
+        """.trimIndent()
+        val redacted = ConfigSecretCodec.redactTomlForDisplay(raw)
+        assertFalse(redacted.contains("single_quoted_hash_abc"))
+        assertFalse(redacted.contains("sk-single-quoted"))
+        assertTrue(ConfigSecretCodec.containsSecretLiteral(raw))
+        assertFalse(ConfigSecretCodec.containsSecretLiteral(redacted))
+
+        val restored = ConfigSecretCodec.restoreRedactedSecrets(redacted, raw)
+        assertTrue(restored.contains("single_quoted_hash_abc"))
+        assertTrue(restored.contains("sk-single-quoted"))
+    }
+
+    @Test
+    fun mvExceptionProvidesHeadlinesForNewCodes() {
+        val codes = listOf("E_NO_COPY", "E_SERVER_UNREACHABLE", "E_BUSY", "E_NO_OPERATION", "CANCELLED")
+        for (code in codes) {
+            val ex = MvException("""{"domain":"mv","code":"$code","kind":"runtime","detail":"","retriable":false}""")
+            assertTrue("Expected non-blank headline for $code", ex.headline.isNotBlank())
+            assertFalse("Expected friendly headline for $code, got ${ex.headline}", ex.headline.equals("Something went wrong", ignoreCase = true))
+        }
+    }
 }

@@ -372,6 +372,20 @@ pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityRota
     })
 }
 
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityRotationStatement<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+    index: jlong,
+) -> jstring {
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| {
+        if index < 0 {
+            return Err(FfiError::usage("E_INDEX", "rotation statement index must be non-negative"));
+        }
+        core.identity_rotation_statement(index as usize)
+    })
+}
+
 /// B-5: throws MvException on failure instead of returning null.
 #[no_mangle]
 pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityBackup<'local>(
@@ -399,13 +413,15 @@ pub extern "system" fn Java_org_mediavault_core_MvAndroidCore_nativeIdentityRest
     cls: JObject<'local>,
     bytes: jbyteArray,
     passphrase: JString<'local>,
+    confirm_overwrite: jboolean,
 ) -> jstring {
     let pw = to_rs(&mut env, &passphrase);
     let data = match read_byte_array(&mut env, bytes) {
         Ok(v) => v,
         Err(e) => return throw(&mut env, &e),
     };
-    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.identity_restore(&data, &pw))
+    let overwrite = confirm_overwrite != 0;
+    mv_call!(&mut env, cls, |core: &MediaVaultCore| core.identity_restore(&data, &pw, overwrite))
 }
 
 #[no_mangle]

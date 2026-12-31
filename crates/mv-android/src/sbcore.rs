@@ -70,7 +70,10 @@ pub struct StreamBridgeCore {
     transport: Mutex<Option<Arc<mv_telegram::LiveTransport>>>,
     #[cfg(feature = "live-telegram")]
     transport_connect_lock: Mutex<()>,
+    #[cfg(feature = "live-telegram")]
+    last_connect_fail: Mutex<Option<std::time::Instant>>,
     serve: Mutex<Option<ServeHandle>>,
+    start_lock: Mutex<()>,
     bridge: Mutex<Option<Arc<BridgeCore>>>,
 }
 
@@ -427,71 +430,22 @@ impl StreamBridgeCore {
         // rusqlite connection — even on first launch when api_id == 0 — so entering
         // Telegram credentials and requesting a code later in the same session never
         // crashes due to delayed libsql initialization after rusqlite.
+        // A10: keep K.1 libsql-before-rusqlite init order without blocking
+        // consumer startup on a 30s network connect. Live connect runs lazily
+        // on the first transport() call.
         #[cfg(feature = "live-telegram")]
         let pre_transport: Option<Arc<mv_telegram::LiveTransport>> = {
             let session_file = load_cfg(&data_dir)
                 .map(|c| c.telegram.session_file)
                 .unwrap_or_else(|_| "session".to_string());
             let session_path = data_dir.join(&session_file);
-            if let Ok(cfg) = load_cfg(&data_dir) {
-                if cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty() {
-                    let lc = mv_telegram::LiveConfig {
-                        // 3.9 (audit §4.1 completed): the transport OWNS the
-                        // account governor — every RPC it issues (playback
-                        // chunks, discovery metadata scans, sync document
-                        // downloads) is admitted and cooldown-tracked here.
-                        governor: Some(std::sync::Arc::new(
-                            mv_telegram::TelegramGovernor::with_read_admission(
-                                mv_telegram::governor::DEFAULT_GLOBAL_UPLOAD_INFLIGHT,
-                                mv_telegram::governor::DEFAULT_CHANNEL_UPLOAD_INFLIGHT,
-                                cfg.download.read_inflight.max(1),
-                            ),
-                        )),
-                        api_id: cfg.telegram.api_id as i32,
-                        api_hash: cfg.telegram.api_hash.clone(),
-                        session_path: session_path.clone(),
-                    };
-                    let mut t = mv_telegram::LiveTransport::new(lc);
-                    // 30.5: bounded connect (same rationale as transport()).
-                    let connect_res = rt.block_on(async {
-                        tokio::time::timeout(std::time::Duration::from_secs(30), t.connect()).await
-                    });
-                    let connect_res = connect_res.unwrap_or_else(|_| {
-                        Err(mv_telegram::TelegramError::Other("connect timeout".into()))
-                    });
-                    match connect_res {
-                        Ok(()) => {
-                            crate::mark_libsql_initialized_first();
-                            Some(Arc::new(t))
-                        }
-                        Err(_) => {
-                            let _ = rt.block_on(async {
-                                if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
-                                    crate::mark_libsql_initialized_first();
-                                    drop(sess);
-                                }
-                            });
-                            None
-                        }
-                    }
-                } else {
-                    let _ = rt.block_on(async {
-                        if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
-                            crate::mark_libsql_initialized_first();
-                            drop(sess);
-                        }
-                    });
-                    None
+            let _ = rt.block_on(async {
+                if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
+                    crate::mark_libsql_initialized_first();
+                    drop(sess);
                 }
-            } else {
-                let _ = rt.block_on(async {
-                    if let Ok(sess) = grammers_session::storages::SqliteSession::open(&session_path).await {
-                        crate::mark_libsql_initialized_first();
-                        drop(sess);
-                    }
-                });
-                None
-            }
+            });
+            None
         };
 
         {
@@ -508,7 +462,10 @@ impl StreamBridgeCore {
             transport: Mutex::new(pre_transport),
             #[cfg(feature = "live-telegram")]
             transport_connect_lock: Mutex::new(()),
+            #[cfg(feature = "live-telegram")]
+            last_connect_fail: Mutex::new(None),
             serve: Mutex::new(None),
+            start_lock: Mutex::new(()),
             bridge: Mutex::new(None),
         })
     }
@@ -552,6 +509,7 @@ impl StreamBridgeCore {
             "max_concurrent_range_requests": cfg.playback.max_concurrent_range_requests,
             "head_prefetch_records": cfg.playback.head_prefetch_records,
             "session_ttl_hours": cfg.playback.session_ttl_hours,
+            "session_idle_timeout_seconds": cfg.playback.session_idle_timeout_seconds,
         })
         .to_string())
     }
@@ -570,10 +528,40 @@ impl StreamBridgeCore {
 
     // ---------- A4: telegram (same staged flow as MV-S4; separate session) ----------
 
+    /// P1-5: stop listener and drop cached bridge/transport so credential
+    /// changes and logout never keep stale `Arc<LiveTransport>` handles alive.
+    pub(crate) fn reset_bridge(&self) {
+        let _ = self.serve_stop();
+        *self.bridge.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(feature = "live-telegram")]
+        {
+            let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
     #[cfg(feature = "live-telegram")]
     fn transport(&self) -> FfiResult<Arc<mv_telegram::LiveTransport>> {
+        self.transport_with_timeout(std::time::Duration::from_secs(30))
+    }
+
+    #[cfg(feature = "live-telegram")]
+    fn transport_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> FfiResult<Arc<mv_telegram::LiveTransport>> {
         if let Some(t) = self.transport.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(t.clone());
+        }
+        if let Some(last) = *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) {
+            if last.elapsed() < std::time::Duration::from_secs(60) {
+                return Err(FfiError::network(
+                    "E_CONNECT_BACKOFF",
+                    "Telegram unreachable recently — backing off before retrying",
+                    true,
+                ));
+            }
         }
         let _connect_guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = self.transport.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -586,11 +574,11 @@ impl StreamBridgeCore {
                 "telegram not configured: set api_id/api_hash first",
             ));
         }
+        let api_id = i32::try_from(cfg.telegram.api_id)
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| FfiError::config("E_CONFIG", "telegram.api_id must be in 1..=2147483647"))?;
         let lc = mv_telegram::LiveConfig {
-                        // 3.9 (audit §4.1 completed): the transport OWNS the
-            // account governor — every RPC it issues (playback
-            // chunks, discovery metadata scans, sync document
-            // downloads) is admitted and cooldown-tracked here.
             governor: Some(std::sync::Arc::new(
                 mv_telegram::TelegramGovernor::with_read_admission(
                     mv_telegram::governor::DEFAULT_GLOBAL_UPLOAD_INFLIGHT,
@@ -598,22 +586,29 @@ impl StreamBridgeCore {
                     cfg.download.read_inflight.max(1),
                 ),
             )),
-            api_id: cfg.telegram.api_id as i32,
+            api_id,
             api_hash: cfg.telegram.api_hash.clone(),
             session_path: self.data_dir.join(&cfg.telegram.session_file),
         };
         let mut t = mv_telegram::LiveTransport::new(lc);
-        // 30.5: bounded transport connect — an unreachable Telegram host must
-        // fail fast with a clear code instead of hanging serve-start / URL
-        // minting for minutes inside block_on.
-        match self.rt.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(30), t.connect()).await
-        }) {
-            Ok(res) => res.map_err(FfiError::from)?,
+        match self.rt.block_on(async { tokio::time::timeout(timeout, t.connect()).await }) {
+            Ok(Ok(())) => {
+                *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            Ok(Err(e)) => {
+                *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::time::Instant::now());
+                return Err(FfiError::from(e));
+            }
             Err(_) => {
+                *self.last_connect_fail.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::time::Instant::now());
                 return Err(FfiError::runtime(
                     "E_CONNECT_TIMEOUT",
-                    "Telegram connect timed out (30s) — check network and try again",
+                    format!(
+                        "Telegram connect timed out ({}s) — check network and try again",
+                        timeout.as_secs()
+                    ),
                 ));
             }
         };
@@ -638,11 +633,7 @@ impl StreamBridgeCore {
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
         self.save_config_locked(&txt)?;
-        #[cfg(feature = "live-telegram")]
-        {
-            let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
-            *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
+        self.reset_bridge();
         Ok(())
     }
 
@@ -650,11 +641,14 @@ impl StreamBridgeCore {
         let cfg = self.cfg()?;
         let configured = cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty();
         // D9: live auth status, never just config presence.
+        // A10: bounded probe timeout (8s).
         #[cfg(feature = "live-telegram")]
-        let authorized = match self.transport() {
-            Ok(t) => match self.rt.block_on(t.is_authorized()) {
-                Ok(auth) => auth,
-                Err(_) => {
+        let authorized = match self.transport_with_timeout(std::time::Duration::from_secs(8)) {
+            Ok(t) => match self.rt.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(8), t.is_authorized()).await
+            }) {
+                Ok(Ok(auth)) => auth,
+                _ => {
                     *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     false
                 }
@@ -727,6 +721,7 @@ impl StreamBridgeCore {
                 self.rt.block_on(t.logout()).map_err(FfiError::from)?;
             }
         }
+        self.reset_bridge();
         let cfg = self.cfg()?;
         let _ = std::fs::remove_file(self.data_dir.join(&cfg.telegram.session_file));
         Ok(())
@@ -775,11 +770,7 @@ impl StreamBridgeCore {
         let txt =
             toml::to_string_pretty(&cfg).map_err(|e| FfiError::config("E_SERIALIZE", format!("{e}")))?;
         self.save_config_locked(&txt)?;
-        #[cfg(feature = "live-telegram")]
-        {
-            let _guard = self.transport_connect_lock.lock().unwrap_or_else(|e| e.into_inner());
-            *self.transport.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
+        self.reset_bridge();
         Ok(())
     }
 
@@ -794,6 +785,7 @@ impl StreamBridgeCore {
                 self.rt.block_on(t.logout()).map_err(FfiError::from)?;
             }
         }
+        self.reset_bridge();
         let cfg = self.cfg()?;
         let session_path = self.data_dir.join(&cfg.telegram.session_file);
         match std::fs::remove_file(&session_path) {
@@ -1205,8 +1197,30 @@ impl StreamBridgeCore {
         if reused {
             unreachable!()
         }
-        let cfg = self.cfg()?;
-        let conn = self.conn()?;
+        let cfg = match self.cfg() {
+            Ok(c) => c,
+            Err(e) => {
+                let mut p = runtime.progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.phase = "failed".into();
+                p.last_error = Some(format!("{e}"));
+                p.finished = true;
+                drop(p);
+                *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(e);
+            }
+        };
+        let conn = match self.conn() {
+            Ok(c) => c,
+            Err(e) => {
+                let mut p = runtime.progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.phase = "failed".into();
+                p.last_error = Some(format!("{e}"));
+                p.finished = true;
+                drop(p);
+                *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(e);
+            }
+        };
         // Build the transport BEFORE spawning so a connect failure surfaces
         // immediately to the caller (fail-fast, not a zombie operation).
         #[cfg(feature = "live-telegram")]
@@ -1422,6 +1436,8 @@ impl StreamBridgeCore {
     /// permanently bricked auto-restart. The Axum exit reason is captured
     /// (not discarded) and surfaced through diagnostics.
     pub fn serve_start(&self, port_override: Option<u16>) -> FfiResult<ServeStatus> {
+        // C1: serialize concurrent serve_start calls across check, bind, and install.
+        let _start = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
         // 30.8 audit §9: drop any STALE handle (task exited) instead of
         // returning its dead status — restart must rebind a live listener.
         {
@@ -1432,9 +1448,9 @@ impl StreamBridgeCore {
                     *guard = None;
                 }
             }
-        }
-        if let Some(h) = self.serve.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            return Ok(self.serve_status_inner(h));
+            if let Some(h) = guard.as_ref() {
+                return Ok(self.serve_status_inner(h));
+            }
         }
         let cfg = self.cfg()?;
         let port = port_override.unwrap_or(cfg.network.port);
@@ -1457,15 +1473,24 @@ impl StreamBridgeCore {
             return Ok(self.serve_status_inner(h));
         }
         let shutdown = CancellationToken::new();
-        // 30.8 audit §4.3: admission-gated router — enforces
-        // playback.max_concurrent_range_requests (previously a dead setting).
-        let router = mv_http::router_with_limits(
+        let cold_start = std::time::Duration::from_secs(cfg.download.timeout_seconds.max(1));
+        let deadlines = mv_http::StreamingDeadlines {
+            cold_start,
+            mid_stream_idle: std::time::Duration::from_secs(60),
+        };
+        let lan_token = if cfg.network.lan && !cfg.network.lan_token.trim().is_empty() {
+            Some(cfg.network.lan_token.clone())
+        } else {
+            None
+        };
+        let router = mv_http::router_with_config(
             core,
             addon_id,
             advertise,
             port,
-            mv_http::StreamingDeadlines::default(),
+            deadlines,
             cfg.playback.max_concurrent_range_requests.max(1),
+            lan_token,
         );
         let tok = shutdown.clone();
         let task_alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));

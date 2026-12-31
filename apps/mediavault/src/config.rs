@@ -1,3 +1,4 @@
+
 //! mediavault configuration (SRD Appendix A.1). Unknown keys are startup
 //! errors with the offending key name (typo detection, A.3).
 /// Authoritative default config (SRD Appendix A) — shared by the CLI
@@ -17,7 +18,7 @@ object_target_bytes = 1800000000
 distribution_policy = "spread"
 replica_count = 2
 upload_part_bytes = 524288
-upload_inflight_parts = 3
+upload_inflight_parts = 6
 parallel_uploads = 1
 # v3.6 §9.6.1: central admission budgets (in-flight upload parts).
 upload_global_inflight_requests = 16
@@ -208,7 +209,7 @@ fn default_object_target() -> u64 { 1_800_000_000 }
 fn default_policy() -> String { "spread".into() }
 fn default_replicas() -> usize { 2 }
 fn default_part_bytes() -> u32 { 524288 }
-fn default_inflight() -> usize { 3 }
+fn default_inflight() -> usize { 6 }
 fn default_parallel() -> usize { 1 }
 fn default_global_inflight() -> usize { 16 }
 fn default_channel_inflight() -> usize { 8 }
@@ -322,7 +323,8 @@ impl Config {
         if self.publish.replica_count < 1 {
             return Err("publish.replica_count must be >= 1".into());
         }
-        if self.publish.upload_part_bytes % 1024 != 0 || 524288 % self.publish.upload_part_bytes != 0 {
+        let v = self.publish.upload_part_bytes;
+        if !(512..=524288).contains(&v) || v % 1024 != 0 || 524288 % v != 0 {
             return Err("publish.upload_part_bytes must be a multiple of 1024 dividing 524288".into());
         }
         if !(1..=8).contains(&self.publish.upload_inflight_parts) {
@@ -382,6 +384,15 @@ mod tests {
         assert!(c.validate().is_err());
         c.publish.upload_global_inflight_requests = 16;
         c.publish.upload_channel_inflight_requests = 0;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn u3_zero_part_bytes_returns_err_no_panic() {
+        let mut c = Config::default();
+        c.publish.upload_part_bytes = 0;
+        assert!(c.validate().is_err());
+        c.publish.upload_part_bytes = 512;
         assert!(c.validate().is_err());
     }
 }

@@ -243,4 +243,19 @@ class MetaReviewHelperTest {
         assertTrue(summary.contains("1 active"))
         assertTrue(summary.contains("1 failed"))
     }
+
+    @Test
+    fun parseAiKeyConfiguredHandlesObjectAndNull() {
+        val cfgTrue = JSONObject("""{"ai":{"api_key":{"configured":true}}}""")
+        val cfgFalse = JSONObject("""{"ai":{"api_key":{"configured":false}}}""")
+        val cfgNull = JSONObject("""{"ai":{"api_key":null}}""")
+        val cfgMissing = JSONObject("""{"ai":{}}""")
+        val cfgEmpty = JSONObject("""{}""")
+
+        assertTrue(org.mediavault.publisher.screens.parseAiKeyConfigured(cfgTrue))
+        assertFalse(org.mediavault.publisher.screens.parseAiKeyConfigured(cfgFalse))
+        assertFalse(org.mediavault.publisher.screens.parseAiKeyConfigured(cfgNull))
+        assertFalse(org.mediavault.publisher.screens.parseAiKeyConfigured(cfgMissing))
+        assertFalse(org.mediavault.publisher.screens.parseAiKeyConfigured(cfgEmpty))
+    }
 }

@@ -151,7 +151,12 @@ impl TelegramTransport for CountingTransport {
     async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
         self.inner.list_dialog_channels().await
     }
-    async fn re_resolve_channel(&self, _channel_id: i64) -> Result<i64, TelegramError> {
+    async fn re_resolve_channel(
+        &self,
+        _channel_id: i64,
+        _cancel: CancellationToken,
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<i64, TelegramError> {
         self.inner.list_dialog_channels().await?; // refresh path: rescan dialogs
         Ok(0) // mock hash never validated
     }
@@ -204,10 +209,11 @@ impl TelegramTransport for CountingTransport {
         total_parts: i32,
         big: bool,
         md5_hex: &str,
+        random_id: i64,
         cancel: CancellationToken,
     ) -> Result<UploadedDocument, TelegramError> {
         self.inner
-            .finalize_upload(channel, file_id, total_parts, big, md5_hex, cancel)
+            .finalize_upload(channel, file_id, total_parts, big, md5_hex, random_id, cancel)
             .await
     }
     async fn download_range(
@@ -235,8 +241,13 @@ impl TelegramTransport for CountingTransport {
         self.counters.inflight_downloads.fetch_sub(1, Ordering::SeqCst);
         r
     }
-    async fn refresh_file_reference(&self, doc: &DocumentRef) -> Result<DocumentRef, TelegramError> {
-        self.inner.refresh_file_reference(doc).await
+    async fn refresh_file_reference(
+        &self,
+        doc: &DocumentRef,
+        cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<DocumentRef, TelegramError> {
+        self.inner.refresh_file_reference(doc, cancel, deadline).await
     }
     async fn send_document_named(
         &self,
@@ -1747,7 +1758,12 @@ impl TelegramTransport for StagingSnapshotTransport {
     async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
         self.inner.list_dialog_channels().await
     }
-    async fn re_resolve_channel(&self, _channel_id: i64) -> Result<i64, TelegramError> {
+    async fn re_resolve_channel(
+        &self,
+        _channel_id: i64,
+        _cancel: CancellationToken,
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<i64, TelegramError> {
         self.inner.list_dialog_channels().await?; // refresh path: rescan dialogs
         Ok(0) // mock hash never validated
     }
@@ -1786,9 +1802,10 @@ impl TelegramTransport for StagingSnapshotTransport {
         total: i32,
         big: bool,
         md5: &str,
+        random_id: i64,
         cancel: CancellationToken,
     ) -> Result<UploadedDocument, TelegramError> {
-        self.inner.finalize_upload(channel, file_id, total, big, md5, cancel).await
+        self.inner.finalize_upload(channel, file_id, total, big, md5, random_id, cancel).await
     }
     async fn download_range(
         &self,
@@ -1799,8 +1816,13 @@ impl TelegramTransport for StagingSnapshotTransport {
     ) -> Result<bytes::Bytes, TelegramError> {
         self.inner.download_range(doc, offset, length, cancel).await
     }
-    async fn refresh_file_reference(&self, doc: &DocumentRef) -> Result<DocumentRef, TelegramError> {
-        self.inner.refresh_file_reference(doc).await
+    async fn refresh_file_reference(
+        &self,
+        doc: &DocumentRef,
+        cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<DocumentRef, TelegramError> {
+        self.inner.refresh_file_reference(doc, cancel, deadline).await
     }
     async fn send_document_named(
         &self,

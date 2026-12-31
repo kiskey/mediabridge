@@ -1,3 +1,4 @@
+
 //! mediavault CLI (SRD §13.4). Exit codes: 0 ok; 1 usage; 2 runtime; 3
 //! verification; 4 network/Telegram; 5 config. Errors print
 //! `error: code=… kind=… detail=…` plus a human line.
@@ -160,6 +161,8 @@ enum ChannelCmd {
     },
     List,
     Verify { channel: String },
+    /// Live write-permission probe (populates channel_access).
+    Check { channel: String },
     Remove { channel: String },
     SetPolicy {
         #[arg(long, default_value = "spread")]
@@ -286,7 +289,7 @@ async fn run(cli: Cli) -> Result<()> {
             let cfg = load_cfg(&data_dir)?;
             let identity = load_identity(&data_dir)?;
             let transport = transport_for(&cfg, &data_dir).await?;
-            let mutated = channel_cmd(cmd, &data_dir).await?;
+            let mutated = channel_cmd(cmd, &cfg, &data_dir).await?;
             if mutated {
                 let conn = open_db(&data_dir.join("mediavault.db"))?;
                 mv_store::migrate(&conn, "mediavault")?;
@@ -660,10 +663,12 @@ async fn live_transport(cfg: &Config, data_dir: &Path) -> Result<mv_telegram::Li
             "telegram not configured: set telegram.api_id and telegram.api_hash first (config set ...)"
         ));
     }
+    let api_id_i32 = i32::try_from(cfg.telegram.api_id)
+        .map_err(|_| anyhow!("telegram.api_id out of range for 32-bit Telegram API id"))?;
     let lc = LiveConfig {
         // 3.9 (audit §4.1 completed): account governor owned by the transport.
         governor: Some(std::sync::Arc::new(mv_telegram::TelegramGovernor::default())),
-        api_id: cfg.telegram.api_id as i32,
+        api_id: api_id_i32,
         api_hash: cfg.telegram.api_hash.clone(),
         session_path: data_dir.join(&cfg.telegram.session_file),
     };
@@ -713,7 +718,7 @@ async fn live_login(data_dir: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn channel_cmd(cmd: ChannelCmd, data_dir: &PathBuf) -> Result<bool> {
+async fn channel_cmd(cmd: ChannelCmd, _cfg: &Config, data_dir: &PathBuf) -> Result<bool> {
     let conn = open_db(&data_dir.join("mediavault.db"))?;
     mv_store::migrate(&conn, "mediavault")?;
     match cmd {
@@ -801,6 +806,92 @@ async fn channel_cmd(cmd: ChannelCmd, data_dir: &PathBuf) -> Result<bool> {
             println!("{channel} marked verified");
             return Ok(true);
         }
+        ChannelCmd::Check { channel } => {
+            #[cfg(not(feature = "live-telegram"))]
+            {
+                let _ = channel;
+                return Err(anyhow!(NetErr).context("channel check requires --features live-telegram"));
+            }
+            #[cfg(feature = "live-telegram")]
+            {
+                let row: Option<(Option<String>, Option<i64>)> = conn
+                    .query_row(
+                        "SELECT invite_hash, tg_channel_id FROM channel WHERE label=?1",
+                        [&channel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                let Some((invite, tg_id_opt)) = row else {
+                    return Err(anyhow!("channel {channel} not found"));
+                };
+                let t = live_transport(_cfg, data_dir).await?;
+                let tg_id = if let Some(id) = tg_id_opt.filter(|v| *v != 0) {
+                    let _ = t.learn_channel_hash(id).await;
+                    id
+                } else if let Some(ref inv) = invite {
+                    if let Some(username) = inv.strip_prefix('@') {
+                        let (id, hash) = t
+                            .resolve_public_channel(username)
+                            .await
+                            .map_err(|e| anyhow!("resolve @{username}: {e}"))?;
+                        t.cache_channel_hash(id, hash).await;
+                        conn.execute(
+                            "UPDATE channel SET tg_channel_id=?1 WHERE label=?2",
+                            rusqlite::params![id, channel],
+                        )?;
+                        id
+                    } else {
+                        use mv_telegram::TelegramTransport;
+                        let ch = t
+                            .resolve_or_join_channel(inv)
+                            .await
+                            .map_err(|e| anyhow!("resolve {channel}: {e}"))?;
+                        conn.execute(
+                            "UPDATE channel SET tg_channel_id=?1 WHERE label=?2",
+                            rusqlite::params![ch.channel_id, channel],
+                        )?;
+                        ch.channel_id
+                    }
+                } else {
+                    return Err(anyhow!("channel {channel} has neither tg_channel_id nor invite_hash"));
+                };
+                let rights = t
+                    .check_can_post(tg_id)
+                    .await
+                    .map_err(|e| anyhow!("check rights for {channel}: {e}"))?;
+                let state = if rights.unknown {
+                    "unknown"
+                } else if rights.can_post {
+                    "can_post"
+                } else {
+                    "no_post"
+                };
+                let ch_key = if tg_id != 0 {
+                    format!("#{tg_id}")
+                } else {
+                    format!("L:{channel}")
+                };
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS channel_access (
+                       ch_key TEXT PRIMARY KEY,
+                       state TEXT NOT NULL,
+                       detail TEXT,
+                       checked_at TEXT NOT NULL
+                     );",
+                )?;
+                conn.execute(
+                    "INSERT INTO channel_access(ch_key, state, detail, checked_at) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(ch_key) DO UPDATE SET state=excluded.state, detail=excluded.detail, checked_at=excluded.checked_at",
+                    rusqlite::params![ch_key, state, "", mv_store::now_rfc3339()],
+                )?;
+                conn.execute(
+                    "UPDATE channel SET verified=?1 WHERE label=?2",
+                    rusqlite::params![if rights.can_post { 1i64 } else { 0i64 }, channel],
+                )?;
+                println!("{channel}: {state} (tg_channel_id={tg_id})");
+                return Ok(rights.can_post);
+            }
+        }
         ChannelCmd::Remove { channel } => {
             conn.execute("DELETE FROM channel WHERE label=?1", [&channel])?;
             println!("{channel} removed");
@@ -811,6 +902,7 @@ async fn channel_cmd(cmd: ChannelCmd, data_dir: &PathBuf) -> Result<bool> {
             let mut cfg = load_cfg(data_dir)?;
             cfg.publish.distribution_policy = policy;
             cfg.publish.replica_count = replicas;
+            cfg.validate().map_err(|e| anyhow!(ConfigError).context(e))?;
             std::fs::write(&cfg_path, toml::to_string(&cfg).map_err(|e| anyhow!(e))?)?;
             println!("policy updated: {} with {} replica(s)", cfg.publish.distribution_policy, cfg.publish.replica_count);
         }
@@ -912,7 +1004,7 @@ fn jobs_cmd(cmd: JobsCmd, data_dir: &PathBuf) -> Result<()> {
         }
         JobsCmd::Retry { id } => {
             conn.execute(
-                "UPDATE upload_job SET state='pending', error=NULL, next_part=0 WHERE id=?1",
+                "UPDATE upload_job SET state='pending', error=NULL, file_id=NULL, next_part=0, part_acks=NULL, uploaded_doc=NULL WHERE id=?1",
                 [id.as_str()],
             )?;
             println!("job {id} reset to pending");
@@ -1063,7 +1155,13 @@ async fn catalog_cmd(cmd: CatalogCmd, data_dir: &PathBuf) -> Result<()> {
 fn config_cmd(cmd: ConfigCmd, data_dir: &PathBuf) -> Result<()> {
     match cmd {
         ConfigCmd::Show => {
-            let cfg = load_cfg(data_dir)?;
+            let mut cfg = load_cfg(data_dir)?;
+            if !cfg.telegram.api_hash.is_empty() {
+                cfg.telegram.api_hash = "<redacted>".into();
+            }
+            if !cfg.ai.api_key.is_empty() {
+                cfg.ai.api_key = "<redacted>".into();
+            }
             println!("{}", toml::to_string(&cfg).map_err(|e| anyhow!(e))?);
         }
         ConfigCmd::Set { key, value } => {

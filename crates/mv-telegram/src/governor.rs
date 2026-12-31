@@ -1,3 +1,4 @@
+
 //! Flood-wait and throttle governor (SRD §9.6; v3.6 §9.6.1 admission control).
 //!
 //! One governor per (DC, method class). Starts unthrottled; on FLOOD_WAIT_X
@@ -457,12 +458,22 @@ impl TelegramGovernor {
     /// halve rate for 60 s.
     pub fn on_flood_wait(&self, key: GovernorKey, wait_s: i32) {
         let jitter_ms = (rand::random::<u64>() % 5000) as u64;
-        let until = Instant::now() + Duration::from_secs(wait_s.max(0) as u64) + Duration::from_millis(jitter_ms);
+        let now = Instant::now();
+        let until = now + Duration::from_secs(wait_s.max(0) as u64) + Duration::from_millis(jitter_ms);
+        let halved = now + Duration::from_secs(60);
         let mut m = self.states.lock().unwrap();
         let st = m.entry(key).or_default();
-        st.cooldown_until = Some(until);
-        st.halved_until = Some(Instant::now() + Duration::from_secs(60));
+        st.cooldown_until = Some(st.cooldown_until.map_or(until, |u| u.max(until)));
+        st.halved_until = Some(st.halved_until.map_or(halved, |u| u.max(halved)));
         st.flood_wait_count += 1;
+    }
+
+    /// U7: record slowness/timeout pacing without touching an active flood cooldown.
+    pub fn note_slow(&self, key: GovernorKey) {
+        let halved = Instant::now() + Duration::from_secs(60);
+        let mut m = self.states.lock().unwrap();
+        let st = m.entry(key).or_default();
+        st.halved_until = Some(st.halved_until.map_or(halved, |u| u.max(halved)));
     }
 
     /// FLOOD_PREMIUM_WAIT_X: same wait semantics, distinct diagnostic state

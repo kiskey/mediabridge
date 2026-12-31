@@ -191,3 +191,68 @@ async fn stalled_first_record_returns_retriable_503_within_deadline() {
         "must answer within the (2 s) cold-start deadline (took {elapsed:?})"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s4_typed_engine_error_status_mapping() {
+    struct TypedErrEngine {
+        manifest: Arc<mv_protocol::Manifest>,
+        transient: bool,
+    }
+    #[async_trait::async_trait]
+    impl ServerCore for TypedErrEngine {
+        fn session(&self, _t: &str) -> Option<ResolvedSession> {
+            Some(ResolvedSession { publisher_id: "pub_x".into(), release_id: "rl_x".into() })
+        }
+        fn create_session(&self, _p: &str, _r: &str) -> String { "tok".into() }
+        fn container_of(&self, _r: &str) -> Option<String> { Some("mkv".into()) }
+        fn catalog(&self, _k: &str, _s: Option<&str>, _skip: usize) -> Vec<CatalogMeta> { Vec::new() }
+        fn meta(&self, _k: &str, _id: &str) -> Option<MetaResponse> { None }
+        fn streams(&self, _k: &str, _id: &str) -> Vec<StreamResponse> { Vec::new() }
+        fn subtitles(&self, _k: &str, _id: &str) -> Vec<SubtitleResponse> { Vec::new() }
+        async fn read_range(
+            &self,
+            _r: &str,
+            _s: u64,
+            _l: u64,
+            _c: tokio_util::sync::CancellationToken,
+        ) -> Result<bytes::Bytes, String> {
+            Err("none".into())
+        }
+        fn manifest_of(&self, _r: &str) -> Option<Arc<mv_protocol::Manifest>> {
+            Some(self.manifest.clone())
+        }
+        async fn read_range_stream_typed(
+            &self,
+            _r: &str,
+            _s: u64,
+            _l: u64,
+            _c: tokio_util::sync::CancellationToken,
+        ) -> Result<mv_http::TypedRecordStream, mv_engine::EngineError> {
+            let err = if self.transient {
+                mv_engine::EngineError::Telegram(mv_telegram::TelegramError::DeadlineExceeded)
+            } else {
+                mv_engine::EngineError::Integrity("aead tag mismatch".into())
+            };
+            Err(err)
+        }
+    }
+
+    let client = reqwest::Client::new();
+    for (transient, expected, expect_retry_after) in [
+        (true, reqwest::StatusCode::SERVICE_UNAVAILABLE, true),
+        (false, reqwest::StatusCode::BAD_GATEWAY, false),
+    ] {
+        let core: Arc<dyn ServerCore> = Arc::new(TypedErrEngine {
+            manifest: Arc::new(test_manifest()),
+            transient,
+        });
+        let router = mv_http::router(core, "org.test".into(), "127.0.0.1".into(), 9750);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let r = client.get(format!("http://{addr}/m/tok")).send().await.unwrap();
+        assert_eq!(r.status(), expected, "transient={transient}");
+        assert_eq!(r.headers().get("retry-after").is_some(), expect_retry_after);
+    }
+}
+

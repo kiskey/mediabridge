@@ -97,6 +97,7 @@ impl From<mv_telegram::TelegramError> for FfiError {
             T::Timeout(s) => Self::network("TIMEOUT", format!("request timed out after {s}s"), true),
             T::Network(d) => Self::network("E_NETWORK", d.clone(), true),
             T::SizeMismatch { expected, got } => Self::verification("SIZE_MISMATCH", format!("document size mismatch: expected {expected}, got {got}")),
+            T::Cancelled => Self::runtime("CANCELLED", "cancelled"),
             other => Self::runtime("E_TELEGRAM", format!("{other}")),
         }
     }

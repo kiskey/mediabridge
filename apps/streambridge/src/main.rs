@@ -1,3 +1,4 @@
+
 //! streambridge CLI (SRD §14.8). Same exit-code contract as MediaVault.
 
 use anyhow::{anyhow, Result};
@@ -87,9 +88,11 @@ async fn live_transport(cfg: &Config, data_dir: &std::path::Path) -> Result<std:
         mv_telegram::governor::DEFAULT_CHANNEL_UPLOAD_INFLIGHT,
         cfg.download.read_inflight.max(1),
     ));
+    let api_id_i32 = i32::try_from(cfg.telegram.api_id)
+        .map_err(|_| anyhow!("telegram.api_id out of i32 range"))?;
     let lc = LiveConfig {
         governor: Some(governor),
-        api_id: cfg.telegram.api_id as i32,
+        api_id: api_id_i32,
         api_hash: cfg.telegram.api_hash.clone(),
         session_path: data_dir.join(&cfg.telegram.session_file),
     };
@@ -405,15 +408,30 @@ async fn run(cli: Cli) -> Result<()> {
             let mut core = streambridge::serve::BridgeCore::new(cfg.clone(), db_path(&data_dir))?;
             core.transport = live_t.clone();
             let core = std::sync::Arc::new(core);
-            let router = mv_http::router_with_limits(
+            let deadline_secs = cfg.download.timeout_seconds.max(1);
+            let deadlines = mv_http::StreamingDeadlines {
+                cold_start: std::time::Duration::from_secs(deadline_secs),
+                mid_stream_idle: std::time::Duration::from_secs(deadline_secs),
+            };
+            let lan_token = if cfg.network.lan && !cfg.network.lan_token.is_empty() {
+                Some(cfg.network.lan_token.clone())
+            } else {
+                None
+            };
+            let router = mv_http::router_with_config(
                 core.clone(),
                 cfg.stremio.addon_id.clone(),
                 cfg.network.advertise_host.clone(),
                 cfg.network.port,
-                mv_http::StreamingDeadlines::default(),
+                deadlines,
                 cfg.playback.max_concurrent_range_requests.max(1),
+                lan_token,
             );
-            let addr = format!("{}:{}", cfg.network.bind, cfg.network.port);
+            let addr = if cfg.network.bind.contains(':') && !cfg.network.bind.starts_with('[') {
+                format!("[{}]:{}", cfg.network.bind, cfg.network.port)
+            } else {
+                format!("{}:{}", cfg.network.bind, cfg.network.port)
+            };
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             println!("StreamBridge serving on http://{addr}/stremio/manifest.json (watch={watch})");
             println!("install this URL in Stremio; exit with Ctrl+C");
@@ -681,7 +699,13 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Config { cmd } => match cmd {
             ConfigCmd::Show => {
-                let cfg = Config::load(&data_dir.join("config.toml")).map_err(|e| anyhow!("config: {e}"))?;
+                let mut cfg = Config::load(&data_dir.join("config.toml")).map_err(|e| anyhow!("config: {e}"))?;
+                if !cfg.telegram.api_hash.is_empty() {
+                    cfg.telegram.api_hash = "<redacted>".into();
+                }
+                if !cfg.network.lan_token.is_empty() {
+                    cfg.network.lan_token = "<redacted>".into();
+                }
                 println!("{}", toml::to_string(&cfg).map_err(|e| anyhow!(e))?);
             }
             ConfigCmd::Set { key, value } => {

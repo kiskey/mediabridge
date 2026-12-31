@@ -9,19 +9,25 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import org.mediavault.core.SbAndroidCore
 import org.mediavault.core.ServeStatusInfo
 import org.mediavault.shared.MvException
@@ -78,6 +84,9 @@ object ServeCoordinator {
  */
 class ServeService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var idleStopJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -85,12 +94,14 @@ class ServeService : Service() {
         ensureChannel(this)
         if (intent?.action == ACTION_STOP) {
             setDesiredEnabled(this, false)
+            idleStopJob?.cancel()
+            releaseLocks()
             serviceScope.launch {
                 val core = (application as SbApp).awaitCore()
                 if (core != null) {
                     runCatching { ffi { core.serveStop() } }
                 }
-                ServeCoordinator.onStopped()
+                ServeCoordinator.onStopped("Local add-on server stopped")
                 stopForegroundCompat()
                 stopSelf(startId)
             }
@@ -98,14 +109,25 @@ class ServeService : Service() {
         }
 
         val started = runCatching {
-            startForeground(NOTIFICATION_ID, buildOngoingNotification(this, "Starting local playback server…"))
+            val notification = buildOngoingNotification(this, "Starting local playback server…")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         }.isSuccess
         if (!started) {
+            releaseLocks()
             ServeCoordinator.onStopped("Foreground service blocked by system")
             stopSelf(startId)
             return START_NOT_STICKY
         }
 
+        acquireLocks()
         ServeCoordinator.onStarting()
         val explicitStart = intent?.action == ACTION_START
         serviceScope.launch {
@@ -116,6 +138,7 @@ class ServeService : Service() {
                     val errText = app.initError?.headline ?: "StreamBridge engine unavailable"
                     ServeCoordinator.onStopped(errText)
                     postErrorNotification(errText)
+                    releaseLocks()
                     stopForegroundCompat()
                     stopSelf(startId)
                     return@launch
@@ -129,12 +152,14 @@ class ServeService : Service() {
 
                 if (!st.running) {
                     ServeCoordinator.onUpdated(st)
+                    releaseLocks()
                     stopForegroundCompat()
                     stopSelf(startId)
                     return@launch
                 }
 
                 ServeCoordinator.onUpdated(st)
+                scheduleIdleStop(core, startId)
                 if (canPostNotifications(this@ServeService)) {
                     val nm = getSystemService(NotificationManager::class.java)
                     nm.notify(NOTIFICATION_ID, buildOngoingNotification(this@ServeService, st.stremioUrl))
@@ -143,12 +168,14 @@ class ServeService : Service() {
                 val msg = if (e.code == "E_BIND") "Local port is already in use (${e.detail})" else e.headline
                 ServeCoordinator.onStopped(msg)
                 postErrorNotification(msg)
+                releaseLocks()
                 stopForegroundCompat()
                 stopSelf(startId)
             } catch (e: Throwable) {
                 val msg = e.message ?: "Local server failed to start"
                 ServeCoordinator.onStopped(msg)
                 postErrorNotification(msg)
+                releaseLocks()
                 stopForegroundCompat()
                 stopSelf(startId)
             }
@@ -156,23 +183,86 @@ class ServeService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        idleStopJob?.cancel()
+        setDesiredEnabled(this, false)
+        val core = (application as? SbApp)?.core
+        if (core != null) {
+            runCatching { ffi { core.serveStop() } }
+        }
+        ServeCoordinator.onStopped("Local add-on server stopped")
+        releaseLocks()
+        stopForegroundCompat()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
         super.onTimeout(startId, fgsType)
-        serviceScope.launch {
-            val core = (application as SbApp).core
-            if (core != null) {
-                runCatching { ffi { core.serveStop() } }
-            }
-            ServeCoordinator.onStopped("Local server paused — system time limit reached", timedOut = true)
-            postErrorNotification("Local server stopped due to Android background limit")
-            stopForegroundCompat()
-            stopSelf(startId)
+        idleStopJob?.cancel()
+        val core = (application as? SbApp)?.core
+        if (core != null) {
+            runCatching { ffi { core.serveStop() } }
         }
+        ServeCoordinator.onStopped("Local server paused — system time limit reached", timedOut = true)
+        postErrorNotification("Local server stopped due to Android background limit")
+        releaseLocks()
+        stopForegroundCompat()
+        stopSelf(startId)
     }
 
     override fun onDestroy() {
+        idleStopJob?.cancel()
+        releaseLocks()
+        if (ServeCoordinator.state.value.running) {
+            ServeCoordinator.onStopped("Local add-on server stopped")
+        }
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun acquireLocks() {
+        if (wakeLock?.isHeld != true) {
+            val pm = getSystemService(PowerManager::class.java)
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StreamBridge:ServeWakeLock")?.apply {
+                setReferenceCounted(false)
+                acquire(MAX_LOCK_MS)
+            }
+        }
+        if (wifiLock?.isHeld != true) {
+            val wm = applicationContext.getSystemService(WifiManager::class.java)
+            @Suppress("DEPRECATION")
+            wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "StreamBridge:ServeWifiLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        wakeLock = null
+        runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+        wifiLock = null
+    }
+
+    private fun scheduleIdleStop(core: SbAndroidCore, startId: Int) {
+        idleStopJob?.cancel()
+        val idleSecs = runCatching {
+            JSONObject(ffi { core.playbackConfig() }).optLong("session_idle_timeout_seconds", 0L)
+        }.getOrDefault(0L)
+        if (idleSecs <= 0L) return
+        idleStopJob = serviceScope.launch {
+            delay(idleSecs * 1_000L)
+            val appCore = (application as? SbApp)?.core
+            if (appCore != null) {
+                runCatching { ffi { appCore.serveStop() } }
+            }
+            ServeCoordinator.onStopped("Local add-on server paused after inactivity")
+            releaseLocks()
+            stopForegroundCompat()
+            stopSelf(startId)
+        }
     }
 
     private fun stopForegroundCompat() {
@@ -193,6 +283,7 @@ class ServeService : Service() {
         private const val CHANNEL = "serve"
         private const val NOTIFICATION_ID = 21
         private const val ERROR_NOTIFICATION_ID = 22
+        private const val MAX_LOCK_MS = 4 * 60 * 60 * 1_000L
 
         fun isDesiredEnabled(ctx: Context): Boolean =
             ctx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_DESIRED_ENABLED, false)
@@ -269,6 +360,7 @@ class ServeService : Service() {
         fun stop(ctx: Context) {
             setDesiredEnabled(ctx, false)
             runCatching { ctx.stopService(Intent(ctx, ServeService::class.java)) }
+            ServeCoordinator.onStopped("Local add-on server stopped")
         }
 
         /**

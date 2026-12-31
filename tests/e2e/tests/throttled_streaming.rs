@@ -45,7 +45,12 @@ impl TelegramTransport for ThrottledTransport {
     async fn list_dialog_channels(&self) -> Result<Vec<mv_telegram::DialogChannel>, TelegramError> {
         self.inner.list_dialog_channels().await
     }
-    async fn re_resolve_channel(&self, _channel_id: i64) -> Result<i64, TelegramError> {
+    async fn re_resolve_channel(
+        &self,
+        _channel_id: i64,
+        _cancel: CancellationToken,
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<i64, TelegramError> {
         Ok(0) // hash not validated by the mock
     }
     async fn begin_upload(
@@ -75,9 +80,10 @@ impl TelegramTransport for ThrottledTransport {
         total_parts: i32,
         big: bool,
         md5_hex: &str,
+        random_id: i64,
         cancel: CancellationToken,
     ) -> Result<mv_telegram::UploadedDocument, TelegramError> {
-        self.inner.finalize_upload(channel, file_id, total_parts, big, md5_hex, cancel).await
+        self.inner.finalize_upload(channel, file_id, total_parts, big, md5_hex, random_id, cancel).await
     }
     async fn download_range(
         &self,
@@ -102,8 +108,13 @@ impl TelegramTransport for ThrottledTransport {
         }
         self.inner.download_range(doc, offset, length, cancel).await
     }
-    async fn refresh_file_reference(&self, doc: &DocumentRef) -> Result<DocumentRef, TelegramError> {
-        self.inner.refresh_file_reference(doc).await
+    async fn refresh_file_reference(
+        &self,
+        doc: &DocumentRef,
+        cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<DocumentRef, TelegramError> {
+        self.inner.refresh_file_reference(doc, cancel, deadline).await
     }
     async fn send_document_named(
         &self,

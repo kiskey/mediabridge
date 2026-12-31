@@ -1,3 +1,4 @@
+
 //! serve (SRD §14.1): local HTTP server (media + Stremio add-on), session
 //! lifecycle, engine wiring. Offline-safe: serves the local SQLite catalog.
 
@@ -185,22 +186,24 @@ impl BridgeCore {
 impl ServerCore for BridgeCore {
     fn session(&self, token: &str) -> Option<ResolvedSession> {
         let mut m = self.sessions.lock().unwrap();
-        // enforce TTL on lookup too (a serve process running for weeks
-        // otherwise keeps serving stale tokens)
         let ttl = std::time::Duration::from_secs(
             self.cfg.playback.session_ttl_hours.max(1) * 3600,
         );
-        match m.get(token) {
-            Some((r, created)) => {
-                if std::time::Instant::now().duration_since(*created) > ttl {
-                    m.remove(token);
-                    None
-                } else {
-                    Some(r.clone())
-                }
-            }
-            None => None,
+        let now = std::time::Instant::now();
+        let expired = m
+            .get(token)
+            .map(|(_, last_used)| now.duration_since(*last_used) > ttl)
+            .unwrap_or(false);
+        if expired {
+            m.remove(token);
+            return None;
         }
+        // S9: refresh last_used on every live use so active sessions are not
+        // evicted before truly stale ones.
+        m.get_mut(token).map(|(r, last_used)| {
+            *last_used = now;
+            r.clone()
+        })
     }
 
     fn create_session(&self, publisher_id: &str, release_id: &str) -> String {
@@ -380,6 +383,19 @@ impl ServerCore for BridgeCore {
         res.map_err(|e| e.to_string())
     }
 
+    fn read_cooldown_remaining_ms(&self) -> u64 {
+        let gov = self
+            .transport
+            .as_ref()
+            .and_then(|t| t.account_governor())
+            .unwrap_or_else(|| Arc::clone(&self.read_governor));
+        gov.diagnostics(mv_telegram::governor::GovernorKey {
+            dc: 0,
+            class: mv_telegram::governor::MethodClass::GetFileRead,
+        })
+        .cooldown_remaining_ms
+    }
+
     async fn read_range_stream(
         &self,
         release_id: &str,
@@ -387,22 +403,26 @@ impl ServerCore for BridgeCore {
         length: u64,
         cancel: CancellationToken,
     ) -> Result<mv_http::RecordStream, String> {
-        // v3.6 §0.2 (SB-102 remainder): TRUE STREAMED BODIES. The engine
-        // yields each covering record's slice as it completes; memory is
-        // bounded by the download pipeline's in-flight records, not the
-        // whole range. No outer lock (SB-102) — concurrent viewers of one
-        // release stream in parallel with singleflight coalescing.
-        //
-        // 30.8 audit §7 (patch 2.6): a NEW seek cancels any obsolete
-        // prefetch for this release IMMEDIATELY at request admission — not
-        // after the new range completes. Foreground seeks must never wait
-        // behind their own superseded background prefetch.
+        use futures::StreamExt;
+        let typed = self
+            .read_range_stream_typed(release_id, start, length, cancel)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Box::pin(typed.map(|item| item.map_err(|e| e.to_string()))))
+    }
+
+    async fn read_range_stream_typed(
+        &self,
+        release_id: &str,
+        start: u64,
+        length: u64,
+        cancel: CancellationToken,
+    ) -> Result<mv_http::TypedRecordStream, mv_engine::EngineError> {
         cancel_obsolete_prefetch(&self.prefetch, release_id, start);
-        // 30.8 audit §5/§8.1: the timer starts at REQUEST entry, BEFORE the
-        // engine lookup/build, so cold-start setup is included in TTFB and
-        // measured separately in engine_init_samples.
         let t0 = std::time::Instant::now();
-        let engine = self.engine_for(release_id).await?;
+        let engine = self.engine_for(release_id).await.map_err(|e| {
+            mv_engine::EngineError::Telegram(mv_telegram::TelegramError::Other(e))
+        })?;
         {
             let mut s = self.engine_init_samples.lock().unwrap();
             if s.len() >= 1024 {
@@ -410,10 +430,8 @@ impl ServerCore for BridgeCore {
             }
             s.push_back(t0.elapsed().as_millis());
         }
-        // v3.6 SB-103: fire the adaptive prefetch when the LAST record is
-        // yielded — a client that disconnects mid-body cancels instead, so an
-        // abandoned request never warms the cache.
         let cap = self.cfg.playback.head_prefetch_records.min(u32::MAX as u64) as u32;
+        let tail_cap = self.cfg.playback.tail_prefetch_records;
         let m = engine.manifest();
         let n = m.release.file_size;
         let rs = m.encryption.record_size.max(1);
@@ -422,17 +440,23 @@ impl ServerCore for BridgeCore {
         let i0 = s / rs;
         let i1 = if e > s { (e - 1) / rs } else { i0.saturating_sub(1) };
         let total = (i1 - i0 + 1) as usize;
+        // S8: wire tail_prefetch_records at startup (warm final records in background).
+        if tail_cap > 0 && s == 0 && n > rs {
+            let total_records = n.div_ceil(rs);
+            let tail_start = total_records.saturating_sub(tail_cap);
+            if tail_start > i0 {
+                let tail_count = total_records - tail_start;
+                let eng_tail = engine.clone();
+                let tail_cancel = cancel.child_token();
+                tokio::spawn(async move {
+                    eng_tail.prefetch_records(tail_start, tail_count, tail_cancel).await;
+                });
+            }
+        }
         let state = self.prefetch.clone();
         let rid = release_id.to_string();
         let eng = engine.clone();
-        // v3.8 (§T): time-to-first-playable-byte — from request start to the
-        // FIRST record yield of the streamed body.
         let ttfb = self.ttfb_samples.clone();
-        // 30.8 audit §8.1: seek latency (time to first playable byte) and
-        // full-range completion are SEPARATE distributions — TTFB on the
-        // first yield feeds ttfb_samples + seek_samples; the completion
-        // sample feeds range_complete_samples only. Never mix the two in
-        // one percentile histogram.
         let seek_samples = self.seek_samples.clone();
         let complete_samples = self.range_complete_samples.clone();
         let inner = engine
@@ -446,35 +470,22 @@ impl ServerCore for BridgeCore {
                     s.pop_front();
                 }
                 s.push_back(t0.elapsed().as_millis());
-                // audit P1: TTFB doubles as the seek-latency sample for the
-                // streamed route (time to first playable byte after a seek)
                 let mut sk = seek_samples.lock().unwrap();
                 if sk.len() >= 1024 {
                     sk.pop_front();
                 }
                 sk.push_back(t0.elapsed().as_millis());
-                // 30.10: ALSO fire adaptive prefetch at the FIRST record —
-                // open-ended `Range: bytes=0-` requests never reach
-                // `k + 1 == total` until EOF, so the old single trigger
-                // point meant sequential playback NEVER prefetched during
-                // the initial open-ended request (diagnostics showed
-                // prefetch started: 0 while 4 MB streamed). Prefetch is
-                // BACKGROUND priority (3.9): it yields instantly whenever
-                // the foreground read is blocked, so triggering earlier is
-                // safe. The k+1==total trigger below re-fires with the
-                // updated window on completion.
-                trigger_adaptive_prefetch(&state, cap, &rid, &eng, start, e);
+                // P2-4: removed k == 0 prefetch trigger (buffered(workers) already looks ahead).
             }
             if k + 1 == total {
                 trigger_adaptive_prefetch(&state, cap, &rid, &eng, start, e);
-                // range completed successfully — its own distribution (§8.1)
                 let mut sk = complete_samples.lock().unwrap();
                 if sk.len() >= 1024 {
                     sk.pop_front();
                 }
                 sk.push_back(t0.elapsed().as_millis());
             }
-            item.map_err(|err| err.to_string())
+            item
         });
         Ok(Box::pin(stream))
     }
@@ -666,13 +677,8 @@ impl BridgeCore {
                     // knob — never multiply `workers` at both levels.
                     chunk_workers: self.cfg.download.chunk_workers.clamp(1, 4),
                     timeout_seconds: self.cfg.download.timeout_seconds,
-                    // Playback-audit P2: explicit record deadline for the
-                    // PRODUCTION engine (no longer inherits the derived
-                    // timeout*(retries+1)+15 ≈ 10-minute ceiling). Bounded so a
-                    // stuck record cannot hold a range indefinitely: 60 s is
-                    // well above normal Telegram record latency but far below
-                    // the derived default.
-                    record_deadline_seconds: Some(60),
+                    // S3: drive record deadline from configured download.timeout_seconds.
+                    record_deadline_seconds: Some(self.cfg.download.timeout_seconds.max(1)),
                     ..Default::default()
                 },
                 disk_cache: self.disk_cache.clone(),

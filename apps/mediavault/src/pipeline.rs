@@ -1,3 +1,4 @@
+
 //! Publish pipeline (SRD §13.1) + upload journal state machine (§13.2).
 //! Transport-agnostic: tests drive it with the mock transport; the live
 //! binary constructs a LiveTransport behind `--features live-telegram`.
@@ -82,6 +83,48 @@ pub struct Prepared {
 /// the Android UI, and upgrade migration resets it). The access table may
 /// not exist in old CLI databases; in that case no channel is eligible and
 /// publishing fails closed with an explicit readiness error.
+const CHANNEL_ACCESS_TTL_SECS: u64 = 7 * 24 * 3600;
+
+fn parse_rfc3339_utc_secs(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.len() < 19 {
+        return None;
+    }
+    let y: i64 = t.get(0..4)?.parse().ok()?;
+    if t.as_bytes().get(4)? != &b'-' { return None; }
+    let mo: i64 = t.get(5..7)?.parse().ok()?;
+    if t.as_bytes().get(7)? != &b'-' { return None; }
+    let d: i64 = t.get(8..10)?.parse().ok()?;
+    let sep = *t.as_bytes().get(10)?;
+    if sep != b'T' && sep != b' ' { return None; }
+    let h: i64 = t.get(11..13)?.parse().ok()?;
+    if t.as_bytes().get(13)? != &b':' { return None; }
+    let m: i64 = t.get(14..16)?.parse().ok()?;
+    if t.as_bytes().get(16)? != &b':' { return None; }
+    let sec: i64 = t.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || m > 59 || sec > 59 {
+        return None;
+    }
+    let y_adj = if mo <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let mp = mo + if mo > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + (h as u64) * 3600 + (m as u64) * 60 + (sec as u64))
+}
+
+fn is_channel_access_fresh(checked_at: &str, now_secs: u64) -> bool {
+    let Some(ts) = parse_rfc3339_utc_secs(checked_at) else {
+        return false;
+    };
+    now_secs.saturating_sub(ts) <= CHANNEL_ACCESS_TTL_SECS
+}
+
 fn load_storage_channels(conn: &Connection) -> Result<Vec<(String, String)>> {
     let access_exists: bool = conn
         .query_row(
@@ -94,22 +137,37 @@ fn load_storage_channels(conn: &Connection) -> Result<Vec<(String, String)>> {
     if !access_exists {
         anyhow::bail!("no storage destination is publish-ready: run a positive 'Check access' rights test for at least one storage channel");
     }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let mut st = conn.prepare(
         "SELECT c.label, \
          CASE WHEN c.invite_hash IS NULL OR c.invite_hash='' THEN '#' || c.tg_channel_id \
-         ELSE c.invite_hash END \
+         ELSE c.invite_hash END, a.checked_at \
          FROM channel c JOIN channel_access a \
            ON a.state='can_post' AND a.ch_key = \
               CASE WHEN c.tg_channel_id IS NOT NULL AND c.tg_channel_id != 0 \
                    THEN '#' || c.tg_channel_id ELSE 'L:' || c.label END \
-         WHERE c.kind='storage'",
+         WHERE c.kind='storage' \
+         ORDER BY c.label",
     )?;
-    let rows = st
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let rows: Vec<(String, String)> = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|(_, _, checked_at)| is_channel_access_fresh(checked_at, now_secs))
+        .map(|(label, reference, _)| (label, reference))
+        .collect();
     if rows.is_empty() {
         anyhow::bail!(
-            "no storage destination is publish-ready: every storage channel needs a current positive write-permission check (can_post)"
+            "no storage destination is publish-ready: every storage channel needs a fresh (<7d) positive write-permission check (can_post)"
         );
     }
     Ok(rows)
@@ -155,6 +213,15 @@ fn prepare_release_with_ai(
         &p.np,
         &p.rid,
     )?;
+    let pack_hash = hex32(&pack.file_sha256);
+    if pack_hash != p.job.file_hash_hex {
+        return Err(anyhow!(
+            "source file {} changed while staging (pre-hash {} != packed hash {})",
+            source.display(),
+            p.job.file_hash_hex,
+            pack_hash
+        ));
+    }
     p.job.encrypted_size = pack.encrypted_size;
     p.job.record_count = pack.record_count;
     p.objects = pack.objects;
@@ -301,11 +368,22 @@ pub fn stage_path_with_ai(
     let job_path = p.staging.join("job.json");
     let mut txt = serde_json::to_string_pretty(&p.job)?;
     txt.push('\n');
-    std::fs::write(&job_path, txt)?;
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&job_path, std::fs::Permissions::from_mode(0o600))?;
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&job_path)?;
+        f.write_all(txt.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&job_path, std::fs::Permissions::from_mode(0o600))?;
+        }
     }
     // staged_object rows — what `publish` reads back
     for obj in &p.objects {
@@ -361,51 +439,81 @@ pub fn staging_clean(
     dry_run: bool,
 ) -> Result<(Vec<String>, u64)> {
     let staging = data_dir.join("staging");
-    let Ok(rd) = std::fs::read_dir(&staging) else {
-        return Ok((Vec::new(), 0));
-    };
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86400);
     let mut removed = Vec::new();
     let mut freed = 0u64;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
+    if let Ok(rd) = std::fs::read_dir(&staging) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(release_id) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let size = dir_size(&path);
+            let job = path.join("job.json");
+            let published: bool = conn
+                .query_row(
+                    "SELECT 1 FROM release WHERE release_id=?1 AND status='active'",
+                    [release_id],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            let expired = std::fs::metadata(&job)
+                .and_then(|m| m.modified())
+                .map(|t| t < cutoff)
+                .unwrap_or(false);
+            let orphaned = !job.exists();
+            if !(published || expired || orphaned) {
+                continue;
+            }
+            let reason = if published {
+                "published"
+            } else if expired {
+                "expired"
+            } else {
+                "orphaned"
+            };
+            if dry_run {
+                println!("would remove {release_id} ({reason}, {} bytes)", size);
+            } else {
+                std::fs::remove_dir_all(&path)?;
+                conn.execute("DELETE FROM staged_object WHERE release_id=?1", [release_id])?;
+                println!("removed {release_id} ({reason}, {size} bytes)");
+            }
+            removed.push(release_id.to_string());
+            freed += size;
         }
-        let Some(release_id) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        let size = dir_size(&path);
-        let job = path.join("job.json");
-        let published: bool = conn
-            .query_row(
-                "SELECT 1 FROM release WHERE release_id=?1 AND status='active'",
-                [release_id],
-                |_| Ok(()),
-            )
-            .is_ok();
-        let expired = std::fs::metadata(&job)
-            .and_then(|m| m.modified())
-            .map(|t| t < cutoff)
-            .unwrap_or(false);
-        let orphaned = !job.exists();
-        if !(published || expired || orphaned) {
-            continue;
+    }
+    // A9: also sweep stale inbox/ copies older than `days` days.
+    let inbox = data_dir.join("inbox");
+    if let Ok(rd) = std::fs::read_dir(&inbox) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let expired = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .map(|t| t < cutoff)
+                .unwrap_or(false);
+            if !expired {
+                continue;
+            }
+            let size = if path.is_dir() {
+                dir_size(&path)
+            } else {
+                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            };
+            if dry_run {
+                println!("would remove inbox/{name} (expired, {size} bytes)");
+            } else if path.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+                println!("removed inbox/{name} (expired, {size} bytes)");
+            } else {
+                std::fs::remove_file(&path)?;
+                println!("removed inbox/{name} (expired, {size} bytes)");
+            }
+            removed.push(format!("inbox/{name}"));
+            freed += size;
         }
-        let reason = if published {
-            "published"
-        } else if expired {
-            "expired"
-        } else {
-            "orphaned"
-        };
-        if dry_run {
-            println!("would remove {release_id} ({reason}, {} bytes)", size);
-        } else {
-            std::fs::remove_dir_all(&path)?;
-            conn.execute("DELETE FROM staged_object WHERE release_id=?1", [release_id])?;
-            println!("removed {release_id} ({reason}, {size} bytes)");
-        }
-        removed.push(release_id.to_string());
-        freed += size;
     }
     if dry_run {
         println!("dry run: {} dir(s), {} bytes reclaimable", removed.len(), freed);
@@ -431,7 +539,7 @@ pub static ARTIFACT_HASH_PASSES: std::sync::OnceLock<
 
 fn artifact_hash_pass_incr(release_id: &str) {
     let m = ARTIFACT_HASH_PASSES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    *m.lock().unwrap().entry(release_id.to_string()).or_insert(0) += 1;
+    *m.lock().unwrap_or_else(|e| e.into_inner()).entry(release_id.to_string()).or_insert(0) += 1;
 }
 
 /// v3.8 §C: total hash passes recorded for one release (test oracle).
@@ -439,7 +547,7 @@ pub fn artifact_hash_passes(release_id: &str) -> u64 {
     ARTIFACT_HASH_PASSES
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(release_id)
         .copied()
         .unwrap_or(0)
@@ -599,11 +707,36 @@ fn log_run_stats(
 /// reading every replica through handles duplicated from the verified open
 /// file description (§13.1.3 rule 2). Shared by the gate-then-upload path
 /// (`upload_objects`) and the stage→upload overlap path (§13.1.5).
+fn is_replica_mismatch_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_lowercase();
+    msg.contains("head size mismatch")
+        || msg.contains("head hash mismatch")
+        || msg.contains("tail hash mismatch")
+        || msg.contains("full hash mismatch")
+        || msg.contains("size mismatch")
+}
+
+async fn resolve_channels_once(
+    channels: &[(String, String)],
+    transport: &dyn mv_telegram::TelegramTransport,
+) -> Result<Vec<mv_telegram::ChannelRef>> {
+    let mut out = Vec::with_capacity(channels.len());
+    for (label, invite) in channels {
+        let ch = transport
+            .resolve_or_join_channel(invite)
+            .await
+            .with_context(|| format!("resolve/join storage channel {label}"))?;
+        out.push(ch);
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_one_object(
     cfg: &Config,
-    conn: &Connection,
+    _conn: &Connection,
     channels: &[(String, String)],
+    resolved_channels: &[mv_telegram::ChannelRef],
     transport: std::sync::Arc<dyn mv_telegram::TelegramTransport>,
     governor: &std::sync::Arc<mv_telegram::TelegramGovernor>,
     journal: &SqliteJournal,
@@ -645,26 +778,17 @@ async fn upload_one_object(
     );
     for (ri, ch_idx) in replica_slots.iter().enumerate() {
         let (label, invite) = &channels[*ch_idx];
-        let ch = transport
-            .resolve_or_join_channel(invite)
-            .await
-            .with_context(|| format!("resolve/join storage channel {label}"))?;
-        // M11.4 fix: journal keys must be RELEASE-scoped — `ob_{index}`
-        // collided across releases (every release's first object is
-        // "ob_0"), so a second release could reuse the first release's
-        // document coordinates and `reset_uploaded` would clobber the
-        // other release's journal rows.
+        let ch = &resolved_channels[*ch_idx];
+        // M11.4 + U4 fix: journal keys are RELEASE-scoped and store release_id.
         let obj_journal = std::sync::Arc::new(journal.for_object(
+            release_id,
             &format!("{}_ob_{}", release_id, obj.object_index),
             ri,
         ));
-        // v3.6 (review §3 / MV-102): crash-idempotent publish. If this
-        // object+replica was already finalized (crash after upload,
-        // before the release row landed), REUSE the document — after
-        // re-verifying it (a stored success is never blindly trusted,
-        // SRD §9.4). On verify failure the journal row is reset and the
-        // replica re-uploads from durable staging.
-        let mut uploaded = match obj_journal.resume_uploaded() {
+        // v3.6 (review §3 / MV-102) + P1-4: crash-idempotent publish. Only
+        // reset and re-upload on a genuine replica mismatch error; propagate
+        // transient network/timeout/cancel errors so the posted doc is kept.
+        let uploaded = match obj_journal.resume_uploaded() {
             Some(doc) => {
                 let dr = mv_telegram::DocumentRef {
                     channel_id: doc.channel_id,
@@ -673,31 +797,66 @@ async fn upload_one_object(
                     access_hash: doc.access_hash.clone(),
                     file_reference: doc.file_reference_b64.clone(),
                 };
-                if verify_replica(&*transport, governor, &dr, obj, cfg.publish.verify_full_hash)
-                    .await
-                    .is_ok()
+                match verify_replica(
+                    &*transport,
+                    governor,
+                    &dr,
+                    obj,
+                    cfg.publish.verify_full_hash,
+                    cancel.clone(),
+                )
+                .await
                 {
-                    tracing::info!(
-                        "replica {ri} of ob_{} already finalized and still valid — reusing document {}",
-                        obj.object_index,
-                        doc.document_id
-                    );
-                    doc
-                } else {
-                    tracing::warn!(
-                        "stored replica {ri} of ob_{} failed re-verification — re-uploading",
-                        obj.object_index
-                    );
-                    obj_journal.reset_uploaded();
-                    src.seek(SeekFrom::Start(0)).await?;
-                    let dup = src.try_clone().await?;
-                    upload_replica(std::sync::Arc::clone(&transport), governor, &ch, label, invite, obj, &eng_cfg, obj_journal, dup, cancel.clone()).await?
+                    Ok(()) => {
+                        obj_journal.note_state("verified");
+                        tracing::info!(
+                            "replica {ri} of ob_{} already finalized and still valid — reusing document {}",
+                            obj.object_index,
+                            doc.document_id
+                        );
+                        doc
+                    }
+                    Err(e) if is_replica_mismatch_error(&e) => {
+                        tracing::warn!(
+                            "stored replica {ri} of ob_{} failed re-verification ({e}) — re-uploading",
+                            obj.object_index
+                        );
+                        obj_journal.reset_uploaded();
+                        src.seek(SeekFrom::Start(0)).await?;
+                        let dup = src.try_clone().await?;
+                        upload_replica(
+                            std::sync::Arc::clone(&transport),
+                            governor,
+                            ch,
+                            label,
+                            invite,
+                            obj,
+                            &eng_cfg,
+                            std::sync::Arc::clone(&obj_journal),
+                            dup,
+                            cancel.clone(),
+                        )
+                        .await?
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             None => {
                 src.seek(SeekFrom::Start(0)).await?;
                 let dup = src.try_clone().await?;
-                upload_replica(std::sync::Arc::clone(&transport), governor, &ch, label, invite, obj, &eng_cfg, obj_journal, dup, cancel.clone()).await?
+                upload_replica(
+                    std::sync::Arc::clone(&transport),
+                    governor,
+                    ch,
+                    label,
+                    invite,
+                    obj,
+                    &eng_cfg,
+                    std::sync::Arc::clone(&obj_journal),
+                    dup,
+                    cancel.clone(),
+                )
+                .await?
             }
         };
         // verify replica (§9.4): size + name + first/last part hash
@@ -708,9 +867,18 @@ async fn upload_one_object(
             access_hash: uploaded.access_hash.clone(),
             file_reference: uploaded.file_reference_b64.clone(),
         };
-        verify_replica(&*transport, governor, &dr, obj, cfg.publish.verify_full_hash).await?;
+        verify_replica(
+            &*transport,
+            governor,
+            &dr,
+            obj,
+            cfg.publish.verify_full_hash,
+            cancel.clone(),
+        )
+        .await?;
+        obj_journal.note_state("verified");
         locations.push(ObjectLocation {
-            channel_id: ch.channel_id,
+            channel_id: uploaded.channel_id,
             invite_label: label.clone(),
             message_id: uploaded.message_id,
             document_id: uploaded.document_id.clone(),
@@ -748,6 +916,8 @@ async fn upload_objects(
             "no verified storage channels configured (mediavault channel add)"
         ));
     }
+    // U11: resolve each configured storage channel ONCE per release.
+    let resolved_channels = resolve_channels_once(&channels, &*transport).await?;
     // v3.7 (BUG-2 fix, SRD §13.1 fail-closed): verify EVERY staged artifact's
     // size and SHA-256 against the staged_object rows BEFORE any transport
     // call. v3.8 §13.1.3: verification happens through the handle the upload
@@ -764,7 +934,7 @@ async fn upload_objects(
         cfg.publish.upload_global_inflight_requests,
         cfg.publish.upload_channel_inflight_requests,
     ));
-    let journal = SqliteJournal::new(db_path);
+    let journal = SqliteJournal::open(db_path)?;
     // v3.8 §9.6.2: per-run retry/amplification accounting (§T telemetry)
     let stats = std::sync::Arc::new(mv_telegram::engine::UploadStats::default());
     let mut object_entries: Vec<ObjectEntry> = Vec::new();
@@ -774,6 +944,7 @@ async fn upload_objects(
             cfg,
             conn,
             &channels,
+            &resolved_channels,
             std::sync::Arc::clone(&transport),
             &governor,
             &journal,
@@ -813,11 +984,12 @@ async fn upload_objects_streaming(
             "no verified storage channels configured (mediavault channel add)"
         ));
     }
+    let resolved_channels = resolve_channels_once(&channels, &*transport).await?;
     let governor = std::sync::Arc::new(mv_telegram::TelegramGovernor::with_admission(
         cfg.publish.upload_global_inflight_requests,
         cfg.publish.upload_channel_inflight_requests,
     ));
-    let journal = SqliteJournal::new(db_path);
+    let journal = SqliteJournal::open(db_path)?;
     let stats = std::sync::Arc::new(mv_telegram::engine::UploadStats::default());
     let mut object_entries: Vec<ObjectEntry> = Vec::new();
     let t0 = std::time::Instant::now();
@@ -831,6 +1003,7 @@ async fn upload_objects_streaming(
             cfg,
             conn,
             &channels,
+            &resolved_channels,
             std::sync::Arc::clone(&transport),
             &governor,
             &journal,
@@ -860,7 +1033,7 @@ async fn finish_publish(
     cancel: CancellationToken,
 ) -> Result<Manifest> {
     let governor = std::sync::Arc::new(mv_telegram::TelegramGovernor::default());
-    let journal = SqliteJournal::new(db_path);
+    let journal = SqliteJournal::open(db_path)?;
     let eng_cfg = mv_telegram::engine::UploadEngineConfig {
         part_size: cfg.publish.upload_part_bytes,
         inflight_parts: cfg.publish.upload_inflight_parts,
@@ -911,9 +1084,15 @@ async fn finish_publish(
         .collect();
     let container = meta.container.value.clone();
     let now = mv_store::now_rfc3339();
-    // v3.6 (MV-110): Merkle root over per-record CIPHERTEXT digests from the
-    // staged objects (key-independent corruption triage on the consumer side).
-    let merkle_hex = compute_record_merkle_root(&p.objects, p.job.file_size, cfg.record_size())?;
+    // v3.6 (MV-110) + U5/P0-6: streaming Merkle root off the async worker.
+    let merkle_hex = {
+        let objs = p.objects.clone();
+        let file_size = p.job.file_size;
+        let rec_size = p.job.record_size;
+        tokio::task::spawn_blocking(move || compute_record_merkle_root(&objs, file_size, rec_size))
+            .await
+            .map_err(|e| anyhow!("merkle task join failed: {e}"))??
+    };
     let mut manifest = Manifest {
         schema: "mv.manifest".into(),
         major: 1,
@@ -1104,7 +1283,7 @@ async fn finish_publish(
         Box::new(src),
         env_len,
         &eng_cfg,
-        std::sync::Arc::new(journal.for_object("manifest", 0)),
+        std::sync::Arc::new(journal.for_object(&p.job.release_id, "manifest", 0)),
         cancel.clone(),
     )
     .await?;
@@ -1138,7 +1317,15 @@ pub async fn publish_path(
     // `publish.pipeline_overlap = false` restores v3.7's fully sequential
     // stage-then-upload behavior.
     let (p, object_entries) = if cfg.publish.pipeline_overlap {
-        let mut prefix = prepare_release_prefix(cfg, &data_dir, source, metadata_json)?;
+        let cfg_c = cfg.clone();
+        let data_dir_c = data_dir.clone();
+        let source_c = source.to_path_buf();
+        let meta_c = metadata_json.map(|p| p.to_path_buf());
+        let mut prefix = tokio::task::spawn_blocking(move || {
+            prepare_release_prefix(&cfg_c, &data_dir_c, &source_c, meta_c.as_deref())
+        })
+        .await
+        .map_err(|e| anyhow!("prepare task join failed: {e}"))??;
         let (tx, rx) = tokio::sync::mpsc::channel::<mv_engine::ObjectInfo>(1);
         let staging = prefix.staging.clone();
         let release_id = prefix.job.release_id.clone();
@@ -1173,7 +1360,7 @@ pub async fn publish_path(
                 },
             )
         });
-        let entries = upload_objects_streaming(
+        let entries = match upload_objects_streaming(
             cfg,
             db_path,
             std::sync::Arc::clone(&transport),
@@ -1182,24 +1369,73 @@ pub async fn publish_path(
             rx,
             cancel.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(e) => e,
+            Err(err) => {
+                mark_publish_failed(conn, &release_id, &err);
+                return Err(err);
+            }
+        };
         let pack = producer
             .await
             .map_err(|e| anyhow!("staging task join failed: {e}"))??;
+        let pack_hash = hex32(&pack.file_sha256);
+        if pack_hash != prefix.job.file_hash_hex {
+            let err = anyhow!(
+                "source file changed while staging (pre-hash {} != packed hash {})",
+                prefix.job.file_hash_hex,
+                pack_hash
+            );
+            mark_publish_failed(conn, &release_id, &err);
+            return Err(err);
+        }
         prefix.job.encrypted_size = pack.encrypted_size;
         prefix.job.record_count = pack.record_count;
         prefix.objects = pack.objects;
         (prefix, entries)
     } else {
-        let p = prepare_release(cfg, &data_dir, source, metadata_json)?;
+        let cfg_c = cfg.clone();
+        let data_dir_c = data_dir.clone();
+        let source_c = source.to_path_buf();
+        let meta_c = metadata_json.map(|p| p.to_path_buf());
+        let p = tokio::task::spawn_blocking(move || {
+            prepare_release(&cfg_c, &data_dir_c, &source_c, meta_c.as_deref())
+        })
+        .await
+        .map_err(|e| anyhow!("prepare task join failed: {e}"))??;
         let object_entries =
-            upload_objects(cfg, db_path, std::sync::Arc::clone(&transport), conn, &p, cancel.clone())
-                .await?;
+            match upload_objects(cfg, db_path, std::sync::Arc::clone(&transport), conn, &p, cancel.clone()).await {
+                Ok(e) => e,
+                Err(err) => {
+                    mark_publish_failed(conn, &p.job.release_id, &err);
+                    return Err(err);
+                }
+            };
         (p, object_entries)
     };
-    let m = finish_publish(cfg, db_path, identity, transport.clone(), conn, &p, object_entries, cancel.clone()).await?;
+    let m = match finish_publish(cfg, db_path, identity, transport.clone(), conn, &p, object_entries, cancel.clone()).await {
+        Ok(m) => m,
+        Err(err) => {
+            mark_publish_failed(conn, &p.job.release_id, &err);
+            return Err(err);
+        }
+    };
     directory_after_publish(cfg, identity, transport, conn, cancel).await;
     Ok(m)
+}
+
+fn mark_publish_failed(conn: &Connection, release_id: &str, err: &anyhow::Error) {
+    let msg = err.to_string();
+    let _ = conn.execute(
+        "UPDATE release SET status='failed' WHERE release_id=?1 AND status != 'active'",
+        [release_id],
+    );
+    let _ = conn.execute(
+        "UPDATE upload_job SET state='failed', error=?1, updated_at=?2 \
+         WHERE (release_id=?3 OR object_id LIKE ?4) AND state IN ('pending','uploading')",
+        rusqlite::params![msg, mv_store::now_rfc3339(), release_id, format!("{release_id}_ob_%")],
+    );
 }
 
 /// Finish one or every staged release (SRD §13.1 steps 6-9). Requires a live
@@ -1330,15 +1566,34 @@ async fn publish_staged_one(
         staging,
         objects,
     };
-    let object_entries = upload_objects(cfg, db_path, std::sync::Arc::clone(&transport), conn, &p, cancel.clone()).await?;
-    let m = finish_publish(cfg, db_path, identity, transport.clone(), conn, &p, object_entries, cancel.clone()).await?;
+    let _ = conn.execute(
+        "UPDATE release SET status='publishing' WHERE release_id=?1 AND status != 'active'",
+        [release_id],
+    );
+    let object_entries = match upload_objects(cfg, db_path, std::sync::Arc::clone(&transport), conn, &p, cancel.clone()).await {
+        Ok(e) => e,
+        Err(err) => {
+            mark_publish_failed(conn, release_id, &err);
+            return Err(err);
+        }
+    };
+    let m = match finish_publish(cfg, db_path, identity, transport.clone(), conn, &p, object_entries, cancel.clone()).await {
+        Ok(m) => m,
+        Err(err) => {
+            mark_publish_failed(conn, release_id, &err);
+            return Err(err);
+        }
+    };
     // M11.4 live-test fix (found live): the staged `publish` CLI path used to
     // end at the manifest + directory/nostr records and NEVER published the
     // catalog snapshot/event — consumers cached the manifest but their
     // catalog_entry rows (what search and streams are built from) never
     // appeared, so the release was undiscoverable. Publish the snapshot now,
     // exactly like `add --publish` does (§13.1 steps 8-9).
-    publish_snapshot(identity, db_path, transport.clone(), conn, cancel.clone()).await?;
+    if let Err(err) = publish_snapshot(identity, db_path, transport.clone(), conn, cancel.clone()).await {
+        mark_publish_failed(conn, release_id, &err);
+        return Err(err);
+    }
     directory_after_publish(cfg, identity, transport, conn, cancel).await;
     Ok(m)
 }
@@ -1754,7 +2009,7 @@ pub async fn publish_snapshot(
     let meta_invite = metadata_channel_cli(conn)?;
     let mch = transport.resolve_or_join_channel(&meta_invite).await?;
     let eng_cfg = mv_telegram::engine::UploadEngineConfig::default();
-    let journal = SqliteJournal::new(&db_path);
+    let journal = SqliteJournal::open(db_path)?;
     journal.reset_for_fresh_publish("snapshot", 0);
     let src = std::io::Cursor::new(env);
     let env_len = src.get_ref().len() as u64;
@@ -1765,7 +2020,7 @@ pub async fn publish_snapshot(
         Box::new(src),
         env_len,
         &eng_cfg,
-        std::sync::Arc::new(journal.for_object("snapshot", 0)),
+        std::sync::Arc::new(journal.for_object("", "snapshot", 0)),
         cancel,
     )
     .await?;
@@ -1834,7 +2089,7 @@ pub async fn withdraw(
     let meta_invite = metadata_channel_cli(conn)?;
     let mch = transport.resolve_or_join_channel(&meta_invite).await?;
     let eng_cfg = mv_telegram::engine::UploadEngineConfig::default();
-    let journal = SqliteJournal::new(&db_path);
+    let journal = SqliteJournal::open(db_path)?;
     journal.reset_for_fresh_publish("withdraw", 0);
     let src = std::io::Cursor::new(env);
     let env_len = src.get_ref().len() as u64;
@@ -1845,7 +2100,7 @@ pub async fn withdraw(
         Box::new(src),
         env_len,
         &eng_cfg,
-        std::sync::Arc::new(journal.for_object("withdraw", 0)),
+        std::sync::Arc::new(journal.for_object(release_id, "withdraw", 0)),
         cancel,
     )
     .await?;
@@ -1976,11 +2231,11 @@ async fn verify_replica(
     dr: &mv_telegram::DocumentRef,
     obj: &mv_engine::ObjectInfo,
     full_hash: bool,
+    cancel: CancellationToken,
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
     let cfg = mv_telegram::engine::DownloadEngineConfig::default();
     let part = 262144u64;
-    let cancel = CancellationToken::new();
     // v3.8 (SRD §R, bounded memory): compare only the needed slices. The old
     // code read the ENTIRE staged artifact into RAM just to compare two
     // 256 KiB slices — a 1.8 GB allocation per object per replica.
@@ -1998,6 +2253,9 @@ async fn verify_replica(
         let chunk = 4 * 1024 * 1024u64;
         let mut pos = 0u64;
         while pos < obj.encrypted_size {
+            if cancel.is_cancelled() {
+                return Err(anyhow!(mv_telegram::TelegramError::Cancelled));
+            }
             let len = chunk.min(obj.encrypted_size - pos);
             let remote = mv_telegram::engine::download_range_with_retry(
                 transport, governor, dr, pos, len, &cfg, cancel.clone(),
@@ -2029,26 +2287,33 @@ async fn verify_replica(
     Ok(())
 }
 
-/// v3.6 (MV-110): per-record ciphertext digests over the staged objects, in
-/// release record order, then the Merkle root (mv_protocol::merkle::root).
+/// v3.6 (MV-110) + P0-6/U5: streaming per-record ciphertext digests over the
+/// staged objects, in release record order, then the Merkle root.
 fn compute_record_merkle_root(
     objects: &[mv_engine::ObjectInfo],
     file_size: u64,
     record_size: u64,
 ) -> Result<[u8; 32]> {
+    use std::io::Read;
     let mut leaves: Vec<[u8; 32]> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
     for obj in objects {
-        let data = std::fs::read(&obj.staging_path)?;
+        let f = std::fs::File::open(&obj.staging_path)?;
+        let mut reader = std::io::BufReader::with_capacity(1024 * 1024, f);
         for k in 0..obj.record_count {
             let idx = obj.record_first + k;
-            let within = (k * (record_size + 16)) as usize;
             let wire_len =
                 mv_engine::layout::record_wire_size(idx, file_size, record_size) as usize;
-            let end = (within + wire_len).min(data.len());
-            if end <= within {
-                return Err(anyhow!("staged object {} truncated at record {idx}", obj.staging_path.display()));
+            if buf.len() < wire_len {
+                buf.resize(wire_len, 0u8);
             }
-            leaves.push(mv_protocol::sha256_bytes(&data[within..end]));
+            reader.read_exact(&mut buf[..wire_len]).map_err(|e| {
+                anyhow!(
+                    "staged object {} truncated at record {idx}: {e}",
+                    obj.staging_path.display()
+                )
+            })?;
+            leaves.push(mv_protocol::sha256_bytes(&buf[..wire_len]));
         }
     }
     Ok(mv_protocol::merkle::root(&leaves))
@@ -2088,22 +2353,28 @@ async fn upload_replica(
 }
 
 /// SQLite-backed upload journal sink (§13.2): per (object, replica) part acks,
-/// resume state, error text. Uses its own SQLite connection (WAL) so the sink
-/// is Send+Sync and safe to call from async contexts.
+/// resume state, error text. Shares a single pooled WAL connection across all
+/// objects in a publish run (U15).
 pub struct SqliteJournal {
-    db_path: PathBuf,
+    conn: std::sync::Arc<std::sync::Mutex<Connection>>,
 }
 
 pub struct ObjectJournal {
-    conn: std::sync::Mutex<Connection>,
+    conn: std::sync::Arc<std::sync::Mutex<Connection>>,
     object_id: String,
     replica_index: usize,
     file_id: std::sync::Mutex<Option<i64>>,
 }
 
 impl SqliteJournal {
-    pub fn new(db_path: &Path) -> Self {
-        Self { db_path: db_path.to_path_buf() }
+    pub fn open(db_path: &Path) -> Result<Self> {
+        let conn = mv_store::open(db_path)?;
+        Ok(Self {
+            conn: std::sync::Arc::new(std::sync::Mutex::new(conn)),
+        })
+    }
+    fn random_id_key(object_id: &str, replica_index: usize) -> String {
+        format!("upload_random_id:{object_id}:{replica_index}")
     }
     /// Reset one metadata-document journal row (manifest/snapshot/withdraw use
     /// STATIC object ids, so a fresh publish must not inherit the previous
@@ -2111,23 +2382,35 @@ impl SqliteJournal {
     /// valid for resuming THE SAME object, never the next one). Release object
     /// rows (ob_<n>) are NOT reset: their resume state is authoritative.
     pub fn reset_for_fresh_publish(&self, object_id: &str, replica_index: usize) {
-        let conn = mv_store::open(&self.db_path).expect("journal db open");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let _ = conn.execute(
             "UPDATE upload_job SET file_id=NULL, next_part=0, part_acks=NULL, uploaded_doc=NULL,
              state='pending', updated_at=?1
              WHERE object_id=?2 AND replica_index=?3",
             rusqlite::params![mv_store::now_rfc3339(), object_id, replica_index as i64],
         );
-    }
-    pub fn for_object(&self, object_id: &str, replica_index: usize) -> ObjectJournal {
-        let conn = mv_store::open(&self.db_path).expect("journal db open");
         let _ = conn.execute(
-            "INSERT OR IGNORE INTO upload_job(release_id, object_id, replica_index, channel_label, state, next_part, updated_at)
-             VALUES ('', ?1, ?2, '', 'pending', 0, ?3)",
-            rusqlite::params![object_id, replica_index as i64, mv_store::now_rfc3339()],
+            "DELETE FROM setting WHERE key=?1",
+            [Self::random_id_key(object_id, replica_index)],
         );
+    }
+    pub fn for_object(&self, release_id: &str, object_id: &str, replica_index: usize) -> ObjectJournal {
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO upload_job(release_id, object_id, replica_index, channel_label, state, next_part, updated_at)
+                 VALUES (?1, ?2, ?3, '', 'pending', 0, ?4)",
+                rusqlite::params![release_id, object_id, replica_index as i64, mv_store::now_rfc3339()],
+            );
+            if !release_id.is_empty() {
+                let _ = conn.execute(
+                    "UPDATE upload_job SET release_id=?1 WHERE object_id=?2 AND replica_index=?3 AND (release_id IS NULL OR release_id='')",
+                    rusqlite::params![release_id, object_id, replica_index as i64],
+                );
+            }
+        }
         ObjectJournal {
-            conn: std::sync::Mutex::new(conn),
+            conn: std::sync::Arc::clone(&self.conn),
             object_id: object_id.to_string(),
             replica_index,
             file_id: std::sync::Mutex::new(None),
@@ -2137,8 +2420,8 @@ impl SqliteJournal {
 
 impl mv_telegram::UploadJournalSink for ObjectJournal {
     fn ack_part(&self, file_id: i64, part: u32) {
-        *self.file_id.lock().unwrap() = Some(file_id);
-        let conn = self.conn.lock().unwrap();
+        *self.file_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(file_id);
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // v3.6 §9.4.1: parts are acked out of order by the parallel pipeline —
         // the durable `part_acks` BITMAP is authoritative, `next_part` keeps
         // the contiguous-prefix view for CLI diagnostics.
@@ -2163,22 +2446,20 @@ impl mv_telegram::UploadJournalSink for ObjectJournal {
         );
     }
     fn note_state(&self, state: &str) {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let _ = conn.execute(
             "UPDATE upload_job SET state=?1, updated_at=?2 WHERE object_id=?3 AND replica_index=?4",
             rusqlite::params![state, mv_store::now_rfc3339(), self.object_id, self.replica_index as i64],
         );
     }
     fn note_uploaded(&self, doc: &mv_telegram::UploadedDocument) {
-        let conn = self.conn.lock().unwrap();
-        // v3.6 (MV-102): the finalized document coordinates are persisted
-        // BEFORE the caller proceeds to the next pipeline stage, so a crash
-        // anywhere later reuses this document instead of re-uploading.
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // U17: preserve the upload file_id and mark state='posted' until
+        // verify_replica confirms the remote bytes and promotes it to 'verified'.
         let doc_json = serde_json::to_string(doc).ok();
         let _ = conn.execute(
-            "UPDATE upload_job SET state='verified', file_id=?1, uploaded_doc=?2, updated_at=?3 WHERE object_id=?4 AND replica_index=?5",
+            "UPDATE upload_job SET state='posted', uploaded_doc=?1, updated_at=?2 WHERE object_id=?3 AND replica_index=?4",
             rusqlite::params![
-                doc.document_id.parse::<i64>().unwrap_or(0),
                 doc_json,
                 mv_store::now_rfc3339(),
                 self.object_id,
@@ -2186,14 +2467,45 @@ impl mv_telegram::UploadJournalSink for ObjectJournal {
             ],
         );
     }
+    fn reset_session(&self) {
+        *self.file_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "UPDATE upload_job SET file_id=NULL, next_part=0, part_acks=NULL, state='pending', updated_at=?1
+             WHERE object_id=?2 AND replica_index=?3",
+            rusqlite::params![mv_store::now_rfc3339(), self.object_id, self.replica_index as i64],
+        );
+        let _ = conn.execute(
+            "DELETE FROM setting WHERE key=?1",
+            [SqliteJournal::random_id_key(&self.object_id, self.replica_index)],
+        );
+    }
+    fn note_random_id(&self, random_id: i64) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = mv_store::set_setting(
+            &conn,
+            &SqliteJournal::random_id_key(&self.object_id, self.replica_index),
+            &random_id.to_string(),
+        );
+    }
+    fn resume_random_id(&self) -> Option<i64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        mv_store::get_setting(
+            &conn,
+            &SqliteJournal::random_id_key(&self.object_id, self.replica_index),
+        )
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok())
+    }
     fn resume_file_id(&self) -> Option<i64> {
-        if let Some(fid) = *self.file_id.lock().unwrap() {
+        if let Some(fid) = *self.file_id.lock().unwrap_or_else(|e| e.into_inner()) {
             return Some(fid);
         }
         // v3.6: crash resume is CROSS-PROCESS — the persisted file_id is the
         // authoritative session handle (the in-memory field is just a cache
         // for repeated calls within one process).
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
             "SELECT file_id FROM upload_job WHERE object_id=?1 AND replica_index=?2",
             rusqlite::params![self.object_id, self.replica_index as i64],
@@ -2203,11 +2515,11 @@ impl mv_telegram::UploadJournalSink for ObjectJournal {
         .flatten()
     }
     fn resume_next_part(&self) -> u32 {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         self.read_acks_locked(&conn).1
     }
     fn resume_missing_parts(&self, total_parts: u32) -> Vec<u32> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let (bitmap, _) = self.read_acks_locked(&conn);
         (0..total_parts)
             .filter(|p| {
@@ -2217,7 +2529,7 @@ impl mv_telegram::UploadJournalSink for ObjectJournal {
             .collect()
     }
     fn resume_uploaded(&self) -> Option<mv_telegram::UploadedDocument> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let row = conn
             .query_row(
                 "SELECT state, uploaded_doc FROM upload_job WHERE object_id=?1 AND replica_index=?2",
@@ -2226,7 +2538,7 @@ impl mv_telegram::UploadJournalSink for ObjectJournal {
             )
             .ok()?;
         let (state, doc_json) = row;
-        if state != "verified" {
+        if state != "verified" && state != "posted" {
             return None;
         }
         doc_json.and_then(|j| serde_json::from_str(&j).ok())
@@ -2252,11 +2564,16 @@ impl ObjectJournal {
     /// v3.6 (MV-102): clear a stale finalized-document marker (e.g. the stored
     /// replica no longer verifies) so the next publish re-uploads.
     pub fn reset_uploaded(&self) {
-        let conn = self.conn.lock().unwrap();
+        *self.file_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let _ = conn.execute(
-            "UPDATE upload_job SET uploaded_doc=NULL, state='pending', next_part=0, part_acks=NULL, updated_at=?1
+            "UPDATE upload_job SET file_id=NULL, uploaded_doc=NULL, state='pending', next_part=0, part_acks=NULL, updated_at=?1
              WHERE object_id=?2 AND replica_index=?3",
             rusqlite::params![mv_store::now_rfc3339(), self.object_id, self.replica_index as i64],
+        );
+        let _ = conn.execute(
+            "DELETE FROM setting WHERE key=?1",
+            [SqliteJournal::random_id_key(&self.object_id, self.replica_index)],
         );
     }
 }
@@ -2327,5 +2644,51 @@ mod staging_tests {
         std::fs::write(sub.join("f2"), vec![0u8; 30]).unwrap();
         assert_eq!(dir_size(tmp.path()), 130);
         assert_eq!(dir_size(&tmp.path().join("missing")), 0);
+    }
+
+    #[test]
+    fn u5_streaming_merkle_root_matches_reference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_size = 1024u64;
+        let file_size = 1024u64 * 2 + 123;
+        let w0 = mv_engine::layout::record_wire_size(0, file_size, rec_size) as usize;
+        let w1 = mv_engine::layout::record_wire_size(1, file_size, rec_size) as usize;
+        let w2 = mv_engine::layout::record_wire_size(2, file_size, rec_size) as usize;
+        let b0 = vec![0x11u8; w0];
+        let b1 = vec![0x22u8; w1];
+        let b2 = vec![0x33u8; w2];
+        let p0 = tmp.path().join("ob_0000.mvo");
+        let p1 = tmp.path().join("ob_0001.mvo");
+        let mut obj0_bytes = b0.clone();
+        obj0_bytes.extend_from_slice(&b1);
+        std::fs::write(&p0, &obj0_bytes).unwrap();
+        std::fs::write(&p1, &b2).unwrap();
+        let objs = vec![
+            mv_engine::ObjectInfo {
+                object_index: 0,
+                staging_path: p0,
+                object_sha256: [0u8; 32],
+                encrypted_size: obj0_bytes.len() as u64,
+                record_first: 0,
+                record_count: 2,
+                sealed_stat: None,
+            },
+            mv_engine::ObjectInfo {
+                object_index: 1,
+                staging_path: p1,
+                object_sha256: [0u8; 32],
+                encrypted_size: b2.len() as u64,
+                record_first: 2,
+                record_count: 1,
+                sealed_stat: None,
+            },
+        ];
+        let expected = mv_protocol::merkle::root(&[
+            mv_protocol::sha256_bytes(&b0),
+            mv_protocol::sha256_bytes(&b1),
+            mv_protocol::sha256_bytes(&b2),
+        ]);
+        let got = compute_record_merkle_root(&objs, file_size, rec_size).unwrap();
+        assert_eq!(got, expected);
     }
 }

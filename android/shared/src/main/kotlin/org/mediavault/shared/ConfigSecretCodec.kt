@@ -19,18 +19,21 @@ const val REDACTED_PLACEHOLDER = "<saved — masked>"
 
     private val sectionHeaderRe = Regex("""^\s*\[([^\[\]]+)]\s*(?:#.*)?$""")
     private val kvStringRe = Regex("""^(\s*)([A-Za-z0-9_]+)(\s*=\s*)"((?:\\.|[^"\\])*)"(.*)$""")
+    private val kvSingleStringRe = Regex("""^(\s*)([A-Za-z0-9_]+)(\s*=\s*)'([^']*)'(.*)$""")
     private val kvScalarRe = Regex("""^(\s*)([A-Za-z0-9_]+)(\s*=\s*)([^#\r\n]*)(.*)$""")
 
     /** Mask all non-empty secret string keys in TOML for safe default UI display. */
     fun redactTomlForDisplay(rawToml: String): String {
         return rawToml.lines().joinToString("\n") { line ->
             val m = kvStringRe.matchEntire(line)
-            if (m != null) {
-                val indent = m.groupValues[1]
-                val key = m.groupValues[2]
-                val eq = m.groupValues[3]
-                val value = m.groupValues[4]
-                val tail = m.groupValues[5]
+            val ms = if (m == null) kvSingleStringRe.matchEntire(line) else null
+            val match = m ?: ms
+            if (match != null) {
+                val indent = match.groupValues[1]
+                val key = match.groupValues[2]
+                val eq = match.groupValues[3]
+                val value = match.groupValues[4]
+                val tail = match.groupValues[5]
                 if (key in SECRET_KEYS && value.isNotEmpty()) {
                     """$indent$key$eq"$REDACTED_PLACEHOLDER"$tail"""
                 } else {
@@ -55,7 +58,7 @@ const val REDACTED_PLACEHOLDER = "<saved — masked>"
                 currentSection = hdr.groupValues[1].trim()
                 return@joinToString line
             }
-            val m = kvStringRe.matchEntire(line)
+            val m = kvStringRe.matchEntire(line) ?: kvSingleStringRe.matchEntire(line)
             if (m != null) {
                 val indent = m.groupValues[1]
                 val key = m.groupValues[2]
@@ -76,9 +79,9 @@ const val REDACTED_PLACEHOLDER = "<saved — masked>"
     }
 
     fun containsSecretLiteral(text: String): Boolean {
-        val secretAssign = Regex("""(?i)\b(api_hash|api_key|lan_token)\s*=\s*"([^"]+)"""")
+        val secretAssign = Regex("""(?i)\b(api_hash|api_key|lan_token)\s*=\s*(?:"([^"]+)"|'([^']+)')""")
         return secretAssign.findAll(text).any { match ->
-            val v = match.groupValues[2]
+            val v = match.groupValues[2].ifEmpty { match.groupValues[3] }
             v.isNotBlank() && v != REDACTED_PLACEHOLDER
         }
     }
@@ -96,9 +99,13 @@ const val REDACTED_PLACEHOLDER = "<saved — masked>"
             if (ms != null && ms.groupValues[2] == key) {
                 return unescapeTomlString(ms.groupValues[4])
             }
+            val mss = kvSingleStringRe.matchEntire(line)
+            if (mss != null && mss.groupValues[2] == key) {
+                return mss.groupValues[4]
+            }
             val m = kvScalarRe.matchEntire(line)
             if (m != null && m.groupValues[2] == key) {
-                return m.groupValues[4].trim().trim('"')
+                return m.groupValues[4].trim().trim('"', '\'')
             }
         }
         return null
@@ -116,6 +123,10 @@ const val REDACTED_PLACEHOLDER = "<saved — masked>"
             val ms = kvStringRe.matchEntire(line)
             if (ms != null && ms.groupValues[2] == key) {
                 return unescapeTomlString(ms.groupValues[4])
+            }
+            val mss = kvSingleStringRe.matchEntire(line)
+            if (mss != null && mss.groupValues[2] == key) {
+                return mss.groupValues[4]
             }
         }
         return null

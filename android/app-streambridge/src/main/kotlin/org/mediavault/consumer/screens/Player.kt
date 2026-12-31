@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -24,9 +25,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -91,30 +98,39 @@ private const val DEFAULT_TARGET_BUFFER_BYTES = 33_554_432L // 32 MiB (config de
  */
 private const val MAX_LOAD_RETRIES = 12
 
+internal fun resolveHttpRetryDelayMs(
+    errorCount: Int,
+    responseCode: Int?,
+    headerFields: Map<String, List<String>>?,
+): Long? {
+    if (errorCount > MAX_LOAD_RETRIES) {
+        return androidx.media3.common.C.TIME_UNSET
+    }
+    if (responseCode == 404 || responseCode == 410 || responseCode == 416) {
+        return androidx.media3.common.C.TIME_UNSET
+    }
+    val retryAfter = headerFields?.entries
+        ?.firstOrNull { it.key?.equals("Retry-After", ignoreCase = true) == true }
+        ?.value?.firstOrNull()
+        ?.trim()?.toLongOrNull()
+    if (retryAfter != null && retryAfter in 1..600) {
+        return retryAfter * 1_000L
+    }
+    return null
+}
+
 internal class CooldownAwareLoadErrorPolicy :
     androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy() {
 
     override fun getRetryDelayMsFor(
         loadErrorInfo: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo,
     ): Long {
-        if (loadErrorInfo.errorCount > MAX_LOAD_RETRIES) {
-            return androidx.media3.common.C.TIME_UNSET
-        }
-        // Honor the local server's Retry-After (seconds) when present;
-        // surface deterministic 404/410/416 immediately to onPlayerError so
-        // token remint or error UI runs without burning load retries.
-        (loadErrorInfo.exception as? HttpDataSource.InvalidResponseCodeException)?.let { e ->
-            if (e.responseCode == 404 || e.responseCode == 410 || e.responseCode == 416) {
-                return androidx.media3.common.C.TIME_UNSET
-            }
-            val retryAfter = e.headerFields?.entries
-                ?.firstOrNull { it.key?.equals("Retry-After", ignoreCase = true) == true }
-                ?.value?.firstOrNull()
-                ?.trim()?.toLongOrNull()
-            if (retryAfter != null && retryAfter in 1..600) {
-                return retryAfter * 1_000L
-            }
-        }
+        val http = loadErrorInfo.exception as? HttpDataSource.InvalidResponseCodeException
+        resolveHttpRetryDelayMs(
+            errorCount = loadErrorInfo.errorCount,
+            responseCode = http?.responseCode,
+            headerFields = http?.headerFields,
+        )?.let { return it }
         return super.getRetryDelayMsFor(loadErrorInfo)
     }
 
@@ -149,21 +165,26 @@ fun PlayerScreen(
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     var activeReleaseId by remember(releaseId, id) { mutableStateOf(releaseId) }
     var url by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
+    var connecting by remember { mutableStateOf(false) }
     var reconnecting by remember { mutableStateOf(false) }
     // audit §5.2: Retry-After seconds from the last transient failure (1.2s
     // floor; capped backoff up to 30s across repeats; reset on READY)
     var retryAfterSecs by remember { mutableStateOf(DEFAULT_RETRY_AFTER_SECS) }
+    var targetBufferBytes by remember { mutableLongStateOf(DEFAULT_TARGET_BUFFER_BYTES) }
+    var trackWarning by remember { mutableStateOf<String?>(null) }
+    var activePlayerRef by remember { mutableStateOf<ExoPlayer?>(null) }
     var error by remember { mutableStateOf<MvException?>(null) }
     var recoveryAction by remember { mutableStateOf<PlayerRecoveryAction?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     var remintAttempts by remember { mutableIntStateOf(0) }
     var reconnectAttempts by remember { mutableIntStateOf(0) }
-    var resumePositionMs by remember { mutableLongStateOf(0L) }
+    var resumePositionMs by rememberSaveable(activeReleaseId) { mutableLongStateOf(0L) }
     var retryJob by remember { mutableStateOf<Job?>(null) }
     var readyResetJob by remember { mutableStateOf<Job?>(null) }
 
@@ -298,6 +319,10 @@ fun PlayerScreen(
                             .toString()
                     )
                 }
+                val fetchedBufferBytes = runCatching {
+                    JSONObject(ffi { core.playbackConfig() })
+                        .optLong("target_buffer_bytes", DEFAULT_TARGET_BUFFER_BYTES)
+                }.getOrDefault(DEFAULT_TARGET_BUFFER_BYTES)
                 val freshUrl = if (activeReleaseId.isNotBlank()) {
                     // loopback-only mint (127.0.0.1) — never advertise_host
                     ffi { core.streamUrlForRelease(activeReleaseId, true) }
@@ -305,6 +330,7 @@ fun PlayerScreen(
                     ffi { core.streamUrl(kind, id) }
                 }
                 withContext(Dispatchers.Main) {
+                    targetBufferBytes = fetchedBufferBytes
                     url = freshUrl
                     loading = false
                     reconnecting = false
@@ -348,6 +374,8 @@ fun PlayerScreen(
                 }
                 if (reconnecting) {
                     StatusChip("Reconnecting…", MvColors.StatusWarn)
+                } else if (connecting) {
+                    StatusChip("Connecting via Telegram…", MvColors.StatusWarn)
                 }
                 if ((availableStreams?.length() ?: 0) > 1) {
                     OutlinedButton(
@@ -381,12 +409,6 @@ fun PlayerScreen(
                     .setConnectTimeoutMs(HTTP_CONNECT_TIMEOUT_MS)
                     .setReadTimeoutMs(HTTP_READ_TIMEOUT_MS)
                     .setAllowCrossProtocolRedirects(true)
-                // 30.8 audit §10.2 (patch 5.5): wire `playback.target_buffer_bytes`
-                // (previously a dead setting) into Media3's load control.
-                val targetBufferBytes = runCatching {
-                    JSONObject(ffi { core.playbackConfig() })
-                        .optLong("target_buffer_bytes", DEFAULT_TARGET_BUFFER_BYTES)
-                }.getOrDefault(DEFAULT_TARGET_BUFFER_BYTES)
                 val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
                     .setBufferDurationsMs(
                         MIN_BUFFER_MS,
@@ -397,6 +419,15 @@ fun PlayerScreen(
                     .setTargetBufferBytes(targetBufferBytes.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())
                     .build()
                 ExoPlayer.Builder(context)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(C.USAGE_MEDIA)
+                            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                            .build(),
+                        true,
+                    )
+                    .setHandleAudioBecomingNoisy(true)
+                    .setWakeMode(C.WAKE_MODE_NETWORK)
                     .setMediaSourceFactory(
                         androidx.media3.exoplayer.source.DefaultMediaSourceFactory(httpFactory)
                             // 30.10: Retry-After-aware load-error policy. The
@@ -428,8 +459,8 @@ fun PlayerScreen(
                         ) {
                             android.util.Log.w(
                                 "MVPlayer",
-                                "load error uri=${loadEventInfo.uri} loaded=${loadEventInfo.bytesLoaded}B " +
-                                    "canceled=$wasCanceled: ${error.message}",
+                                "load error token=${loadEventInfo.uri.lastPathSegment?.let { "<token:${it.length}>" } ?: "<none>"} " +
+                                    "loaded=${loadEventInfo.bytesLoaded}B canceled=$wasCanceled: ${error.message}",
                                 error,
                             )
                         }
@@ -444,13 +475,10 @@ fun PlayerScreen(
                     })
                     addListener(object : Player.Listener {
                         override fun onPlaybackStateChanged(playbackState: Int) {
-                            if (playbackState == Player.STATE_READY && resumePositionMs > 0L) {
-                                seekTo(resumePositionMs)
-                                resumePositionMs = 0L
-                            }
-                            // audit §3.6: reset backoff/retry counters only after
-                            // playback stays healthy in STATE_READY for a short window.
+                            connecting = playbackState == Player.STATE_BUFFERING && activePlayer.isLoading
                             if (playbackState == Player.STATE_READY) {
+                                connecting = false
+                                reconnecting = false
                                 readyResetJob?.cancel()
                                 readyResetJob = scope.launch {
                                     delay(STABLE_READY_RESET_MS)
@@ -462,6 +490,24 @@ fun PlayerScreen(
                                 }
                             } else {
                                 readyResetJob?.cancel()
+                            }
+                        }
+
+                        override fun onIsLoadingChanged(isLoading: Boolean) {
+                            connecting = isLoading && activePlayer.playbackState != Player.STATE_READY
+                        }
+
+                        override fun onTracksChanged(tracks: Tracks) {
+                            val unsupportedAudio = tracks.groups.firstOrNull { group ->
+                                group.type == C.TRACK_TYPE_AUDIO &&
+                                    (0 until group.length).any { i -> !group.isTrackSupported(i) }
+                            }
+                            trackWarning = unsupportedAudio?.let { group ->
+                                val mime = (0 until group.length)
+                                    .firstOrNull { i -> !group.isTrackSupported(i) }
+                                    ?.let { i -> group.getTrackFormat(i).sampleMimeType }
+                                    ?: "audio"
+                                "This copy includes an unsupported audio track ($mime) that may play silently without a decoder."
                             }
                         }
 
@@ -527,11 +573,15 @@ fun PlayerScreen(
                                     reconnecting = true
                                     val waitMs = computeRetryDelayMs(retryAfterSecs)
                                     retryJob = scope.launch {
-                                        delay(waitMs)
-                                        // 30.10: re-prepare the SAME player instance
-                                        // (keeps buffered metadata + position) instead
-                                        // of reminting a token and rebuilding from 0.
-                                        activePlayer.prepare()
+                                        try {
+                                            delay(waitMs)
+                                            // 30.10: re-prepare the SAME player instance
+                                            // (keeps buffered metadata + position) instead
+                                            // of reminting a token and rebuilding from 0.
+                                            activePlayer.prepare()
+                                        } finally {
+                                            reconnecting = false
+                                        }
                                     }
                                 }
                                 else -> {
@@ -563,13 +613,27 @@ fun PlayerScreen(
                             }
                         }
                     })
-                    setMediaItem(MediaItem.fromUri(u))
+                    if (resumePositionMs > 0L) {
+                        setMediaItem(MediaItem.fromUri(u), resumePositionMs)
+                    } else {
+                        setMediaItem(MediaItem.fromUri(u))
+                    }
                     prepare()
                     playWhenReady = true
                 }
             }
-            DisposableEffect(player) {
+            DisposableEffect(lifecycleOwner, player) {
+                activePlayerRef = player
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_STOP) {
+                        resumePositionMs = player.currentPosition.coerceAtLeast(0L)
+                        player.pause()
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
                 onDispose {
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                    activePlayerRef = null
                     readyResetJob?.cancel()
                     player.release()
                 }
@@ -590,6 +654,7 @@ fun PlayerScreen(
                             // so the track selector stays available instead of being
                             // hidden globally on an unverified assumption.
                             setShowSubtitleButton(true)
+                            setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
                         }
                     },
                     update = { viewRef ->
@@ -619,6 +684,20 @@ fun PlayerScreen(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    trackWarning?.let { warning ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                warning,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    }
                     Text(
                         stringResource(R.string.player_loopback_note),
                         style = MaterialTheme.typography.bodySmall,
@@ -626,6 +705,7 @@ fun PlayerScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
+                                resumePositionMs = activePlayerRef?.currentPosition?.coerceAtLeast(0L) ?: resumePositionMs
                                 retryJob?.cancel()
                                 readyResetJob?.cancel()
                                 retryAfterSecs = DEFAULT_RETRY_AFTER_SECS

@@ -1,3 +1,4 @@
+
 //! Live MTProto transport (grammers 0.12.x) behind `--features live-telegram`.
 //!
 //! API audited against the pinned grammers 0.12 sources (see IMPLEMENTATION_NOTES.md):
@@ -57,12 +58,14 @@ pub struct LiveTransport {
     governor: Arc<TelegramGovernor>,
     /// channel_id → access_hash learned on resolve/join.
     channel_hashes: Arc<std::sync::Mutex<HashMap<i64, i64>>>,
+    /// P0-5: document_id → DC id cache learned from FILE_MIGRATE / 303 responses.
+    file_dcs: Arc<std::sync::Mutex<HashMap<String, i32>>>,
+    /// P0-5: serializes ExportAuthorization/ImportAuthorization per DC.
+    auth_copy_lock: Arc<tokio::sync::Mutex<()>>,
+    /// U11: invite_hash / public ref → resolved ChannelRef cache.
+    invite_cache: Arc<std::sync::Mutex<HashMap<String, ChannelRef>>>,
     /// Gap L1 (ANDROID_UI_REQUIREMENTS §K.4): staged login state so UIs
-    /// (Android) can drive phone → code → 2FA one step at a time. The
-    /// grammers tokens are intentionally kept private to the transport —
-    /// no credential material ever crosses the FFI boundary. All methods are
-    /// `&self` so the transport works behind `Arc<LiveTransport>` in the
-    /// mv-android FFI core.
+    /// (Android) can drive phone → code → 2FA one step at a time.
     login_state: std::sync::Mutex<Option<LoginState>>,
 }
 
@@ -73,17 +76,6 @@ enum LoginState {
 
 impl LiveTransport {
     pub fn new(cfg: LiveConfig) -> Self {
-        // v3.8 (SRD §9.6.2 rule 1): the ENGINE is the single retry layer.
-        // The transport below performs exactly one attempt per call and
-        // never retries internally — retries multiplying across the engine
-        // and the client library is retry amplification (audit P0.3). The
-        // grammers client is used without its own retry/reconnect-on-error
-        // loops around the same method; if a future grammers version gains
-        // automatic per-request retries, they MUST be disabled here.
-        debug_assert!(
-            true,
-            "single-retry-layer contract (§9.6.2): the engine owns all retries"
-        );
         let governor = cfg
             .governor
             .clone()
@@ -93,6 +85,9 @@ impl LiveTransport {
             client: None,
             governor,
             channel_hashes: Default::default(),
+            file_dcs: Default::default(),
+            auth_copy_lock: Arc::new(tokio::sync::Mutex::new(())),
+            invite_cache: Default::default(),
             login_state: std::sync::Mutex::new(None),
         }
     }
@@ -364,7 +359,16 @@ impl LiveTransport {
                 .await
                 .map_err(|e| TelegramError::Other(format!("session open: {e}")))?,
         );
-        let pool = grammers_mtsender::SenderPool::new(session, self.cfg.api_id);
+        // P0-2: disable grammers' hidden flood-sleep retries so our governor owns all backoff.
+        let params = grammers_mtsender::ConnectionParams {
+            retry_policy: Box::new(grammers_mtsender::NoRetries),
+            ..Default::default()
+        };
+        let pool = grammers_mtsender::SenderPool::with_configuration(
+            session,
+            self.cfg.api_id,
+            params,
+        );
         let runner = pool.runner;
         tokio::spawn(async move { runner.run().await });
         let client = gc::Client::new(pool.handle);
@@ -372,10 +376,119 @@ impl LiveTransport {
         Ok(())
     }
 
+    fn file_dc(&self, doc_id: &str) -> Option<i32> {
+        self.file_dcs.lock().unwrap_or_else(|e| e.into_inner()).get(doc_id).copied()
+    }
+
+    fn remember_file_dc(&self, doc_id: &str, dc: i32) {
+        self.file_dcs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(doc_id.to_string(), dc);
+    }
+
+    /// P0-5: export home-DC authorization and import it into `dc` (serialized).
+    async fn copy_auth_to_dc(&self, dc: i32) -> Result<(), TelegramError> {
+        let _guard = self.auth_copy_lock.lock().await;
+        let client = self.client()?;
+        let exported = client
+            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: dc })
+            .await
+            .map_err(|e| Self::map_err(&e))?;
+        let tl::enums::auth::ExportedAuthorization::Authorization(exp) = exported;
+        client
+            .invoke_in_dc(
+                dc,
+                &tl::functions::auth::ImportAuthorization {
+                    id: exp.id,
+                    bytes: exp.bytes,
+                },
+            )
+            .await
+            .map_err(|e| Self::map_err(&e))?;
+        Ok(())
+    }
+
+    /// P0-5: issue `upload.getFile` against the file's DC, following 303 redirects
+    /// and copying authorization on `AUTH_KEY_UNREGISTERED`.
+    async fn invoke_get_file_with_dc(
+        &self,
+        doc_id: &str,
+        req: &tl::functions::upload::GetFile,
+        cancel: &CancellationToken,
+    ) -> Result<tl::enums::upload::File, TelegramError> {
+        let client = self.client()?;
+        let mut dc: Option<i32> = self.file_dc(doc_id);
+        let mut imported = false;
+        let mut redirects = 0u32;
+        loop {
+            let fut = async {
+                match dc {
+                    Some(d) => client.invoke_in_dc(d, req).await,
+                    None => client.invoke(req).await,
+                }
+            };
+            let r = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
+                res = fut => res,
+            };
+            match r {
+                Err(gc::InvocationError::Rpc(ref e))
+                    if e.code == 303 && e.value.is_some() && redirects < 4 =>
+                {
+                    redirects += 1;
+                    dc = e.value.map(|v| v as i32);
+                    if let Some(d) = dc {
+                        self.remember_file_dc(doc_id, d);
+                    }
+                }
+                Err(gc::InvocationError::Rpc(ref e))
+                    if e.name == "AUTH_KEY_UNREGISTERED" && !imported && dc.is_some() =>
+                {
+                    self.copy_auth_to_dc(dc.unwrap()).await?;
+                    imported = true;
+                }
+                Ok(file) => {
+                    if let Some(d) = dc {
+                        self.remember_file_dc(doc_id, d);
+                    }
+                    return Ok(file);
+                }
+                Err(e) => return Err(Self::map_err(&e)),
+            }
+        }
+    }
+
     fn map_err(e: &gc::InvocationError) -> TelegramError {
         match e {
-            gc::InvocationError::Rpc(rpc) => crate::error::map_rpc_error(&rpc.name),
-            other => TelegramError::Other(other.to_string()),
+            gc::InvocationError::Rpc(rpc) => {
+                // P0-2: grammers strips digits from rpc.name and places them in rpc.value.
+                let v = rpc.value.unwrap_or(0);
+                match rpc.name.as_str() {
+                    "FLOOD_WAIT" => TelegramError::FloodWait { wait_s: v as i32 },
+                    "FLOOD_PREMIUM_WAIT" => TelegramError::SpeedCapped { wait_s: v as i32 },
+                    "FILE_MIGRATE" => TelegramError::Migrate { dc: v as i32 },
+                    "FILE_PART_MISSING" => TelegramError::PartMissing { part: v },
+                    other => crate::error::map_rpc_error(other),
+                }
+            }
+            // U8: non-RPC transport/IO errors are retriable network failures.
+            other => {
+                let s = other.to_string();
+                match other {
+                    gc::InvocationError::Io(_) | gc::InvocationError::Dropped => {
+                        TelegramError::Network(s)
+                    }
+                    _ if s.to_ascii_lowercase().contains("timeout")
+                        || s.to_ascii_lowercase().contains("connection")
+                        || s.to_ascii_lowercase().contains("reset") =>
+                    {
+                        TelegramError::Network(s)
+                    }
+                    _ => TelegramError::Other(s),
+                }
+            }
         }
     }
 
@@ -571,11 +684,23 @@ impl TelegramTransport for LiveTransport {
                 "channel {id} not found in account dialogs (not a member or wrong id)"
             )));
         }
-        // Public channels resolve by username, then best-effort join (already
-        // being a member is fine — posting rights are what matters).
+        // Public channels resolve by username, cached per invite_hash and routed
+        // through admin_admission so flood waits are honoured (U11).
         if let Some(username) = Self::public_username(invite_hash) {
+            if let Some(cached) = self
+                .invite_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(invite_hash)
+                .cloned()
+            {
+                return Ok(cached);
+            }
+            let cancel = CancellationToken::new();
+            self.admin_admission(&cancel).await?;
             let (id, hash) = self.resolve_public_channel(&username).await?;
             self.channel_hashes.lock().unwrap().insert(id, hash);
+            self.admin_admission(&cancel).await?;
             let _ = client
                 .invoke(&tl::functions::channels::JoinChannel {
                     channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
@@ -584,16 +709,19 @@ impl TelegramTransport for LiveTransport {
                     }),
                 })
                 .await;
-            return Ok(ChannelRef {
+            let ch_ref = ChannelRef {
                 channel_id: id,
                 invite_hash: invite_hash.to_string(),
                 label: Some(username),
-            });
+            };
+            self.invite_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(invite_hash.to_string(), ch_ref.clone());
+            return Ok(ch_ref);
         }
         // Resolve-then-join (SRD §9.2): private channels are joined through
         // their invite link (accept_invite_link handles "t.me/+hash" and "+hash").
-        // If the account is already a member, Telegram returns
-        // USER_ALREADY_PARTICIPANT — treated as success for membership purposes.
         match client.accept_invite_link(invite_hash).await {
             Ok(Some(peer)) => {
                 let id = peer.id().bare_id().unwrap_or(0);
@@ -610,30 +738,42 @@ impl TelegramTransport for LiveTransport {
             Ok(None) => Err(TelegramError::Other("invite did not yield a chat".into())),
             Err(gc::InvocationError::Rpc(rpc)) => {
                 if rpc.name == "USER_ALREADY_PARTICIPANT" {
-                    // Resolve-then-join: already a member; we cannot re-derive
-                    // the access hash from the invite alone — the caller must
-                    // supply the channel_id_hint (bootstrap/registry).
                     Err(TelegramError::Other(
                         "USER_ALREADY_PARTICIPANT: already a member; use channel_id_hint".into(),
                     ))
                 } else {
-                    Err(crate::error::map_rpc_error(&rpc.name))
+                    Err(Self::map_err(&gc::InvocationError::Rpc(rpc)))
                 }
             }
-            Err(e) => Err(TelegramError::Other(format!("join: {e}"))),
+            Err(e) => Err(Self::map_err(&e)),
         }
     }
 
-    /// Review 3.0 §6.3: enumerate the account's dialogs once, extract channel
-    /// descriptors, and cache each learned access hash internally. Access
-    /// hashes never leave this transport.
-    async fn re_resolve_channel(&self, channel_id: i64) -> Result<i64, TelegramError> {
-        // 3.9: dialog rescans are ChannelAdmin traffic — paced so a burst
-        // of stale-context recoveries cannot hammer getDialogs.
-        let cancel = CancellationToken::new();
-        self.admin_admission(&cancel).await?;
-        // ignore any cached value — the point is to learn a FRESH hash
-        self.re_resolve_channel_fresh(channel_id).await
+    async fn re_resolve_channel(
+        &self,
+        channel_id: i64,
+        cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<i64, TelegramError> {
+        let dl_fut = async {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(dl_fut);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
+            _ = &mut dl_fut => return Err(TelegramError::DeadlineExceeded),
+            r = self.admin_admission(&cancel) => r?,
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(TelegramError::Cancelled),
+            _ = &mut dl_fut => Err(TelegramError::DeadlineExceeded),
+            r = self.re_resolve_channel_fresh(channel_id) => r,
+        }
     }
 
     async fn list_dialog_channels(&self) -> Result<Vec<DialogChannel>, TelegramError> {
@@ -699,32 +839,30 @@ impl TelegramTransport for LiveTransport {
         total_parts: i32,
         bytes: Vec<u8>,
         big: bool,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<(), TelegramError> {
         let client = self.client()?;
-        // Telegram has TWO upload endpoints: saveBigFilePart for files > 10 MB
-        // and saveFilePart for files <= 10 MB (md5 handled by the engine).
-        // Using the big endpoint for a small file fails with
-        // FILE_PART_LENGTH_INVALID (grammers reference: BIG_FILE_SIZE = 10 MB).
         let ok = if big {
-            client
-                .invoke(&tl::functions::upload::SaveBigFilePart {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
+                r = client.invoke(&tl::functions::upload::SaveBigFilePart {
                     file_id,
                     file_part: part,
                     file_total_parts: total_parts,
                     bytes,
-                })
-                .await
-                .map_err(|e| Self::map_err(&e))?
+                }) => r.map_err(|e| Self::map_err(&e))?,
+            }
         } else {
-            client
-                .invoke(&tl::functions::upload::SaveFilePart {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
+                r = client.invoke(&tl::functions::upload::SaveFilePart {
                     file_id,
                     file_part: part,
                     bytes,
-                })
-                .await
-                .map_err(|e| Self::map_err(&e))?
+                }) => r.map_err(|e| Self::map_err(&e))?,
+            }
         };
         if !ok {
             return Err(TelegramError::UploadPart {
@@ -741,10 +879,10 @@ impl TelegramTransport for LiveTransport {
         total_parts: i32,
         big: bool,
         md5_hex: &str,
-        _cancel: CancellationToken,
+        random_id: i64,
+        cancel: CancellationToken,
     ) -> Result<UploadedDocument, TelegramError> {
         let client = self.client()?;
-        // Post as a channel document with an opaque name, no caption (D21).
         let peer = self.input_peer(channel.channel_id)?;
         let input_doc = tl::enums::InputMedia::UploadedDocument(tl::types::InputMediaUploadedDocument {
             nosound_video: false,
@@ -774,8 +912,10 @@ impl TelegramTransport for LiveTransport {
             video_timestamp: None,
             ttl_seconds: None,
         });
-        let mut updates = client
-            .invoke(&tl::functions::messages::SendMedia {
+        let mut updates = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
+            r = client.invoke(&tl::functions::messages::SendMedia {
                 silent: false,
                 background: false,
                 clear_draft: false,
@@ -787,7 +927,7 @@ impl TelegramTransport for LiveTransport {
                 reply_to: None,
                 media: input_doc,
                 message: String::new(),
-                random_id: file_id.unsigned_abs() as i32 as i64,
+                random_id,
                 reply_markup: None,
                 entities: None,
                 schedule_date: None,
@@ -797,12 +937,15 @@ impl TelegramTransport for LiveTransport {
                 effect: None,
                 allow_paid_stars: None,
                 suggested_post: None,
-            })
-            .await
-            .map_err(|e| Self::map_err(&e))?;
+            }) => r.map_err(|e| Self::map_err(&e))?,
+        };
+        // P1-4: take the document directly from SendMedia updates to avoid an
+        // unnecessary GetMessages RPC whose failure would orphan the post.
+        if let Some(doc) = first_uploaded_document(channel.channel_id, &updates) {
+            return Ok(doc);
+        }
         let message_id = first_message_id(&mut updates)
             .ok_or(TelegramError::MissingMessage { message_id: 0 })?;
-        // Fetch the message to learn document id/access_hash/file_reference.
         let msgs = client
             .invoke(&tl::functions::channels::GetMessages {
                 channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
@@ -857,13 +1000,7 @@ impl TelegramTransport for LiveTransport {
         length: u32,
         cancel: CancellationToken,
     ) -> Result<bytes::Bytes, TelegramError> {
-        // 3.9 (audit §4.1 completed): EVERY GetFile the live transport
-        // issues — playback chunks, manifest/document downloads inside
-        // metadata sync, anything — passes the account governor's read
-        // admission (cooldown-aware, foreground priority). No caller can
-        // bypass it by design.
         let _permit = self.read_admission(&cancel).await?;
-        let client = self.client()?;
         let location = tl::enums::InputFileLocation::InputDocumentFileLocation(tl::types::InputDocumentFileLocation {
             id: doc.document_id.parse::<i64>().map_err(|_| TelegramError::Other("doc id parse".into()))?,
             access_hash: doc.access_hash.parse::<i64>().map_err(|_| TelegramError::Other("access hash parse".into()))?,
@@ -871,20 +1008,17 @@ impl TelegramTransport for LiveTransport {
                 .map_err(|_| TelegramError::Other("file reference b64".into()))?,
             thumb_size: String::new(),
         });
-        let r: tl::types::upload::File = client
-            .invoke(&tl::functions::upload::GetFile {
-                precise: false,
-                cdn_supported: false,
-                location,
-                offset: offset as i64,
-                limit: length as i32,
-            })
+        let req = tl::functions::upload::GetFile {
+            precise: false,
+            cdn_supported: false,
+            location,
+            offset: offset as i64,
+            limit: length as i32,
+        };
+        let r: tl::types::upload::File = self
+            .invoke_get_file_with_dc(&doc.document_id, &req, &cancel)
             .await
-            .map_err(|e| {
-                // 3.9: cooldowns are recorded WHERE the raw error is seen —
-                // every caller sharing this transport's governor (discovery,
-                // sync, playback engines) then waits out the same cooldown.
-                let te = Self::map_err(&e);
+            .map_err(|te| {
                 let key = GovernorKey { dc: 0, class: MethodClass::GetFileRead };
                 match &te {
                     TelegramError::FloodWait { wait_s } => {
@@ -904,45 +1038,57 @@ impl TelegramTransport for LiveTransport {
         Ok(bytes::Bytes::from(r.bytes))
     }
 
-    /// 3.9 (audit §4.1 completed): the live transport self-governs — callers
-    /// (playback engines) must skip their external gating and share THIS
-    /// governor so discovery/sync/playback cooldowns are one state.
     fn account_governor(&self) -> Option<Arc<TelegramGovernor>> {
         Some(Arc::clone(&self.governor))
     }
 
-    async fn refresh_file_reference(&self, doc: &DocumentRef) -> Result<DocumentRef, TelegramError> {
-        let cancel = CancellationToken::new();
-        self.admin_admission(&cancel).await?;
+    async fn refresh_file_reference(
+        &self,
+        doc: &DocumentRef,
+        cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<DocumentRef, TelegramError> {
+        let dl_fut = async {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(dl_fut);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
+            _ = &mut dl_fut => return Err(TelegramError::DeadlineExceeded),
+            r = self.admin_admission(&cancel) => r?,
+        }
         let client = self.client()?;
-        // 30.10 fix: the old code called `self.input_peer(doc.channel_id)?`
-        // purely for an UNUSED binding — and input_peer FAILS with
-        // non-retriable ChannelAccessDenied whenever the channel hash is not
-        // in the in-memory cache (fresh app session, playback started before
-        // any discovery/sync). That aborted every reference refresh with a
-        // misleading CHANNEL_PRIVATE. Now: look the hash up directly; when
-        // missing (or zero), learn it ONCE via a dialog re-scan — the exact
-        // recovery the G-1 path intends — and proceed with the fresh hash.
         let mut access_hash = {
             let m = self.channel_hashes.lock().unwrap();
             m.get(&doc.channel_id).copied().unwrap_or(0)
         };
         if access_hash == 0 {
-            access_hash = self.re_resolve_channel_fresh(doc.channel_id).await?;
+            access_hash = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
+                _ = &mut dl_fut => return Err(TelegramError::DeadlineExceeded),
+                r = self.re_resolve_channel_fresh(doc.channel_id) => r?,
+            };
             if access_hash == 0 {
                 return Err(TelegramError::ChannelAccessDenied);
             }
         }
-        let msgs = client
-            .invoke(&tl::functions::channels::GetMessages {
+        let msgs = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
+            _ = &mut dl_fut => return Err(TelegramError::DeadlineExceeded),
+            r = client.invoke(&tl::functions::channels::GetMessages {
                 channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
                     channel_id: doc.channel_id,
                     access_hash,
                 }),
                 id: vec![tl::enums::InputMessage::Id(tl::types::InputMessageId { id: doc.message_id as i32 })],
-            })
-            .await
-            .map_err(|e| Self::map_err(&e))?;
+            }) => r.map_err(|e| Self::map_err(&e))?,
+        };
         // channels.GetMessages on a CHANNEL usually replies
         // messages.channelMessages (sometimes messagesSlice); unwrap every
         // shape instead of only messages.messages.
@@ -1051,7 +1197,10 @@ impl TelegramTransport for LiveTransport {
                 reply_to: None,
                 media: input_doc,
                 message: String::new(),
-                random_id: file_id.unsigned_abs() as i32 as i64,
+                random_id: {
+                    use rand::RngCore;
+                    rand::rngs::OsRng.next_u64() as i64
+                },
                 reply_markup: None,
                 entities: None,
                 schedule_date: None,
@@ -1191,38 +1340,37 @@ impl TelegramTransport for LiveTransport {
                 },
             );
             let total = doc.size as u64;
-            let mut bytes = Vec::with_capacity(total as usize);
+            // S10: bound initial allocation and reject oversized metadata documents.
+            const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
+            if total as usize > MAX_METADATA_BYTES {
+                return Err(TelegramError::Other(format!(
+                    "metadata document exceeds {MAX_METADATA_BYTES} bytes ({total})"
+                )));
+            }
+            let doc_id_str = doc.id.to_string();
+            let mut bytes = Vec::with_capacity((total as usize).min(4 << 20));
             let mut offset = 0u64;
             while offset < total {
-                // 3.9: manifest/document downloads are GetFile reads — they
-                // share the account read budget with playback (this is the
-                // traffic that previously starved the first-play records).
                 let _permit = self.read_admission(&cancel).await?;
-                // GetFile replies embed the requested blob in the RPC
-                // response; at 1 MB the MTProto frame exceeds grammers'
-                // Message::MAX_BODY_SIZE and the deserializer asserts
-                // (manual_tl.rs:91). Cap at 512 KB like grammers' own
-                // downloader MAX_CHUNK_SIZE.
-                // Fixed legal chunk (grammers' downloader does the same):
-                // a "remaining" limit of < 4096 bytes (small manifest/
-                // snapshot tails) is rejected by Telegram with
-                // LIMIT_INVALID. Telegram returns fewer bytes near EOF;
-                // trim locally.
                 let len = 524288i32;
-                let r: tl::types::upload::File = client
-                    .invoke(&tl::functions::upload::GetFile {
-                        precise: false,
-                        cdn_supported: false,
-                        location: location.clone(),
-                        offset: offset as i64,
-                        limit: len,
-                    })
+                let req = tl::functions::upload::GetFile {
+                    precise: false,
+                    cdn_supported: false,
+                    location: location.clone(),
+                    offset: offset as i64,
+                    limit: len,
+                };
+                // P0-5: route metadata document reads through the cross-DC helper.
+                let r: tl::types::upload::File = self
+                    .invoke_get_file_with_dc(&doc_id_str, &req, &cancel)
                     .await
-                    .map_err(|e| Self::map_err(&e))
                     .and_then(|res| match res {
                         tl::enums::upload::File::File(f) => Ok(f),
                         tl::enums::upload::File::CdnRedirect(_) => Err(TelegramError::CdnRedirect),
                     })?;
+                if bytes.len().saturating_add(r.bytes.len()) > MAX_METADATA_BYTES {
+                    return Err(TelegramError::Other("metadata document exceeded 64 MiB cap".into()));
+                }
                 bytes.extend_from_slice(&r.bytes);
                 offset += r.bytes.len() as u64;
                 if r.bytes.is_empty() {
@@ -1258,4 +1406,73 @@ fn first_message_id(updates: &mut tl::enums::Updates) -> Option<i64> {
         }
     }
     None
+}
+
+/// P1-4: extract the finalized `UploadedDocument` straight from `SendMedia`'s
+/// returned updates so we skip a second `channels.getMessages` call.
+fn first_uploaded_document(channel_id: i64, updates: &tl::enums::Updates) -> Option<UploadedDocument> {
+    let updates_vec: &[tl::enums::Update] = match updates {
+        tl::enums::Updates::Updates(u) => &u.updates,
+        tl::enums::Updates::Combined(u) => &u.updates,
+        _ => return None,
+    };
+    for u in updates_vec {
+        let msg = match u {
+            tl::enums::Update::NewMessage(nm) => &nm.message,
+            tl::enums::Update::NewChannelMessage(nm) => &nm.message,
+            _ => continue,
+        };
+        if let tl::enums::Message::Message(inner) = msg {
+            if let Some(tl::enums::MessageMedia::Document(d)) = &inner.media {
+                if let Some(tl::enums::Document::Document(doc)) = &d.document {
+                    return Some(UploadedDocument {
+                        channel_id,
+                        message_id: inner.id as i64,
+                        document_id: doc.id.to_string(),
+                        access_hash: doc.access_hash.to_string(),
+                        file_reference_b64: base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            &doc.file_reference,
+                        ),
+                        size: doc.size as u64,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod rpc_mapping_tests {
+    use super::*;
+
+    fn rpc(code: i32, name: &str, value: Option<u32>) -> gc::InvocationError {
+        gc::InvocationError::Rpc(grammers_mtsender::RpcError {
+            code,
+            name: name.to_string(),
+            value,
+            caused_by: None,
+        })
+    }
+
+    #[test]
+    fn p0_2_maps_rpc_value_errors() {
+        assert!(matches!(
+            LiveTransport::map_err(&rpc(420, "FLOOD_WAIT", Some(31))),
+            TelegramError::FloodWait { wait_s: 31 }
+        ));
+        assert!(matches!(
+            LiveTransport::map_err(&rpc(420, "FLOOD_PREMIUM_WAIT", Some(12))),
+            TelegramError::SpeedCapped { wait_s: 12 }
+        ));
+        assert!(matches!(
+            LiveTransport::map_err(&rpc(303, "FILE_MIGRATE", Some(4))),
+            TelegramError::Migrate { dc: 4 }
+        ));
+        assert!(matches!(
+            LiveTransport::map_err(&rpc(400, "FILE_PART_MISSING", Some(7))),
+            TelegramError::PartMissing { part: 7 }
+        ));
+    }
 }

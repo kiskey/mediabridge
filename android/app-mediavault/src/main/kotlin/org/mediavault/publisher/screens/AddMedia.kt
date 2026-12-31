@@ -120,7 +120,7 @@ fun AddMediaScreen(
         infoLine = null
         scope.launch(Dispatchers.IO) {
             try {
-                val pfd = context.contentResolver.openFileDescriptor(candidate.uri, "r")
+                val pfd = ffi { context.contentResolver.openFileDescriptor(candidate.uri, "r") }
                     ?: throw MvException("""{"domain":"mv","code":"E_IO","kind":"runtime","detail":"Unable to open selected file descriptor","retriable":false}""")
                 val copied = ffi { core.safCopy(candidate.name, pfd) }
                 val parsedJson = ffi { core.metaParse(candidate.name) }
@@ -137,6 +137,13 @@ fun AddMediaScreen(
                 }
             } catch (e: MvException) {
                 withContext(Dispatchers.Main) { busy = false; busyStage = ""; error = e }
+            } catch (e: Exception) {
+                val detail = escapeJsonString(e.message ?: e.javaClass.simpleName)
+                withContext(Dispatchers.Main) {
+                    busy = false
+                    busyStage = ""
+                    error = MvException("""{"domain":"mv","code":"E_IO","kind":"runtime","detail":$detail,"retriable":false}""")
+                }
             }
         }
     }
@@ -155,7 +162,7 @@ fun AddMediaScreen(
                     busyStage = "Preparing ${idx + 1} of ${queue.size}: ${item.name}"
                 }
                 try {
-                    val pfd = context.contentResolver.openFileDescriptor(item.uri, "r")
+                    val pfd = ffi { context.contentResolver.openFileDescriptor(item.uri, "r") }
                         ?: throw MvException("""{"domain":"mv","code":"E_IO","kind":"runtime","detail":"Unreadable URI for ${item.name}","retriable":false}""")
                     val copied = ffi { core.safCopy(item.name, pfd) }
                     val parsedJson = ffi { core.metaParse(item.name) }
@@ -163,6 +170,8 @@ fun AddMediaScreen(
                     stagedCount++
                 } catch (e: MvException) {
                     failures += "${item.name}: ${e.headline}"
+                } catch (e: Exception) {
+                    failures += "${item.name}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
             withContext(Dispatchers.Main) {
@@ -642,6 +651,22 @@ fun AddMediaScreen(
                         )
                     }
                 }
+            }
+
+            val playbackHint = remember(activeName, form.container.value) {
+                val lowerName = activeName.orEmpty().lowercase()
+                val container = form.container.value.lowercase()
+                buildList {
+                    if (container.isNotBlank() && container !in setOf("mp4", "mkv", "webm", "m4v", "mov")) {
+                        add("Container '$container' may not play in the built-in Android player.")
+                    }
+                    if (Regex("""\b(dts|dts-hd|truehd|atmos)\b""").containsMatchIn(lowerName)) {
+                        add("DTS/TrueHD audio may play silently on Android devices without a compatible decoder.")
+                    }
+                }.joinToString(" ")
+            }
+            if (playbackHint.isNotBlank()) {
+                InfoBanner(playbackHint, BannerTone.Warn)
             }
 
             Card(Modifier.fillMaxWidth().testTag("stage_summary_card")) {

@@ -1,3 +1,4 @@
+
 //! mv-http: media Range server (SRD §16) + Stremio add-on endpoints (SRD §15).
 //!
 //! Playback-audit §6 (P2): HTTP-level counters — independent of Telegram
@@ -27,6 +28,11 @@ use tokio_util::sync::CancellationToken;
 /// v3.6 §0.2 (SB-102 remainder): a streaming media body — the assembled
 /// records as they complete, one item per covering record.
 pub type RecordStream = Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>;
+
+/// S4: typed streaming body preserving EngineError so cold-start failures
+/// distinguish transient (503 + Retry-After) from permanent (502) errors.
+pub type TypedRecordStream =
+    Pin<Box<dyn Stream<Item = Result<Bytes, mv_engine::EngineError>> + Send>>;
 
 /// What the HTTP layer needs from the app. Implemented by streambridge (and
 /// by tests over a fake backing store).
@@ -62,6 +68,31 @@ pub trait ServerCore: Send + Sync {
         let bytes = self.read_range(release_id, start, length, cancel).await?;
         Ok(Box::pin(stream::once(async move { Ok(bytes) })))
     }
+    /// S4: typed counterpart to `read_range_stream` preserving `EngineError`.
+    /// Default delegates to `read_range_stream`, wrapping string errors.
+    async fn read_range_stream_typed(
+        &self,
+        release_id: &str,
+        start: u64,
+        length: u64,
+        cancel: CancellationToken,
+    ) -> Result<TypedRecordStream, mv_engine::EngineError> {
+        let rs = self
+            .read_range_stream(release_id, start, length, cancel)
+            .await
+            .map_err(|e| {
+                mv_engine::EngineError::Telegram(mv_telegram::TelegramError::Other(e))
+            })?;
+        Ok(Box::pin(rs.map(|item| {
+            item.map_err(|e| {
+                mv_engine::EngineError::Telegram(mv_telegram::TelegramError::Other(e))
+            })
+        })))
+    }
+    /// S3: remaining cooldown (ms) on the shared Telegram read governor class.
+    fn read_cooldown_remaining_ms(&self) -> u64 {
+        0
+    }
     fn manifest_of(&self, release_id: &str) -> Option<Arc<Manifest>>;
 }
 
@@ -94,6 +125,8 @@ impl<S: Stream + Unpin> Stream for CancelOnDrop<S> {
 impl<S> Drop for CancelOnDrop<S> {
     fn drop(&mut self) {
         self.token.cancel();
+        // C6: explicitly release the admission permit immediately on drop/cancel.
+        self.permit.take();
     }
 }
 
@@ -433,6 +466,10 @@ pub async fn media_handler_gated(
                 count_status(resp.status());
                 return resp;
             }
+            Err(RangeParseError::Invalid) => {
+                // S10 / RFC 7233: ignore syntactically invalid Range header and serve 200 OK.
+                (StatusCode::OK, 0, n)
+            }
             Err(_) => {
                 let mut h = HeaderMap::new();
                 h.insert(
@@ -446,19 +483,32 @@ pub async fn media_handler_gated(
             }
         },
     };
-    // 30.8 audit §4.3: admission gate — at most `max_concurrent_range_requests`
-    // media bodies may be in flight process-wide. The permit is held for the
-    // lifetime of the response body (moved into the body wrapper), so the cap
-    // covers the whole streamed transfer, not just the setup phase.
+    // S3: fail fast with exact Retry-After when the account read class is in a
+    // long cooldown (> 2 s), avoiding a dead spinner for the full cold_start.
+    let cooldown_ms = core.read_cooldown_remaining_ms();
+    if cooldown_ms > 2_000 {
+        let retry_s = cooldown_ms.div_ceil(1_000).clamp(1, 600);
+        let mut h = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(&retry_s.to_string()) {
+            h.insert(header::RETRY_AFTER, v);
+        }
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        let resp = (StatusCode::SERVICE_UNAVAILABLE, h).into_response();
+        count_status(resp.status());
+        return resp;
+    }
+    // S3 / 30.8 audit §4.3: admission gate — wait at most min(cold_start, 2 s)
+    // so saturated open-ended bodies answer 503 promptly instead of stalling.
+    let admission_wait = deadlines.cold_start.min(std::time::Duration::from_secs(2));
     let permit = match admission {
         Some(sem) => {
-            let acquired = tokio::time::timeout(deadlines.cold_start, sem.clone().acquire_owned()).await;
+            let acquired = tokio::time::timeout(admission_wait, sem.clone().acquire_owned()).await;
             match acquired {
                 Ok(Ok(p)) => Some(p),
                 Ok(Err(_closed)) => None, // semaphore closed: serve ungated
                 Err(_elapsed) => {
                     tracing::warn!(
-                        "range admission queue exceeded cold-start window at {start}+{length}"
+                        "range admission queue exceeded wait window ({admission_wait:?}) at {start}+{length}"
                     );
                     let mut h = HeaderMap::new();
                     h.insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
@@ -490,17 +540,15 @@ pub async fn media_handler_gated(
         let cancel2 = cancel.clone();
         let setup_and_first = async move {
             let record_stream = core
-                .read_range_stream(&release_id, start, length, cancel2)
+                .read_range_stream_typed(&release_id, start, length, cancel2)
                 .await?;
             use futures::StreamExt;
-            Ok::<_, String>(record_stream.into_future().await)
+            Ok::<_, mv_engine::EngineError>(record_stream.into_future().await)
         };
         tokio::time::timeout(deadlines.cold_start, setup_and_first).await
     };
     let (first, rest) = match first_and_rest {
         Err(_elapsed) => {
-            // audit §5.4: cancelling here is REQUIRED — the dropped stream
-            // alone does not reliably abort workers that are mid-await.
             cancel.cancel();
             tracing::warn!(
                 "media cold-start deadline exceeded ({:?}) at {start}+{length} (engine init, governor cooldown or slow first record)",
@@ -516,27 +564,25 @@ pub async fn media_handler_gated(
         Ok(Err(e)) => {
             cancel.cancel();
             tracing::warn!("media read failed at {start}+{length}: {e}");
-            let resp = StatusCode::BAD_GATEWAY.into_response();
+            let resp = error_response_for_engine(&e);
             count_status(resp.status());
             return resp;
         }
         Ok(Ok(fr)) => fr,
     };
     let body = match first {
-        // zero-length range (empty release): empty body, nothing to stream
         None => Body::empty(),
-        // cold-start failure before any byte was sent: clean 502 (audit §5.4:
-        // cancel the engine/Telegram workers explicitly)
         Some(Err(e)) => {
             cancel.cancel();
             tracing::warn!("media read failed at {start}+{length}: {e}");
-            let resp = StatusCode::BAD_GATEWAY.into_response();
+            let resp = error_response_for_engine(&e);
             count_status(resp.status());
             return resp;
         }
         Some(Ok(chunk)) => {
+            let rest_str: RecordStream = Box::pin(rest.map(|r| r.map_err(|e| e.to_string())));
             let guarded_rest =
-                with_idle_deadline(rest, deadlines.mid_stream_idle, cancel.clone());
+                with_idle_deadline(rest_str, deadlines.mid_stream_idle, cancel.clone());
             let cancel_on_drop = CancelOnDrop {
                 token: cancel,
                 permit,
@@ -592,6 +638,39 @@ pub fn router(core: Arc<dyn ServerCore>, addon_id: String, advertise: String, po
     router_with_deadlines(core, addon_id, advertise, port, StreamingDeadlines::default())
 }
 
+/// S4: classify typed engine errors into retriable 503 (+ Retry-After) vs 502.
+pub fn error_response_for_engine(err: &mv_engine::EngineError) -> Response {
+    use mv_engine::EngineError as E;
+    use mv_telegram::TelegramError as T;
+    let transient = matches!(
+        err,
+        E::Telegram(
+            T::DeadlineExceeded
+                | T::Cancelled
+                | T::Timeout(_)
+                | T::FloodWait { .. }
+                | T::SpeedCapped { .. }
+                | T::Network(_)
+        )
+    );
+    if transient {
+        let retry_after = match err {
+            E::Telegram(T::FloodWait { wait_s } | T::SpeedCapped { wait_s }) if *wait_s > 0 => {
+                (*wait_s).clamp(1, 600).to_string()
+            }
+            _ => "5".to_string(),
+        };
+        let mut h = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(&retry_after) {
+            h.insert(header::RETRY_AFTER, v);
+        }
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        (StatusCode::SERVICE_UNAVAILABLE, h).into_response()
+    } else {
+        StatusCode::BAD_GATEWAY.into_response()
+    }
+}
+
 /// Build the full add-on router with explicit streaming deadlines AND the
 /// 30.8 audit §4.3 range-request admission gate
 /// (`playback.max_concurrent_range_requests` — previously a dead setting).
@@ -603,10 +682,31 @@ pub fn router_with_limits(
     deadlines: StreamingDeadlines,
     max_concurrent_range_requests: usize,
 ) -> Router {
+    router_with_config(
+        core,
+        addon_id,
+        advertise,
+        port,
+        deadlines,
+        max_concurrent_range_requests,
+        None,
+    )
+}
+
+/// S8: full router builder with optional LAN bearer/query token enforced on `/stremio/*`.
+pub fn router_with_config(
+    core: Arc<dyn ServerCore>,
+    addon_id: String,
+    advertise: String,
+    port: u16,
+    deadlines: StreamingDeadlines,
+    max_concurrent_range_requests: usize,
+    lan_token: Option<String>,
+) -> Router {
     let admission = Some(Arc::new(tokio::sync::Semaphore::new(
         max_concurrent_range_requests.max(1),
     )));
-    build_router(core, addon_id, advertise, port, deadlines, admission)
+    build_router(core, addon_id, advertise, port, deadlines, admission, lan_token)
 }
 
 /// Build the full add-on router with explicit streaming deadlines.
@@ -617,7 +717,30 @@ pub fn router_with_deadlines(
     port: u16,
     deadlines: StreamingDeadlines,
 ) -> Router {
-    build_router(core, addon_id, advertise, port, deadlines, None)
+    build_router(core, addon_id, advertise, port, deadlines, None, None)
+}
+
+fn check_lan_token(req_headers: &HeaderMap, query: Option<&str>, expected: &Option<String>) -> bool {
+    let Some(token) = expected.as_deref().filter(|t| !t.is_empty()) else {
+        return true;
+    };
+    if let Some(auth) = req_headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(bearer) = auth.strip_prefix("Bearer ") {
+            if bearer == token {
+                return true;
+            }
+        }
+    }
+    if let Some(q) = query {
+        for part in q.split('&') {
+            if let Some(v) = part.strip_prefix("token=") {
+                if urldecode(v) == token {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn build_router(
@@ -627,8 +750,9 @@ fn build_router(
     port: u16,
     deadlines: StreamingDeadlines,
     admission: Option<Arc<tokio::sync::Semaphore>>,
+    lan_token: Option<String>,
 ) -> Router {
-    Router::new()
+    let stremio_router = Router::new()
         .route(
             "/stremio/manifest.json",
             {
@@ -719,6 +843,17 @@ fn build_router(
                 })
             },
         )
+        .layer(axum::middleware::from_fn(move |req: Request, next: axum::middleware::Next| {
+            let lan_token = lan_token.clone();
+            async move {
+                if check_lan_token(req.headers(), req.uri().query(), &lan_token) {
+                    next.run(req).await
+                } else {
+                    cors((StatusCode::UNAUTHORIZED, "lan token required").into_response())
+                }
+            }
+        }));
+    stremio_router
         .route(
             // Playback-audit P1: server liveness probe. The route lives inside
             // the axum task itself, so a response proves the task is alive and

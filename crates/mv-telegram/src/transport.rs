@@ -1,3 +1,4 @@
+
 //! TelegramTransport trait (SRD §20) + journal sink.
 
 use crate::error::TelegramError;
@@ -29,6 +30,15 @@ pub trait UploadJournalSink: Send + Sync {
     /// upload, if any. Lets a crashed publish reuse the uploaded document
     /// instead of posting a duplicate (MV-102). Default = None.
     fn resume_uploaded(&self) -> Option<UploadedDocument> {
+        None
+    }
+    /// U2: discard stale upload session state (file_id, ack bitmap, posted doc)
+    /// so a fresh upload session can start after FILE_ID_INVALID / missing parts.
+    fn reset_session(&self) {}
+    /// U9: persist the 64-bit random_id chosen for SendMedia finalization so retries stay idempotent.
+    fn note_random_id(&self, _random_id: i64) {}
+    /// U9: retrieve the persisted 64-bit random_id for SendMedia finalization, if any.
+    fn resume_random_id(&self) -> Option<i64> {
         None
     }
 }
@@ -79,7 +89,8 @@ pub trait TelegramTransport: Send + Sync {
     /// v3.6 (review §2A): after ALL parts are acked, post the document
     /// message and return its coordinates. `md5_hex` is the engine-computed
     /// md5 over the full plaintext part stream (small files only; empty
-    /// string for big files).
+    /// string for big files). `random_id` is a persistent 64-bit idempotency key (U9).
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_upload(
         &self,
         channel: &ChannelRef,
@@ -87,6 +98,7 @@ pub trait TelegramTransport: Send + Sync {
         total_parts: i32,
         big: bool,
         md5_hex: &str,
+        random_id: i64,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<UploadedDocument, TelegramError>;
     /// Fetch `length` bytes at `offset` (pre-aligned by the engine: offset % 4096 == 0,
@@ -99,7 +111,12 @@ pub trait TelegramTransport: Send + Sync {
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<bytes::Bytes, TelegramError>;
     /// Refresh a perishable file reference via channels.getMessages-class calls.
-    async fn refresh_file_reference(&self, doc: &DocumentRef) -> Result<DocumentRef, TelegramError>;
+    async fn refresh_file_reference(
+        &self,
+        doc: &DocumentRef,
+        cancel: tokio_util::sync::CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<DocumentRef, TelegramError>;
     /// Enumerate metadata-channel document payloads after `after_message_id`
     /// (SRD §12.7 sync cursor). Returns `(message_id, full document bytes)` in
     /// ascending message_id order, at most `limit` items per call (≤ 100 on
@@ -132,5 +149,10 @@ pub trait TelegramTransport: Send + Sync {
     /// member of. Implementations re-resolve the channel by id (dialog scan /
     /// cached peer hash) and return the FRESH access hash so the engine can
     /// rebuild the DocumentRef and retry. Mock: no-op (hash never validated).
-    async fn re_resolve_channel(&self, channel_id: i64) -> Result<i64, TelegramError>;
+    async fn re_resolve_channel(
+        &self,
+        channel_id: i64,
+        cancel: tokio_util::sync::CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<i64, TelegramError>;
 }

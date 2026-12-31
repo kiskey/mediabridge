@@ -229,8 +229,9 @@ class MvAndroidCore(dataDir: String) {
     external fun nativeIdentityCreate(): String?
     external fun nativeIdentityShow(): String?
     external fun nativeIdentityRotate(): String?
+    external fun nativeIdentityRotationStatement(index: Long): String?
     external fun nativeIdentityBackup(passphrase: String): ByteArray?
-    external fun nativeIdentityRestore(bytes: ByteArray, passphrase: String): String?
+    external fun nativeIdentityRestore(bytes: ByteArray, passphrase: String, confirmOverwrite: Boolean): String?
 
     // telegram (A4/A5 — staged login L1)
     external fun nativeTgStatus(): String?
@@ -311,10 +312,12 @@ class MvAndroidCore(dataDir: String) {
     fun identityCreate(): String = reqStr("nativeIdentityCreate", nativeIdentityCreate())
     fun identityShow(): String = reqStr("nativeIdentityShow", nativeIdentityShow())
     fun identityRotate(): String = reqStr("nativeIdentityRotate", nativeIdentityRotate())
+    fun identityRotationStatement(index: Long): String =
+        decodeJsonString(reqStr("nativeIdentityRotationStatement", nativeIdentityRotationStatement(index)))
     fun identityBackup(passphrase: String): ByteArray =
         reqBytes("nativeIdentityBackup", nativeIdentityBackup(passphrase))
-    fun identityRestore(bytes: ByteArray, passphrase: String): String =
-        reqStr("nativeIdentityRestore", nativeIdentityRestore(bytes, passphrase))
+    fun identityRestore(bytes: ByteArray, passphrase: String, confirmOverwrite: Boolean = false): String =
+        reqStr("nativeIdentityRestore", nativeIdentityRestore(bytes, passphrase, confirmOverwrite))
 
     fun tgStatus(): String = reqStr("nativeTgStatus", nativeTgStatus())
     fun tgSetup(apiId: Long, apiHash: String): Boolean =

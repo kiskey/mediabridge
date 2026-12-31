@@ -598,11 +598,11 @@ fun SettingsScreen(
                         aiKey,
                     )
                 }
+                val refreshed = if (editingRaw) ffi { core.configGet() } else null
                 withContext(Dispatchers.Main) {
                     busy = false
                     snapshot = updated
-                    if (editingRaw) {
-                        val refreshed = ffi { core.configGet() }
+                    if (refreshed != null) {
                         config = refreshed
                         draft = if (revealSecrets) refreshed else ConfigSecretCodec.redactTomlForDisplay(refreshed)
                     }
@@ -770,10 +770,7 @@ fun SettingsScreen(
 
             if (snapshot != null) {
                 val snap = snapshot!!
-                val aiKeyConfigured = run {
-                    val k = snap.values.optJSONObject("ai")?.opt("api_key")
-                    k != null && k != org.json.JSONObject.NULL && k.toString() == "true"
-                }
+                val aiKeyConfigured = parseAiKeyConfigured(snap.values)
                 MvTypedSettingsSection(
                     core = core,
                     values = snap.values,
@@ -859,3 +856,10 @@ fun SettingsScreen(
         )
     }
 }
+
+internal fun parseAiKeyConfigured(values: JSONObject): Boolean {
+    val k = values.optJSONObject("ai")?.opt("api_key") ?: return false
+    if (k == JSONObject.NULL) return false
+    return runCatching { JSONObject(k.toString()).optBoolean("configured") }.getOrDefault(false)
+}
+

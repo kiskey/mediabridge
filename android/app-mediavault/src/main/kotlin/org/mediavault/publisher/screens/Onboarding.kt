@@ -171,8 +171,9 @@ fun IdentityScreen(
     var passphrase by remember { mutableStateOf("") }
     var showRestore by remember { mutableStateOf(startOnRestore) }
     var showRotationSection by remember { mutableStateOf(false) }
-    var rotationStep by remember { mutableIntStateOf(0) } // 0 idle, 1 confirm, 2 final confirm
+    var rotationStep by remember { mutableIntStateOf(0) } // unused while rotation publish is disabled
     var rotationStatementB64 by remember { mutableStateOf<String?>(null) }
+    var pendingRestoreConfirm by remember { mutableStateOf<Pair<ByteArray, String>?>(null) }
 
     WindowSecureEffect(true)
 
@@ -196,7 +197,9 @@ fun IdentityScreen(
         if (uri != null && data != null) {
             scope.launch(Dispatchers.IO) {
                 try {
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(data) }
+                    val out = context.contentResolver.openOutputStream(uri)
+                        ?: throw java.io.IOException("Unable to open output stream for selected backup destination.")
+                    out.use { it.write(data) }
                     pendingBackup.value = null
                     context.getSharedPreferences("mv_ui", Activity.MODE_PRIVATE)
                         .edit().putBoolean("identity_backed_up", true).apply()
@@ -223,7 +226,14 @@ fun IdentityScreen(
                 if (data.isEmpty()) {
                     throw MvException("""{"domain":"mv","code":"E_IO","kind":"usage","detail":"Selected backup file is empty or unreadable.","retriable":false}""")
                 }
-                val json = ffi { core.identityRestore(data, passphrase) }
+                val exists = runCatching { core.identityExists() }.getOrDefault(false)
+                if (exists) {
+                    withContext(Dispatchers.Main) {
+                        pendingRestoreConfirm = data to passphrase
+                    }
+                    return@launch
+                }
+                val json = ffi { core.identityRestore(data, passphrase, confirmOverwrite = false) }
                 context.getSharedPreferences("mv_ui", Activity.MODE_PRIVATE)
                     .edit().putBoolean("identity_backed_up", true).apply()
                 withContext(Dispatchers.Main) {
@@ -379,11 +389,32 @@ fun IdentityScreen(
                     ) { Text(if (showRotationSection) "Hide key maintenance" else "Advanced key maintenance") }
 
                     if (showRotationSection) {
-                        OutlinedButton(
-                            enabled = !busy,
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("identity_rotate_button"),
-                            onClick = { rotationStep = 1 },
-                        ) { Text("Rotate signing key") }
+                        Text(
+                            "Key rotation is disabled in this build until signed rotation statement publishing is available.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val historyCount = i.optInt("key_history", 0)
+                        if (historyCount > 0) {
+                            OutlinedButton(
+                                enabled = !busy,
+                                modifier = Modifier.heightIn(min = 48.dp).testTag("identity_view_rotation_button"),
+                                onClick = {
+                                    busy = true
+                                    scope.launch(Dispatchers.IO) {
+                                        try {
+                                            val stmt = ffi { core.identityRotationStatement((historyCount - 1).toLong()) }
+                                            withContext(Dispatchers.Main) {
+                                                busy = false
+                                                rotationStatementB64 = stmt.takeIf { it.isNotBlank() }
+                                            }
+                                        } catch (e: MvException) {
+                                            withContext(Dispatchers.Main) { busy = false; error = e }
+                                        }
+                                    }
+                                },
+                            ) { Text("Show latest rotation statement") }
+                        }
                         if (!showRestore) {
                             TextButton(
                                 onClick = { showRestore = true },
@@ -413,37 +444,35 @@ fun IdentityScreen(
         }
     }
 
-    if (rotationStep == 1) {
+    val restoreConfirm = pendingRestoreConfirm
+    if (restoreConfirm != null) {
         ConfirmDialog(
-            title = "Rotate publisher signing key?",
-            body = "Rotating generates a new Ed25519 key and a signed statement that must be published to your metadata channel.",
-            confirmText = "Continue",
-            onConfirm = { rotationStep = 2 },
-            onDismiss = { rotationStep = 0 },
-        )
-    } else if (rotationStep == 2) {
-        ConfirmDialog(
-            title = "Confirm key rotation",
-            body = "Make sure you have a current backup. Proceed with rotating your signing key now?",
-            confirmText = "Rotate now",
+            title = "Replace existing publisher identity?",
+            body = "An identity already exists on this device. Replacing it permanently overwrites your current signing key unless you exported a backup first.",
+            confirmText = "Overwrite identity",
             onConfirm = {
-                rotationStep = 0
+                pendingRestoreConfirm = null
                 busy = true
+                val (data, pw) = restoreConfirm
                 scope.launch(Dispatchers.IO) {
                     try {
-                        val obj = JSONObject(ffi { core.identityRotate() })
+                        val json = ffi { core.identityRestore(data, pw, confirmOverwrite = true) }
+                        context.getSharedPreferences("mv_ui", Activity.MODE_PRIVATE)
+                            .edit().putBoolean("identity_backed_up", true).apply()
                         withContext(Dispatchers.Main) {
                             busy = false
-                            info = obj.optJSONObject("identity") ?: info
-                            rotationStatementB64 = obj.optString("statement_b64").takeIf { it.isNotBlank() }
-                            okLine = "Key rotated. Back up your identity again and publish the signed statement."
+                            info = JSONObject(json)
+                            showRestore = false
+                            okLine = "Identity restored."
+                            error = null
                         }
                     } catch (e: MvException) {
                         withContext(Dispatchers.Main) { busy = false; error = e }
                     }
                 }
             },
-            onDismiss = { rotationStep = 0 },
+            onDismiss = { pendingRestoreConfirm = null },
         )
     }
+    if (rotationStep < 0) { /* rotation disabled until publish step exists (A8) */ }
 }

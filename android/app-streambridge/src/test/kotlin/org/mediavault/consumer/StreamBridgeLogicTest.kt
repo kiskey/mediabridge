@@ -240,4 +240,73 @@ class StreamBridgeLogicTest {
         assertNull(org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(emptyMap<String, List<String>>()))
         assertNull(org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(null))
     }
+
+    @Test
+    fun serveCoordinatorOnStoppedClearsRunningState() {
+        ServeCoordinator.onUpdated(
+            org.mediavault.core.ServeStatusInfo(
+                running = true,
+                bind = "127.0.0.1",
+                port = 9750,
+                stremioUrl = "http://127.0.0.1:9750/stremio/manifest.json",
+                lan = false,
+            ),
+        )
+        assertTrue(ServeCoordinator.state.value.running)
+
+        ServeCoordinator.onStopped("Local add-on server stopped")
+        assertFalse(ServeCoordinator.state.value.running)
+        assertFalse(ServeCoordinator.state.value.starting)
+        assertEquals("Local add-on server stopped", ServeCoordinator.state.value.error)
+    }
+
+    @Test
+    fun cooldownAwareLoadErrorPolicyFailsFastOn404AndHonorsRetryAfterOn503() {
+        val policy = org.mediavault.consumer.screens.CooldownAwareLoadErrorPolicy()
+        assertEquals(12, policy.getMinimumLoadableRetryCount(androidx.media3.common.C.DATA_TYPE_MEDIA))
+
+        for (code in listOf(404, 410, 416)) {
+            assertEquals(
+                "HTTP $code must fail fast with TIME_UNSET",
+                androidx.media3.common.C.TIME_UNSET,
+                org.mediavault.consumer.screens.resolveHttpRetryDelayMs(
+                    errorCount = 1,
+                    responseCode = code,
+                    headerFields = emptyMap(),
+                ),
+            )
+        }
+
+        assertEquals(
+            7_000L,
+            org.mediavault.consumer.screens.resolveHttpRetryDelayMs(
+                errorCount = 1,
+                responseCode = 503,
+                headerFields = mapOf("Retry-After" to listOf("7")),
+            ),
+        )
+        assertEquals(
+            300_000L,
+            org.mediavault.consumer.screens.resolveHttpRetryDelayMs(
+                errorCount = 1,
+                responseCode = 503,
+                headerFields = mapOf("retry-after" to listOf("300")),
+            ),
+        )
+        assertNull(
+            org.mediavault.consumer.screens.resolveHttpRetryDelayMs(
+                errorCount = 1,
+                responseCode = 502,
+                headerFields = emptyMap(),
+            ),
+        )
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            org.mediavault.consumer.screens.resolveHttpRetryDelayMs(
+                errorCount = 13,
+                responseCode = 503,
+                headerFields = mapOf("Retry-After" to listOf("5")),
+            ),
+        )
+    }
 }

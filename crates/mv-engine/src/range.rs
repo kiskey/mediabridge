@@ -1,3 +1,4 @@
+
 //! Range engine (SRD §14.4–§14.7): bytes → records → objects → Telegram
 //! ranges, with LRU record cache, replica health/circuit breaking, striping,
 //! and bounded prefetch.
@@ -312,6 +313,22 @@ pub struct RangeSource {
     /// 30.8 audit §3.4: singleflight for `refresh_file_reference` shared by
     /// all parallel chunk workers of this engine's record fetches.
     refresh_gate: std::sync::Arc<mv_telegram::engine::RefreshGate>,
+    /// P1-2: small LRU of aligned 512 KiB ciphertext blocks keyed by
+    /// `(document_id, aligned_offset)` so records crossing 512 KiB boundaries
+    /// do not re-download overlapping blocks.
+    raw_block_cache: Arc<std::sync::Mutex<lru::LruCache<(String, u64), bytes::Bytes>>>,
+    /// P1-2: singleflight map for in-flight raw 512 KiB block fetches.
+    raw_block_inflight: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                (String, u64),
+                Arc<tokio::sync::broadcast::Sender<Arc<Result<bytes::Bytes, mv_telegram::TelegramError>>>>,
+            >,
+        >,
+    >,
+    /// S5 / P2-5: bounded async writer channel for disk-cache puts so disk I/O
+    /// never delays returning a fetched record to the player.
+    disk_write_tx: Option<tokio::sync::mpsc::Sender<(String, u64, bytes::Bytes)>>,
 }
 
 /// How long a successful channel re-resolution is trusted before another
@@ -330,11 +347,28 @@ impl RangeSource {
         let rid = release_id_bytes(&manifest)?;
         let np = nonce_prefix_bytes(&manifest)?;
         let ctx = mv_crypto::ReleaseCtx::from_dek(&dek, rid, np);
-        let cap = cfg.record_cache_mib * 1024 * 1024 / MAX_RECORD_WIRE;
+        // S6: size the memory LRU by this release's actual record wire size,
+        // not the 4 MiB maximum.
+        let wire = (manifest.encryption.record_size as usize).saturating_add(16).max(1);
+        let cap = (cfg.record_cache_mib.saturating_mul(1024 * 1024) / wire).max(2);
         let governor = cfg
             .governor
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(mv_telegram::TelegramGovernor::default()));
+        // S5 / P2-5: bounded writer task for disk-cache writes.
+        let disk_write_tx = cfg.disk_cache.as_ref().map(|dc| {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, u64, bytes::Bytes)>(32);
+            let dc = std::sync::Arc::clone(dc);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    while let Some((rid, idx, data)) = rx.recv().await {
+                        let dc = std::sync::Arc::clone(&dc);
+                        let _ = tokio::task::spawn_blocking(move || dc.put(&rid, idx, &data)).await;
+                    }
+                });
+            }
+            tx
+        });
         Ok(Self {
             manifest,
             dek,
@@ -345,7 +379,7 @@ impl RangeSource {
             cfg,
             health,
             record_cache: tokio::sync::Mutex::new(lru::LruCache::new(
-                std::num::NonZeroUsize::new(cap.max(1)).unwrap(),
+                std::num::NonZeroUsize::new(cap).unwrap(),
             )),
             inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_generation: std::sync::atomic::AtomicU64::new(1),
@@ -354,6 +388,11 @@ impl RangeSource {
             doc_refs: std::sync::Mutex::new(std::collections::HashMap::new()),
             channel_resolved_at: std::sync::Mutex::new(std::collections::HashMap::new()),
             refresh_gate: std::sync::Arc::new(mv_telegram::engine::RefreshGate::new()),
+            raw_block_cache: Arc::new(std::sync::Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(RAW_BLOCK_CACHE_SLOTS).unwrap(),
+            ))),
+            raw_block_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            disk_write_tx,
         })
     }
 
@@ -464,19 +503,16 @@ impl RangeSource {
         None
     }
 
-    /// 30.8 audit §6: same lock discipline on the store path — the memory
-    /// LRU is updated under its lock, then RELEASED before the synchronous
-    /// encrypt/write/rename runs on `spawn_blocking`.
+    /// S5 / P2-5: update memory LRU immediately and enqueue the encrypted disk
+    /// write onto the bounded writer channel with `try_send` so disk I/O never
+    /// blocks the playback critical path or queues unbounded tasks.
     async fn cache_store(&self, cache_key: &str, index: u64, b: &bytes::Bytes) {
         {
             let mut cache = self.record_cache.lock().await;
             cache.put(cache_key.to_string(), b.clone());
         }
-        if let Some(dc) = &self.disk_cache {
-            let rid = self.manifest.release_id.clone();
-            let dc = std::sync::Arc::clone(dc);
-            let bb = b.clone();
-            let _ = tokio::task::spawn_blocking(move || dc.put(&rid, index, &bb)).await;
+        if let Some(tx) = &self.disk_write_tx {
+            let _ = tx.try_send((self.manifest.release_id.clone(), index, b.clone()));
         }
     }
 
@@ -741,19 +777,17 @@ impl RangeSource {
             let mut fresh_retried = false;
             loop {
                 let t0 = std::time::Instant::now();
-                let res = mv_telegram::engine::download_range_with_priority(
-                    self.transport.as_ref(),
-                    &self.governor,
-                    Some(&self.refresh_gate),
-                    &doc,
-                    within,
-                    wire_len,
-                    &self.cfg.download,
-                    cancel.clone(),
-                    deadline,
-                    priority,
-                )
-                .await;
+                let res = self
+                    .download_via_raw_block_cache(
+                        &doc,
+                        within,
+                        wire_len,
+                        obj.encrypted_size,
+                        cancel.clone(),
+                        deadline,
+                        priority,
+                    )
+                    .await;
                 // 3.9 §4.4: a background yield is NOT a replica fault — do
                 // not trip the circuit breaker, do not try other replicas,
                 // return immediately (only prefetch/integrity get this and
@@ -815,7 +849,7 @@ impl RangeSource {
                             loc.channel_id,
                             loc.message_id
                         );
-                        match self.ensure_channel_resolved(loc.channel_id).await {
+                        match self.ensure_channel_resolved(loc.channel_id, &cancel, deadline).await {
                             Ok(()) => {}
                             Err(re_err) => {
                                 tracing::warn!("G-1: channel re-resolve failed: {re_err}");
@@ -861,12 +895,203 @@ impl RangeSource {
         Err(last_err.unwrap_or(EngineError::NoHealthyReplica(obj.object_id.clone())))
     }
 
-    /// Freshest known `DocumentRef` for this exact location: a learned
-    /// refresh (from an earlier record's recovery, keyed by exact
-    /// message/document identity) overrides the manifest's embedded
-    /// reference. Never mixes references across messages (30.8 audit §3.1).
+    /// P1-2: assemble `[start, start+length)` of an object from aligned 512 KiB
+    /// ciphertext blocks stored in a bounded LRU with per-block singleflight.
+    /// Prevents the ~1.5x over-download caused by `record_size + 16` misaligning
+    /// with 512 KiB GetFile boundaries.
+    #[allow(clippy::too_many_arguments)]
+    async fn download_via_raw_block_cache(
+        &self,
+        doc: &mv_telegram::DocumentRef,
+        start: u64,
+        length: u64,
+        obj_size: u64,
+        cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
+        priority: mv_telegram::governor::ReadPriority,
+    ) -> Result<bytes::Bytes, mv_telegram::TelegramError> {
+        if length == 0 {
+            return Ok(bytes::Bytes::new());
+        }
+        let end = start.saturating_add(length).min(obj_size);
+        let first_blk = (start / RAW_BLOCK_BYTES) * RAW_BLOCK_BYTES;
+        let last_blk = (end.saturating_sub(1) / RAW_BLOCK_BYTES) * RAW_BLOCK_BYTES;
+        let mut blk_offsets = Vec::new();
+        let mut off = first_blk;
+        while off <= last_blk {
+            blk_offsets.push(off);
+            off = off.saturating_add(RAW_BLOCK_BYTES);
+        }
+        let chunk_workers = self.cfg.download.chunk_workers.clamp(1, 4);
+        let mut stream = futures::stream::iter(blk_offsets.into_iter().map(|blk_off| {
+            let doc = doc.clone();
+            let cancel = cancel.clone();
+            async move {
+                let blk_len = RAW_BLOCK_BYTES.min(obj_size.saturating_sub(blk_off));
+                let data = self
+                    .fetch_raw_block(&doc, blk_off, blk_len, cancel, deadline, priority)
+                    .await?;
+                Ok::<(u64, bytes::Bytes), mv_telegram::TelegramError>((blk_off, data))
+            }
+        }))
+        .buffered(chunk_workers);
+
+        let mut out = bytes::BytesMut::with_capacity((end - start) as usize);
+        while let Some(item) = stream.next().await {
+            let (blk_off, block) = item?;
+            let lo = start.saturating_sub(blk_off).min(block.len() as u64) as usize;
+            let hi = end.saturating_sub(blk_off).min(block.len() as u64) as usize;
+            if hi > lo {
+                out.extend_from_slice(&block[lo..hi]);
+            }
+        }
+        Ok(out.freeze())
+    }
+
+    async fn fetch_raw_block(
+        &self,
+        doc: &mv_telegram::DocumentRef,
+        blk_off: u64,
+        blk_len: u64,
+        cancel: CancellationToken,
+        deadline: Option<std::time::Instant>,
+        priority: mv_telegram::governor::ReadPriority,
+    ) -> Result<bytes::Bytes, mv_telegram::TelegramError> {
+        let key = (doc.document_id.clone(), blk_off);
+        struct RawBlockGuard {
+            map: Arc<
+                std::sync::Mutex<
+                    std::collections::HashMap<
+                        (String, u64),
+                        Arc<tokio::sync::broadcast::Sender<Arc<Result<bytes::Bytes, mv_telegram::TelegramError>>>>,
+                    >,
+                >,
+            >,
+            key: (String, u64),
+            tx: Arc<tokio::sync::broadcast::Sender<Arc<Result<bytes::Bytes, mv_telegram::TelegramError>>>>,
+            active: bool,
+        }
+        impl RawBlockGuard {
+            fn finish(mut self, res: Result<bytes::Bytes, mv_telegram::TelegramError>) {
+                self.active = false;
+                self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+                let _ = self.tx.send(Arc::new(res));
+            }
+        }
+        impl Drop for RawBlockGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    self.active = false;
+                    self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+                    let _ = self.tx.send(Arc::new(Err(mv_telegram::TelegramError::Cancelled)));
+                }
+            }
+        }
+        let mut readmissions = 0u32;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(mv_telegram::TelegramError::Cancelled);
+            }
+            if let Some(hit) = self
+                .raw_block_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+            {
+                if hit.len() as u64 >= blk_len {
+                    return Ok(hit);
+                }
+            }
+            let (guard, mut maybe_rx) = {
+                let mut m = self.raw_block_inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tx) = m.get(&key) {
+                    (None, Some(tx.subscribe()))
+                } else {
+                    let (tx, _) = tokio::sync::broadcast::channel(4);
+                    let tx = Arc::new(tx);
+                    m.insert(key.clone(), Arc::clone(&tx));
+                    (
+                        Some(RawBlockGuard {
+                            map: Arc::clone(&self.raw_block_inflight),
+                            key: key.clone(),
+                            tx,
+                            active: true,
+                        }),
+                        None,
+                    )
+                }
+            };
+            if let Some(mut rx) = maybe_rx {
+                let res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(mv_telegram::TelegramError::Cancelled),
+                    r = rx.recv() => r,
+                };
+                match res {
+                    Ok(shared) => match shared.as_ref() {
+                        Ok(b) => return Ok(b.clone()),
+                        Err(mv_telegram::TelegramError::Cancelled)
+                            if !cancel.is_cancelled() && readmissions < 4 =>
+                        {
+                            readmissions += 1;
+                            continue;
+                        }
+                        Err(mv_telegram::TelegramError::BackgroundYielded)
+                            if priority.is_foreground() && !cancel.is_cancelled() && readmissions < 4 =>
+                        {
+                            readmissions += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e.clone()),
+                    },
+                    Err(_) if readmissions < 4 => {
+                        readmissions += 1;
+                        continue;
+                    }
+                    Err(_) => return Err(mv_telegram::TelegramError::DeadlineExceeded),
+                }
+            }
+            let guard = guard.expect("leader guard present");
+            // Always consult the latest known ref (P1-1) before fetching this block.
+            let fresh_doc = self
+                .refresh_gate
+                .latest(&(doc.channel_id, doc.message_id, doc.document_id.clone()))
+                .unwrap_or_else(|| doc.clone());
+            let res = mv_telegram::engine::download_range_with_priority(
+                self.transport.as_ref(),
+                &self.governor,
+                Some(&self.refresh_gate),
+                &fresh_doc,
+                blk_off,
+                blk_len,
+                &self.cfg.download,
+                cancel.clone(),
+                deadline,
+                priority,
+            )
+            .await;
+            if let Ok(ref b) = res {
+                if b.len() as u64 >= blk_len {
+                    self.raw_block_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .put(key.clone(), b.clone());
+                }
+            }
+            guard.finish(res.clone());
+            return res;
+        }
+    }
+
+    /// Freshest known `DocumentRef` for this exact location: consults
+    /// `RefreshGate::latest` first (P1-1), then learned `doc_refs`, then falls
+    /// back to the manifest's embedded reference.
     fn document_ref_for(&self, loc: &mv_protocol::ObjectLocation) -> mv_telegram::DocumentRef {
         let key = (loc.channel_id, loc.message_id, loc.document_id.clone());
+        if let Some(latest) = self.refresh_gate.latest(&key) {
+            return latest;
+        }
         if let Some(fresh) = self
             .doc_refs
             .lock()
@@ -896,13 +1121,14 @@ impl RangeSource {
             );
     }
 
-    /// Coalesced, TTL-cached channel re-resolution (30.8 audit §3.5). Within
-    /// CHANNEL_RESOLVE_TTL of a previous successful re-resolve for the same
-    /// channel, this is a no-op success (the transport already holds the
-    /// fresh peer hash). Otherwise it asks the transport to re-learn the
-    /// channel's peer hash via a dialog scan. A zero/absent hash is treated
-    /// as a FAILURE — never as a successful refresh.
-    async fn ensure_channel_resolved(&self, channel_id: i64) -> Result<(), mv_telegram::TelegramError> {
+    /// Coalesced, TTL-cached channel re-resolution (30.8 audit §3.5) with
+    /// cancel/deadline and timeout guard (S2).
+    async fn ensure_channel_resolved(
+        &self,
+        channel_id: i64,
+        cancel: &CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), mv_telegram::TelegramError> {
         {
             let m = self.channel_resolved_at.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(at) = m.get(&channel_id) {
@@ -911,7 +1137,23 @@ impl RangeSource {
                 }
             }
         }
-        let hash = self.transport.re_resolve_channel(channel_id).await?;
+        let wait_dur = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(mv_telegram::TelegramError::DeadlineExceeded);
+                }
+                rem.min(std::time::Duration::from_secs(self.cfg.download.timeout_seconds.max(1)))
+            }
+            None => std::time::Duration::from_secs(self.cfg.download.timeout_seconds.max(1)),
+        };
+        let hash = tokio::time::timeout(
+            wait_dur,
+            self.transport
+                .re_resolve_channel(channel_id, cancel.clone(), deadline),
+        )
+        .await
+        .map_err(|_| mv_telegram::TelegramError::DeadlineExceeded)??;
         if hash == 0 {
             tracing::warn!("G-1: channel {channel_id} re-resolution returned no valid peer hash");
             return Err(mv_telegram::TelegramError::Other(format!(
@@ -1032,16 +1274,35 @@ impl RangeSource {
         // fetched ALONE first; records i0+1.. (buffered, `workers` parallel)
         // only START once i0 has COMPLETED — TTFB is never delayed by
         // lookahead traffic.
+        // P0-4: spawn each record fetch onto its own task so Hyper backpressure
+        // or a player pause never freezes an in-flight fetch holding read
+        // permits or singleflight leadership.
         let first_fetch = {
             let this = std::sync::Arc::clone(&this);
             let cancel = cancel.clone();
-            async move { this.fetch_record(i0, cancel).await }
+            async move {
+                tokio::spawn(async move { this.fetch_record(i0, cancel).await })
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(EngineError::Telegram(mv_telegram::TelegramError::Other(
+                            format!("fetch task: {e}"),
+                        )))
+                    })
+            }
         };
         let rest = futures::stream::iter((i0 + 1)..=i1)
             .map(move |i| {
                 let this = std::sync::Arc::clone(&this);
                 let cancel = cancel.clone();
-                async move { this.fetch_record(i, cancel).await }
+                async move {
+                    tokio::spawn(async move { this.fetch_record(i, cancel).await })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(EngineError::Telegram(mv_telegram::TelegramError::Other(
+                                format!("fetch task: {e}"),
+                            )))
+                        })
+                }
             })
             .buffered(workers);
         Box::pin(
@@ -1237,6 +1498,8 @@ pub struct IntegrityReport {
 }
 
 const MAX_RECORD_WIRE: usize = 4 * 1024 * 1024 + 16;
+const RAW_BLOCK_BYTES: u64 = 512 * 1024;
+const RAW_BLOCK_CACHE_SLOTS: usize = 16;
 
 pub fn release_id_bytes(m: &Manifest) -> Result<[u8; 12], ProtocolError> {
     let h = m.release_id.strip_prefix("rl_").ok_or_else(|| ProtocolError::Validation("release_id prefix".into()))?;
@@ -1386,6 +1649,8 @@ mod tests {
         async fn re_resolve_channel(
             &self,
             _channel_id: i64,
+            _cancel: CancellationToken,
+            _deadline: Option<std::time::Instant>,
         ) -> Result<i64, mv_telegram::TelegramError> {
             Ok(1) // nonzero = a valid learned peer hash
         }
@@ -1416,6 +1681,7 @@ mod tests {
             _total_parts: i32,
             _big: bool,
             _md5_hex: &str,
+            _random_id: i64,
             _cancel: CancellationToken,
         ) -> Result<mv_telegram::UploadedDocument, mv_telegram::TelegramError> {
             Err(mv_telegram::TelegramError::Other("upload not used in range tests".into()))
@@ -1451,7 +1717,12 @@ mod tests {
             }
             Ok(bytes::Bytes::from(v))
         }
-        async fn refresh_file_reference(&self, doc: &mv_telegram::DocumentRef) -> Result<mv_telegram::DocumentRef, mv_telegram::TelegramError> {
+        async fn refresh_file_reference(
+            &self,
+            doc: &mv_telegram::DocumentRef,
+            _cancel: CancellationToken,
+            _deadline: Option<std::time::Instant>,
+        ) -> Result<mv_telegram::DocumentRef, mv_telegram::TelegramError> {
             Ok(doc.clone())
         }
         async fn list_metadata_messages(
@@ -2146,7 +2417,12 @@ mod tests {
         async fn list_dialog_channels(&self) -> Result<Vec<mv_telegram::DialogChannel>, mv_telegram::TelegramError> {
             Ok(Vec::new())
         }
-        async fn re_resolve_channel(&self, _channel_id: i64) -> Result<i64, mv_telegram::TelegramError> {
+        async fn re_resolve_channel(
+            &self,
+            _channel_id: i64,
+            _cancel: CancellationToken,
+            _deadline: Option<std::time::Instant>,
+        ) -> Result<i64, mv_telegram::TelegramError> {
             Ok(1) // nonzero peer hash = successful re-resolution
         }
         async fn begin_upload(&self, _: i64, _: bool, _: u64, _: u32) -> Result<i64, mv_telegram::TelegramError> {
@@ -2155,7 +2431,7 @@ mod tests {
         async fn send_upload_part(&self, _: i64, _: i32, _: i32, _: Vec<u8>, _: bool, _: CancellationToken) -> Result<(), mv_telegram::TelegramError> {
             Err(mv_telegram::TelegramError::Other("upload not used".into()))
         }
-        async fn finalize_upload(&self, _: &mv_telegram::ChannelRef, _: i64, _: i32, _: bool, _: &str, _: CancellationToken) -> Result<mv_telegram::UploadedDocument, mv_telegram::TelegramError> {
+        async fn finalize_upload(&self, _: &mv_telegram::ChannelRef, _: i64, _: i32, _: bool, _: &str, _: i64, _: CancellationToken) -> Result<mv_telegram::UploadedDocument, mv_telegram::TelegramError> {
             Err(mv_telegram::TelegramError::Other("upload not used".into()))
         }
         async fn download_range(
@@ -2185,7 +2461,12 @@ mod tests {
             }
             Ok(bytes::Bytes::from(v))
         }
-        async fn refresh_file_reference(&self, doc: &mv_telegram::DocumentRef) -> Result<mv_telegram::DocumentRef, mv_telegram::TelegramError> {
+        async fn refresh_file_reference(
+            &self,
+            doc: &mv_telegram::DocumentRef,
+            _cancel: CancellationToken,
+            _deadline: Option<std::time::Instant>,
+        ) -> Result<mv_telegram::DocumentRef, mv_telegram::TelegramError> {
             if self.refresh_fail_for.lock().unwrap().contains(&doc.message_id) {
                 return Err(mv_telegram::TelegramError::ChannelAccessDenied);
             }
@@ -2556,7 +2837,36 @@ mod tests {
             "record 1's first GetFile must start AFTER record 0's last chunk completes \
              (first-record priority); got rec0_last={rec0_last:?} rec1_first={rec1_first:?}"
         );
+    }
 
-
-}
+    #[tokio::test]
+    async fn p1_2_sequential_read_avoids_overdownload() {
+        let rs = 1_048_576u64;
+        let records = 12u64;
+        let file_size = records * rs;
+        let (data, dek) = e2e_bytes(file_size, rs);
+        let mut manifest = test_manifest(file_size, rs);
+        // Single object so records share 512 KiB ciphertext block boundaries.
+        let mut obj = manifest.objects[0].clone();
+        obj.record_first = 0;
+        obj.record_count = records;
+        obj.encrypted_size = file_size + records * 16;
+        manifest.objects = vec![obj];
+        manifest.encryption.encrypted_size = file_size + records * 16;
+        let starts = object_starts(&manifest);
+        let mock = std::sync::Arc::new(MockT::new(data, starts));
+        let src = std::sync::Arc::new(
+            RangeSource::new(manifest, dek, mock.clone(), EngineConfig::default(), Default::default())
+                .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let out = src.read_plaintext_range(0, file_size, cancel).await.unwrap();
+        assert_eq!(out.len() as u64, file_size);
+        let calls = mock.download_calls() as u64;
+        let needed_blocks = (file_size + records * 16).div_ceil(RAW_BLOCK_BYTES);
+        assert!(
+            calls <= needed_blocks,
+            "P1-2: expected at most {needed_blocks} 512 KiB block downloads, got {calls}"
+        );
+    }
 }

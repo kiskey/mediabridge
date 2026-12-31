@@ -1,3 +1,4 @@
+
 //! Full in-memory mock transport (SRD §9.7): fake channels, documents, part
 //! storage, and injected faults — FLOOD_WAIT, FILE_REFERENCE_EXPIRED,
 //! FILE_MIGRATE_X, FILE_PART_X_MISSING, CDN redirect, permission loss,
@@ -33,6 +34,8 @@ pub struct Faults {
     pub part_delay_ms: u64,
     /// v3.6 bench knob: artificial per-download latency (ms).
     pub download_delay_ms: u64,
+    /// S1 / P0-3: return only min(limit, size - offset) bytes at EOF (real Telegram behavior).
+    pub real_eof: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -255,7 +258,12 @@ impl TelegramTransport for MockTransport {
         Ok(ChannelRef { channel_id: id, invite_hash: invite_hash.to_string(), label: Some(label) })
     }
 
-    async fn re_resolve_channel(&self, _channel_id: i64) -> Result<i64, TelegramError> {
+    async fn re_resolve_channel(
+        &self,
+        _channel_id: i64,
+        _cancel: CancellationToken,
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<i64, TelegramError> {
         Ok(0) // mock downloads never validate the access hash
     }
 
@@ -342,6 +350,7 @@ impl TelegramTransport for MockTransport {
         _total_parts: i32,
         _big: bool,
         _md5_hex: &str,
+        _random_id: i64,
         _cancel: CancellationToken,
     ) -> Result<UploadedDocument, TelegramError> {
         let mut st = self.st.lock().unwrap();
@@ -431,17 +440,22 @@ impl TelegramTransport for MockTransport {
             .get(&d.file_id)
             .ok_or_else(|| TelegramError::Other("no upload state".into()))?;
         let part_size = st.upload_meta.get(&d.file_id).map(|m| m.1).unwrap_or(524288) as u64;
-        // assemble [offset, offset+length) from parts (pad with zeros beyond EOF, trimmed by engine)
-        let end = offset + length as u64;
-        let mut out = vec![0u8; length as usize];
+        // assemble [offset, offset+length) from parts; truncate to document's real size (P0-3/S1)
+        let real_end = if st.faults.real_eof || offset < d.size {
+            (offset + length as u64).min(d.size)
+        } else {
+            offset
+        };
+        let actual_len = real_end.saturating_sub(offset) as usize;
+        let mut out = vec![0u8; actual_len];
         for (p, data) in parts {
             let start = *p as u64 * part_size;
             let stop = start + data.len() as u64;
-            if stop <= offset || start >= end {
+            if stop <= offset || start >= real_end {
                 continue;
             }
             let src_lo = offset.saturating_sub(start) as usize;
-            let src_hi = (end.min(stop) - start) as usize;
+            let src_hi = (real_end.min(stop) - start) as usize;
             let dst_lo = (start.max(offset) - offset) as usize;
             let dst_hi = dst_lo + (src_hi - src_lo);
             out[dst_lo..dst_hi].copy_from_slice(&data[src_lo..src_hi]);
@@ -449,7 +463,12 @@ impl TelegramTransport for MockTransport {
         Ok(Bytes::from(out))
     }
 
-    async fn refresh_file_reference(&self, doc: &DocumentRef) -> Result<DocumentRef, TelegramError> {
+    async fn refresh_file_reference(
+        &self,
+        doc: &DocumentRef,
+        _cancel: CancellationToken,
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<DocumentRef, TelegramError> {
         let mut st = self.st.lock().unwrap();
         self.pre_call_faults(&mut st)?;
         let messages = st
@@ -833,7 +852,7 @@ mod tests {
         let err = mt.download_range(&dr, 0, 4096, CancellationToken::new()).await.unwrap_err();
         assert!(matches!(err, TelegramError::FileReferenceExpired));
         // refresh then read succeeds
-        let nd = mt.refresh_file_reference(&dr).await.unwrap();
+        let nd = mt.refresh_file_reference(&dr, CancellationToken::new(), None).await.unwrap();
         assert_eq!(nd.file_reference, dr.file_reference);
         let b = mt.download_range(&nd, 0, 4096, CancellationToken::new()).await.unwrap();
         assert_eq!(b.len(), 4096);
@@ -853,7 +872,7 @@ mod tests {
             access_hash: "1".into(),
             file_reference: "".into(),
         };
-        let err = mt.refresh_file_reference(&dr).await.unwrap_err();
+        let err = mt.refresh_file_reference(&dr, CancellationToken::new(), None).await.unwrap_err();
         assert!(matches!(err, TelegramError::ChannelAccessDenied | TelegramError::MissingMessage { .. }));
     }
 

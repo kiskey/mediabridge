@@ -1,3 +1,4 @@
+
 //! mv-identity: publisher identity creation, key rotation statements, encrypted
 //! backup/restore (SRD §7).
 
@@ -256,6 +257,9 @@ fn restore_kek(
     t: u32,
     p: u32,
 ) -> Result<Zeroizing<[u8; 32]>, IdentityError> {
+    if m_kib > 1_048_576 || t > 10 || p > 8 {
+        return Err(IdentityError::BadBackup("kdf params".into()));
+    }
     let params = argon2::Params::new(m_kib, t, p, Some(32))
         .map_err(|e| IdentityError::BadBackup(format!("argon2 params: {e}")))?;
     let a2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
@@ -336,5 +340,13 @@ mod tests {
     fn rfc3339_format() {
         assert_eq!(format_rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_rfc3339(1_000_000_000), "2001-09-09T01:46:40Z");
+    }
+
+    #[test]
+    fn restore_rejects_unbounded_kdf_params() {
+        let salt = [0u8; 16];
+        assert!(restore_kek("pw", &salt, 1_048_577, 1, 1).is_err());
+        assert!(restore_kek("pw", &salt, 65_536, 11, 1).is_err());
+        assert!(restore_kek("pw", &salt, 65_536, 1, 9).is_err());
     }
 }
