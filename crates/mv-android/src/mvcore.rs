@@ -316,11 +316,11 @@ impl MediaVaultCore {
                         // chunks, discovery metadata scans, sync document
                         // downloads) is admitted and cooldown-tracked here.
                         governor: Some(std::sync::Arc::new(
-                            mv_telegram::TelegramGovernor::with_read_admission(
-                                mv_telegram::governor::DEFAULT_GLOBAL_UPLOAD_INFLIGHT,
-                                mv_telegram::governor::DEFAULT_CHANNEL_UPLOAD_INFLIGHT,
-                                cfg.download.read_inflight.max(1),
-                            ),
+                            // MediaVault is the PUBLISHER app — its Config has
+                            // no read-tuning section (that belongs to
+                            // StreamBridge's [download]). The governor defaults
+                            // carry the documented account-wide budgets.
+                            mv_telegram::TelegramGovernor::default(),
                         )),
                         api_id: cfg.telegram.api_id as i32,
                         api_hash: cfg.telegram.api_hash.clone(),
@@ -510,11 +510,11 @@ impl MediaVaultCore {
             // chunks, discovery metadata scans, sync document
             // downloads) is admitted and cooldown-tracked here.
             governor: Some(std::sync::Arc::new(
-                mv_telegram::TelegramGovernor::with_read_admission(
-                    mv_telegram::governor::DEFAULT_GLOBAL_UPLOAD_INFLIGHT,
-                    mv_telegram::governor::DEFAULT_CHANNEL_UPLOAD_INFLIGHT,
-                    cfg.download.read_inflight.max(1),
-                ),
+                // MediaVault is the PUBLISHER app — its Config has no
+                // read-tuning section (that belongs to StreamBridge's
+                // [download]). The governor defaults carry the documented
+                // account-wide budgets.
+                mv_telegram::TelegramGovernor::default(),
             )),
             api_id: cfg.telegram.api_id as i32,
             api_hash: cfg.telegram.api_hash.clone(),
