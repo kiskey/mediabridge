@@ -42,6 +42,12 @@ impl From<GovernorWaitError> for crate::error::TelegramError {
 pub const DEFAULT_GLOBAL_UPLOAD_INFLIGHT: usize = 16;
 /// Default per-channel in-flight upload part budget.
 pub const DEFAULT_CHANNEL_UPLOAD_INFLIGHT: usize = 8;
+/// 30.8 audit §4.1 (3.9): minimum spacing between ChannelAdmin-class RPCs
+/// (getHistory pages, getMessages refreshes, channel resolves). Proactive
+/// pacing so a directory scan + publisher sync cannot trip an account-wide
+/// FLOOD_WAIT right before first playback. getHistory returns 100 messages
+/// per call, so 350 ms costs milliseconds per batch and removes the burst.
+pub const DEFAULT_ADMIN_MIN_INTERVAL_MS: u64 = 350;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MethodClass {
@@ -61,6 +67,23 @@ pub struct GovernorKey {
 pub struct ReadPermit {
     _global: OwnedSemaphorePermit,
     _dc: OwnedSemaphorePermit,
+}
+
+/// 30.8 audit §4.4 (patch 2.5, completed in 3.9): read priority. Active
+/// playback/seek fetches are FOREGROUND; prefetch and integrity scans are
+/// BACKGROUND. When a foreground acquire is blocked (waiting for permits or
+/// a cooldown), background requests fail fast with `BackgroundYielded`
+/// instead of competing for the same budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPriority {
+    Foreground,
+    Background,
+}
+
+impl ReadPriority {
+    pub fn is_foreground(self) -> bool {
+        matches!(self, ReadPriority::Foreground)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -90,6 +113,16 @@ pub struct TelegramGovernor {
     /// pre-response "unknown DC" class used before a redirect is seen).
     read_per_dc: Mutex<HashMap<i32, std::sync::Arc<Semaphore>>>,
     read_inflight_limit: usize,
+    /// 30.8 audit §4.4 (3.9): count of FOREGROUND read acquires currently
+    /// BLOCKED (waiting for a permit or a cooldown). While > 0, background
+    /// acquires fail fast — foreground playback always wins the budget.
+    fg_waiting: std::sync::atomic::AtomicUsize,
+    /// 30.8 audit §4.1 (3.9): proactive pacing for ChannelAdmin-class calls
+    /// (getHistory / getMessages / dialog scans / channel resolves). The
+    /// discovery+sync burst on these methods is what previously tripped an
+    /// account-wide FLOOD_WAIT right before first playback.
+    admin_min_interval: std::time::Duration,
+    last_admin_call: Mutex<Option<Instant>>,
 }
 
 impl Default for TelegramGovernor {
@@ -132,7 +165,15 @@ impl TelegramGovernor {
             read_global: std::sync::Arc::new(Semaphore::new(read_inflight.max(1))),
             read_per_dc: Mutex::new(HashMap::new()),
             read_inflight_limit: read_inflight.max(1),
+            fg_waiting: std::sync::atomic::AtomicUsize::new(0),
+            admin_min_interval: Duration::from_millis(DEFAULT_ADMIN_MIN_INTERVAL_MS),
+            last_admin_call: Mutex::new(None),
         }
+    }
+
+    /// Number of foreground read acquires currently blocked (diagnostics).
+    pub fn foreground_waiting(&self) -> usize {
+        self.fg_waiting.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// 30.8 audit §4.2: acquire an account-wide GetFile read permit for DC
@@ -140,11 +181,28 @@ impl TelegramGovernor {
     /// deadline-aware. Hold for exactly one in-flight `upload.GetFile`
     /// request. The account-wide `read_global` semaphore dominates; the
     /// per-DC semaphore subdivides it for DC fairness.
+    ///
+    /// 3.9 (audit §4.4 / patch 2.5): FOREGROUND acquires register in
+    /// `fg_waiting` while blocked, so concurrent BACKGROUND acquires see
+    /// them and yield (`try_acquire_read_background`) instead of competing
+    /// with an actively waiting player request.
     pub async fn acquire_read_cancellable(
         &self,
         dc: i32,
         cancel: &CancellationToken,
         deadline: Option<Instant>,
+    ) -> Result<ReadPermit, crate::error::TelegramError> {
+        self.acquire_read(dc, cancel, deadline, ReadPriority::Foreground)
+            .await
+    }
+
+    /// Priority-aware read admission (see `ReadPriority`).
+    pub async fn acquire_read(
+        &self,
+        dc: i32,
+        cancel: &CancellationToken,
+        deadline: Option<Instant>,
+        priority: ReadPriority,
     ) -> Result<ReadPermit, crate::error::TelegramError> {
         let per_dc = {
             let mut m = self.read_per_dc.lock().unwrap();
@@ -153,10 +211,20 @@ impl TelegramGovernor {
                     .or_insert_with(|| std::sync::Arc::new(Semaphore::new(self.read_inflight_limit))),
             )
         };
-        let (g, c) = tokio::select! {
+        // Fast path: a permit is available right now — no priority bookkeeping.
+        if let Some(permit) = self.try_take_read(&self.read_global, &per_dc) {
+            return Ok(permit);
+        }
+        // Blocked. Foreground registers as waiting (background yields to it);
+        // background waits too but does not register.
+        let registered = priority.is_foreground();
+        if registered {
+            self.fg_waiting.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let out = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                return Err(crate::error::TelegramError::Cancelled);
+                Err(crate::error::TelegramError::Cancelled)
             }
             r = async {
                 let g = self
@@ -169,18 +237,69 @@ impl TelegramGovernor {
                     .acquire_owned()
                     .await
                     .expect("governor per-dc read semaphore closed");
-                (g, c)
-            } => r,
+                ReadPermit { _global: g, _dc: c }
+            } => Ok(r),
             _ = async {
                 match deadline {
                     Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                return Err(crate::error::TelegramError::DeadlineExceeded);
+                Err(crate::error::TelegramError::DeadlineExceeded)
             }
         };
-        Ok(ReadPermit { _global: g, _dc: c })
+        if registered {
+            self.fg_waiting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        out
+    }
+
+    fn try_take_read(
+        &self,
+        global: &std::sync::Arc<Semaphore>,
+        per_dc: &std::sync::Arc<Semaphore>,
+    ) -> Option<ReadPermit> {
+        // Owned permits (Arc-consuming try_acquire) so the ReadPermit is
+        // self-contained; acquire both or none.
+        let g = std::sync::Arc::clone(global).try_acquire_owned().ok()?;
+        let c = match std::sync::Arc::clone(per_dc).try_acquire_owned() {
+            Ok(c) => c,
+            Err(_) => {
+                drop(g);
+                return None;
+            }
+        };
+        Some(ReadPermit { _global: g, _dc: c })
+    }
+
+    /// 3.9 (audit §4.4 / patch 2.5): BACKGROUND read admission — NEVER waits.
+    /// Returns `Err(TelegramError::BackgroundYielded)` immediately when a
+    /// cooldown is active on the GetFileRead class, when any FOREGROUND
+    /// acquire is currently blocked, or when no permit is free. Prefetch and
+    /// integrity scans use this so they can never steal budget from (or
+    /// queue ahead of) an actively waiting playback request.
+    pub fn try_acquire_read_background(&self, dc: i32) -> Result<ReadPermit, crate::error::TelegramError> {
+        // 1. a cooldown on the read class blocks everything — background
+        //    must not even look at permits (it would consume the first ones
+        //    freed when the cooldown ends, ahead of waiting foreground).
+        let st = self.state(GovernorKey { dc, class: MethodClass::GetFileRead });
+        if st.cooldown_until.map(|u| u > Instant::now()).unwrap_or(false) {
+            return Err(crate::error::TelegramError::BackgroundYielded);
+        }
+        // 2. foreground is actively waiting for capacity — yield.
+        if self.fg_waiting.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            return Err(crate::error::TelegramError::BackgroundYielded);
+        }
+        // 3. no free permit — yield (never queue).
+        let per_dc = {
+            let mut m = self.read_per_dc.lock().unwrap();
+            std::sync::Arc::clone(
+                m.entry(dc)
+                    .or_insert_with(|| std::sync::Arc::new(Semaphore::new(self.read_inflight_limit))),
+            )
+        };
+        self.try_take_read(&self.read_global, &per_dc)
+            .ok_or(crate::error::TelegramError::BackgroundYielded)
     }
 
     fn state(&self, key: GovernorKey) -> ClassState {
@@ -239,6 +358,49 @@ impl TelegramGovernor {
             if let Some(dl) = deadline {
                 if now >= dl {
                     return Err(GovernorWaitError::DeadlineExceeded);
+                }
+            }
+            // 3.9 (audit §4.1): PROACTIVE pacing for ChannelAdmin-class RPCs
+            // (getHistory / getMessages / resolves / dialog scans). The
+            // discovery+sync path issues these in bursts; pacing them here
+            // prevents tripping an account-wide FLOOD_WAIT in the first
+            // place, instead of only reacting to one afterwards.
+            if key.class == MethodClass::ChannelAdmin {
+                let wait = {
+                    let mut last = self.last_admin_call.lock().unwrap();
+                    let earliest = last
+                        .map(|t| t + self.admin_min_interval)
+                        .unwrap_or(now);
+                    if earliest > now {
+                        earliest.saturating_duration_since(now)
+                    } else {
+                        *last = Some(now);
+                        Duration::ZERO
+                    }
+                };
+                if !wait.is_zero() {
+                    let sleep_dur = match deadline {
+                        Some(dl) => wait.min(dl.saturating_duration_since(now)),
+                        None => wait,
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(GovernorWaitError::Cancelled);
+                        }
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                    }
+                    // re-check cancel/deadline, then loop (the pacing slot is
+                    // claimed on the next iteration's timestamp check)
+                    if cancel.is_cancelled() {
+                        return Err(GovernorWaitError::Cancelled);
+                    }
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            return Err(GovernorWaitError::DeadlineExceeded);
+                        }
+                    }
+                    continue;
                 }
             }
             let st = self.state(key);
@@ -427,6 +589,102 @@ mod tests {
             t0.elapsed() < Duration::from_secs(1),
             "deadline must abort cooldown sleep promptly (took {:?})",
             t0.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_3_9 {
+    use super::*;
+    use crate::error::TelegramError;
+    use tokio_util::sync::CancellationToken;
+
+    /// 3.9 §4.4: while a FOREGROUND acquire is blocked waiting for the last
+    /// read permit, a BACKGROUND acquire must fail fast with
+    /// BackgroundYielded — prefetch can never queue ahead of the player.
+    #[tokio::test]
+    async fn background_yields_while_foreground_blocked() {
+        let g = TelegramGovernor::with_read_admission(16, 8, 1); // ONE read permit
+        let cancel = CancellationToken::new();
+        // foreground takes the only permit and holds it
+        let fg_permit = g
+            .acquire_read(0, &cancel, None, ReadPriority::Foreground)
+            .await
+            .expect("first foreground acquire must succeed");
+        // a second FOREGROUND acquire blocks (registered in fg_waiting)
+        let g2 = std::sync::Arc::new(TelegramGovernor::with_read_admission(16, 8, 1));
+        // (use a fresh governor for the blocked-waiter scenario below)
+        drop(fg_permit);
+        drop(g);
+
+        // Fresh governor, one permit held by a foreground caller:
+        let gg = std::sync::Arc::new(g2);
+        let cancel2 = CancellationToken::new();
+        let held = gg
+            .acquire_read(0, &cancel2, None, ReadPriority::Foreground)
+            .await
+            .unwrap();
+        // spawn a blocked foreground waiter
+        let gw = std::sync::Arc::clone(&gg);
+        let cw = CancellationToken::new();
+        let waiter = tokio::spawn(async move {
+            gw.acquire_read(0, &cw, None, ReadPriority::Foreground).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(gg.foreground_waiting(), 1, "blocked foreground must register");
+        // background must yield immediately (not wait, not take the next permit)
+        let bg = gg.try_acquire_read_background(0);
+        assert!(
+            matches!(bg, Err(TelegramError::BackgroundYielded)),
+            "background must yield while a foreground acquire is blocked"
+        );
+        // release the held permit → the blocked foreground waiter proceeds
+        drop(held);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("foreground waiter must be admitted after release")
+            .expect("no cancel/deadline");
+        drop(got);
+        assert_eq!(gg.foreground_waiting(), 0);
+    }
+
+    /// 3.9 §4.4: an active cooldown on the GetFileRead class also blocks
+    /// background admission (the first permits freed when the cooldown ends
+    /// must go to waiting foreground requests, not prefetch).
+    #[tokio::test]
+    async fn background_yields_during_cooldown() {
+        let g = TelegramGovernor::with_read_admission(16, 8, 8);
+        let key = GovernorKey { dc: 0, class: MethodClass::GetFileRead };
+        g.on_flood_wait(key, 30);
+        assert!(matches!(
+            g.try_acquire_read_background(0),
+            Err(TelegramError::BackgroundYielded)
+        ));
+    }
+
+    /// 3.9 §4.4: with free permits, no cooldown and no blocked foreground,
+    /// background admission succeeds instantly.
+    #[tokio::test]
+    async fn background_admits_when_idle() {
+        let g = TelegramGovernor::with_read_admission(16, 8, 8);
+        assert!(g.try_acquire_read_background(0).is_ok());
+    }
+
+    /// 3.9 §4.1: ChannelAdmin pacing — consecutive metadata-class admissions
+    /// are spaced by at least the configured minimum interval.
+    #[tokio::test]
+    async fn channel_admin_calls_are_paced() {
+        let g = TelegramGovernor::with_read_admission(16, 8, 8);
+        let key = GovernorKey { dc: 0, class: MethodClass::ChannelAdmin };
+        let cancel = CancellationToken::new();
+        let t0 = std::time::Instant::now();
+        g.acquire_cancellable(key, &cancel, None).await.unwrap();
+        g.acquire_cancellable(key, &cancel, None).await.unwrap();
+        g.acquire_cancellable(key, &cancel, None).await.unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(2 * DEFAULT_ADMIN_MIN_INTERVAL_MS),
+            "three ChannelAdmin admissions must be spaced ({elapsed:?} < 2× interval)"
         );
     }
 }

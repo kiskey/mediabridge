@@ -78,7 +78,17 @@ async fn live_transport(cfg: &Config, data_dir: &std::path::Path) -> Result<std:
     if cfg.telegram.api_id == 0 || cfg.telegram.api_hash.is_empty() {
         return Err(anyhow!("telegram not configured: set telegram.api_id/api_hash (and copy a logged-in session file)"));
     }
+    // 3.9 (audit §4.1 completed): the transport OWNS the account governor —
+    // every Telegram RPC it issues (playback chunks, discovery metadata
+    // scans, publisher sync document downloads) is admitted and cooldown-
+    // tracked through this one instance.
+    let governor = std::sync::Arc::new(mv_telegram::TelegramGovernor::with_read_admission(
+        mv_telegram::governor::DEFAULT_GLOBAL_UPLOAD_INFLIGHT,
+        mv_telegram::governor::DEFAULT_CHANNEL_UPLOAD_INFLIGHT,
+        cfg.download.read_inflight.max(1),
+    ));
     let lc = LiveConfig {
+        governor: Some(governor),
         api_id: cfg.telegram.api_id as i32,
         api_hash: cfg.telegram.api_hash.clone(),
         session_path: data_dir.join(&cfg.telegram.session_file),

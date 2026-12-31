@@ -632,6 +632,16 @@ impl BridgeCore {
             / self.cfg.playback.max_active_engines.max(1))
             .max(1)
             .min(self.cfg.cache.memory_mib.max(1));
+        // 30.8 audit §4.1 / 3.9 §4.1 (completed): resolve the SHARED account
+        // governor BEFORE the transport is moved into the engine. When the
+        // transport SELF-GOVERNS (LiveTransport — every RPC it issues,
+        // including discovery/sync metadata scans, passes its internal
+        // governor), the engine uses THE SAME instance so cooldowns learned
+        // by ANY traffic on the account gate playback too. The BridgeCore
+        // fallback covers mock transports (tests).
+        let account_governor = transport
+            .account_governor()
+            .unwrap_or_else(|| std::sync::Arc::clone(&self.read_governor));
         let src = mv_engine::RangeSource::new(
             (*manifest).clone(),
             dek,
@@ -655,10 +665,7 @@ impl BridgeCore {
                     ..Default::default()
                 },
                 disk_cache: self.disk_cache.clone(),
-                // 30.8 audit §4.1: the SHARED account governor — flood-wait
-                // cooldowns and the account-wide GetFile read budget span
-                // every engine built by this BridgeCore.
-                governor: Some(std::sync::Arc::clone(&self.read_governor)),
+                governor: Some(account_governor),
             },
             self.replica_health.clone(),
         )

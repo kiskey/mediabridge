@@ -311,6 +311,17 @@ impl MediaVaultCore {
             if let Ok(cfg) = load_cfg(&data_dir) {
                 if cfg.telegram.api_id != 0 && !cfg.telegram.api_hash.is_empty() {
                     let lc = mv_telegram::LiveConfig {
+                        // 3.9 (audit §4.1 completed): the transport OWNS the
+                        // account governor — every RPC it issues (playback
+                        // chunks, discovery metadata scans, sync document
+                        // downloads) is admitted and cooldown-tracked here.
+                        governor: Some(std::sync::Arc::new(
+                            mv_telegram::TelegramGovernor::with_read_admission(
+                                mv_telegram::governor::DEFAULT_GLOBAL_UPLOAD_INFLIGHT,
+                                mv_telegram::governor::DEFAULT_CHANNEL_UPLOAD_INFLIGHT,
+                                cfg.download.read_inflight.max(1),
+                            ),
+                        )),
                         api_id: cfg.telegram.api_id as i32,
                         api_hash: cfg.telegram.api_hash.clone(),
                         session_path: session_path.clone(),
@@ -494,6 +505,17 @@ impl MediaVaultCore {
             ));
         }
         let lc = mv_telegram::LiveConfig {
+                        // 3.9 (audit §4.1 completed): the transport OWNS the
+            // account governor — every RPC it issues (playback
+            // chunks, discovery metadata scans, sync document
+            // downloads) is admitted and cooldown-tracked here.
+            governor: Some(std::sync::Arc::new(
+                mv_telegram::TelegramGovernor::with_read_admission(
+                    mv_telegram::governor::DEFAULT_GLOBAL_UPLOAD_INFLIGHT,
+                    mv_telegram::governor::DEFAULT_CHANNEL_UPLOAD_INFLIGHT,
+                    cfg.download.read_inflight.max(1),
+                ),
+            )),
             api_id: cfg.telegram.api_id as i32,
             api_hash: cfg.telegram.api_hash.clone(),
             session_path: self.data_dir.join(&cfg.telegram.session_file),

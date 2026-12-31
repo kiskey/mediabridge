@@ -13,6 +13,7 @@
 //! manually with real credentials (SRD §5.3); all default tests use the mock.
 
 use crate::error::TelegramError;
+use crate::governor::{GovernorKey, MethodClass, ReadPriority, TelegramGovernor};
 
 /// Gap L1 (staged login): outcome of the code step. `PasswordRequired` means
 /// the account has 2FA enabled and [`LiveTransport::sign_in_password`] must
@@ -37,11 +38,23 @@ pub struct LiveConfig {
     pub api_hash: String,
     /// Path of the SQLite session storage file (owner-only, 0600 — SRD §7.2).
     pub session_path: std::path::PathBuf,
+    /// 3.9 (audit §4.1 completed): the ACCOUNT-WIDE governor the transport
+    /// enforces on every RPC it issues (reads, metadata scans, channel ops,
+    /// reference refreshes). `None` = a default governor. The owner should
+    /// construct it from the app config (`download.read_inflight`, etc.) and
+    /// may keep a clone for diagnostics — cooldowns and admission learned by
+    /// ANY traffic through this transport apply to EVERY caller sharing it.
+    pub governor: Option<Arc<TelegramGovernor>>,
 }
 
 pub struct LiveTransport {
     cfg: Arc<LiveConfig>,
     client: Option<gc::Client>,
+    /// 3.9: the account-wide governor enforced inside every RPC method
+    /// (see `LiveConfig::governor`). ALL Telegram communications through
+    /// this transport are governed — discovery, sync, playback and
+    /// reference refreshes share one set of cooldowns and one read budget.
+    governor: Arc<TelegramGovernor>,
     /// channel_id → access_hash learned on resolve/join.
     channel_hashes: Arc<std::sync::Mutex<HashMap<i64, i64>>>,
     /// Gap L1 (ANDROID_UI_REQUIREMENTS §K.4): staged login state so UIs
@@ -71,11 +84,49 @@ impl LiveTransport {
             true,
             "single-retry-layer contract (§9.6.2): the engine owns all retries"
         );
+        let governor = cfg
+            .governor
+            .clone()
+            .unwrap_or_else(|| Arc::new(TelegramGovernor::default()));
         Self {
             cfg: Arc::new(cfg),
             client: None,
+            governor,
             channel_hashes: Default::default(),
             login_state: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// 3.9: admission for one ChannelAdmin-class RPC (getHistory /
+    /// getMessages / channel resolve / dialog scan) — cooldown-aware AND
+    /// proactively paced so discovery bursts cannot trip an account-wide
+    /// FLOOD_WAIT right before playback.
+    async fn admin_admission(&self, cancel: &CancellationToken) -> Result<(), TelegramError> {
+        let key = GovernorKey { dc: 0, class: MethodClass::ChannelAdmin };
+        self.governor
+            .acquire_cancellable(key, cancel, None)
+            .await
+            .map_err(TelegramError::from)
+    }
+
+    /// 3.9: admission for one GetFile read (playback chunk or sync document
+    /// download). Cooldown-aware (an active FLOOD_WAIT on the read class is
+    /// waited out — never hammered into an extension) and priority-aware via
+    /// the engine's task-local scope: BACKGROUND prefetch yields instantly
+    /// instead of taking permits the player is waiting for.
+    async fn read_admission(&self, cancel: &CancellationToken) -> Result<crate::governor::ReadPermit, TelegramError> {
+        let key = GovernorKey { dc: 0, class: MethodClass::GetFileRead };
+        let priority = crate::engine::current_read_priority();
+        if priority.is_foreground() {
+            self.governor
+                .acquire_cancellable(key, cancel, None)
+                .await
+                .map_err(TelegramError::from)?;
+            self.governor
+                .acquire_read(0, cancel, None, ReadPriority::Foreground)
+                .await
+        } else {
+            self.governor.try_acquire_read_background(0)
         }
     }
 
@@ -468,6 +519,8 @@ impl TelegramTransport for LiveTransport {
     }
 
     async fn resolve_or_join_channel(&self, invite_hash: &str) -> Result<ChannelRef, TelegramError> {
+        let cancel = CancellationToken::new();
+        self.admin_admission(&cancel).await?;
         let client = self.client()?;
         // by-id channel reference (stored as "#<id>", from `channel add --id`):
         // the account is already a member and there is no invite link, so
@@ -575,6 +628,10 @@ impl TelegramTransport for LiveTransport {
     /// descriptors, and cache each learned access hash internally. Access
     /// hashes never leave this transport.
     async fn re_resolve_channel(&self, channel_id: i64) -> Result<i64, TelegramError> {
+        // 3.9: dialog rescans are ChannelAdmin traffic — paced so a burst
+        // of stale-context recoveries cannot hammer getDialogs.
+        let cancel = CancellationToken::new();
+        self.admin_admission(&cancel).await?;
         // ignore any cached value — the point is to learn a FRESH hash
         self.re_resolve_channel_fresh(channel_id).await
     }
@@ -798,8 +855,14 @@ impl TelegramTransport for LiveTransport {
         doc: &DocumentRef,
         offset: u64,
         length: u32,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<bytes::Bytes, TelegramError> {
+        // 3.9 (audit §4.1 completed): EVERY GetFile the live transport
+        // issues — playback chunks, manifest/document downloads inside
+        // metadata sync, anything — passes the account governor's read
+        // admission (cooldown-aware, foreground priority). No caller can
+        // bypass it by design.
+        let _permit = self.read_admission(&cancel).await?;
         let client = self.client()?;
         let location = tl::enums::InputFileLocation::InputDocumentFileLocation(tl::types::InputDocumentFileLocation {
             id: doc.document_id.parse::<i64>().map_err(|_| TelegramError::Other("doc id parse".into()))?,
@@ -817,7 +880,23 @@ impl TelegramTransport for LiveTransport {
                 limit: length as i32,
             })
             .await
-            .map_err(|e| Self::map_err(&e))
+            .map_err(|e| {
+                // 3.9: cooldowns are recorded WHERE the raw error is seen —
+                // every caller sharing this transport's governor (discovery,
+                // sync, playback engines) then waits out the same cooldown.
+                let te = Self::map_err(&e);
+                let key = GovernorKey { dc: 0, class: MethodClass::GetFileRead };
+                match &te {
+                    TelegramError::FloodWait { wait_s } => {
+                        self.governor.on_flood_wait(key, *wait_s);
+                    }
+                    TelegramError::SpeedCapped { wait_s } => {
+                        self.governor.on_speed_capped(key, *wait_s);
+                    }
+                    _ => {}
+                }
+                te
+            })
             .and_then(|res| match res {
                 tl::enums::upload::File::File(f) => Ok(f),
                 tl::enums::upload::File::CdnRedirect(_) => Err(TelegramError::CdnRedirect),
@@ -825,7 +904,16 @@ impl TelegramTransport for LiveTransport {
         Ok(bytes::Bytes::from(r.bytes))
     }
 
+    /// 3.9 (audit §4.1 completed): the live transport self-governs — callers
+    /// (playback engines) must skip their external gating and share THIS
+    /// governor so discovery/sync/playback cooldowns are one state.
+    fn account_governor(&self) -> Option<Arc<TelegramGovernor>> {
+        Some(Arc::clone(&self.governor))
+    }
+
     async fn refresh_file_reference(&self, doc: &DocumentRef) -> Result<DocumentRef, TelegramError> {
+        let cancel = CancellationToken::new();
+        self.admin_admission(&cancel).await?;
         let client = self.client()?;
         let peer = self.input_peer(doc.channel_id)?;
         let msgs = client
@@ -1027,6 +1115,11 @@ impl TelegramTransport for LiveTransport {
             if cancel.is_cancelled() {
                 return Err(TelegramError::Cancelled);
             }
+            // 3.9 (audit §4.1 completed): every getHistory page passes the
+            // account governor (ChannelAdmin class: cooldown-aware + paced)
+            // — the directory-scan burst previously ran ungoverned and could
+            // trip an account-wide FLOOD_WAIT right before first playback.
+            self.admin_admission(&cancel).await?;
             let batch: tl2::enums::messages::Messages = client
                 .invoke(&tl::functions::messages::GetHistory {
                     peer: peer.clone(),
@@ -1087,6 +1180,10 @@ impl TelegramTransport for LiveTransport {
             let mut bytes = Vec::with_capacity(total as usize);
             let mut offset = 0u64;
             while offset < total {
+                // 3.9: manifest/document downloads are GetFile reads — they
+                // share the account read budget with playback (this is the
+                // traffic that previously starved the first-play records).
+                let _permit = self.read_admission(&cancel).await?;
                 // GetFile replies embed the requested blob in the RPC
                 // response; at 1 MB the MTProto frame exceeds grammers'
                 // Message::MAX_BODY_SIZE and the deserializer asserts

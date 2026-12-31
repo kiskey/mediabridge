@@ -492,6 +492,22 @@ impl RangeSource {
         index: u64,
         cancel: CancellationToken,
     ) -> Result<bytes::Bytes, EngineError> {
+        self.fetch_record_with_priority(index, cancel, mv_telegram::governor::ReadPriority::Foreground)
+            .await
+    }
+
+    /// 3.9 (audit §4.4 / patch 2.5): priority-aware singleflight fetch.
+    /// FOREGROUND = active playback/seek (waits for admission; cooldowns
+    /// respected). BACKGROUND = prefetch/integrity (never waits — a
+    /// `BackgroundYielded` from the transport layer propagates without
+    /// tripping replica circuit breakers, and a foreground follower behind
+    /// a yielded background leader RE-ADMITS as a foreground leader).
+    async fn fetch_record_with_priority(
+        &self,
+        index: u64,
+        cancel: CancellationToken,
+        priority: mv_telegram::governor::ReadPriority,
+    ) -> Result<bytes::Bytes, EngineError> {
         const MAX_READMISSIONS: u32 = 4;
         let cache_key = format!("{}:{}", self.manifest.release_id, index);
         let mut readmissions = 0u32;
@@ -565,12 +581,30 @@ impl RangeSource {
                             // If the leader was cancelled/dropped (e.g. another
                             // viewer disconnected) while this follower is still
                             // live, iteratively re-admit as a fresh leader.
+                            // 3.9: a leader that YIELDED as background (prefetch
+                            // leader, playback follower) must also re-admit —
+                            // as the FOREGROUND leader that performs the real
+                            // download with waiting admission.
+                            let leader_yielded = matches!(
+                                res,
+                                Err(EngineError::Telegram(
+                                    mv_telegram::TelegramError::BackgroundYielded
+                                ))
+                            );
                             if matches!(
                                 res,
                                 Err(EngineError::Telegram(
                                     mv_telegram::TelegramError::Cancelled
                                 ))
                             ) && !cancel.is_cancelled()
+                                && readmissions < MAX_READMISSIONS
+                            {
+                                readmissions += 1;
+                                continue;
+                            }
+                            if leader_yielded
+                                && priority.is_foreground()
+                                && !cancel.is_cancelled()
                                 && readmissions < MAX_READMISSIONS
                             {
                                 readmissions += 1;
@@ -601,7 +635,7 @@ impl RangeSource {
             };
             // --- leader path: download WITHOUT holding any lock ---
             let result = self
-                .download_and_decrypt_with_deadline(index, cancel, Some(deadline))
+                .download_and_decrypt_with_deadline(index, cancel, Some(deadline), priority)
                 .await;
             guard.finish(result.clone());
             if let Ok(b) = &result {
@@ -618,8 +652,11 @@ impl RangeSource {
         index: u64,
         cancel: CancellationToken,
         deadline: Option<std::time::Instant>,
+        priority: mv_telegram::governor::ReadPriority,
     ) -> Result<bytes::Bytes, EngineError> {
-        let wire = self.download_record_raw_with_deadline(index, cancel, deadline).await?;
+        let wire = self
+            .download_record_raw_with_deadline(index, cancel, deadline, priority)
+            .await?;
         let pt = mv_crypto::decrypt_record(&self.ctx, index, &wire)?;
         Ok(bytes::Bytes::from(pt))
     }
@@ -632,7 +669,13 @@ impl RangeSource {
         index: u64,
         cancel: CancellationToken,
     ) -> Result<bytes::Bytes, EngineError> {
-        self.download_record_raw_with_deadline(index, cancel, None).await
+        self.download_record_raw_with_deadline(
+            index,
+            cancel,
+            None,
+            mv_telegram::governor::ReadPriority::Foreground,
+        )
+        .await
     }
 
     async fn download_record_raw_with_deadline(
@@ -640,6 +683,7 @@ impl RangeSource {
         index: u64,
         cancel: CancellationToken,
         deadline: Option<std::time::Instant>,
+        priority: mv_telegram::governor::ReadPriority,
     ) -> Result<bytes::Bytes, EngineError> {
         let rs = self.manifest.encryption.record_size;
         let file_size = self.manifest.release.file_size;
@@ -697,7 +741,7 @@ impl RangeSource {
             let mut fresh_retried = false;
             loop {
                 let t0 = std::time::Instant::now();
-                let res = mv_telegram::engine::download_range_with_retry_deadline(
+                let res = mv_telegram::engine::download_range_with_priority(
                     self.transport.as_ref(),
                     &self.governor,
                     Some(&self.refresh_gate),
@@ -707,8 +751,18 @@ impl RangeSource {
                     &self.cfg.download,
                     cancel.clone(),
                     deadline,
+                    priority,
                 )
                 .await;
+                // 3.9 §4.4: a background yield is NOT a replica fault — do
+                // not trip the circuit breaker, do not try other replicas,
+                // return immediately (only prefetch/integrity get this and
+                // they treat it as "try later").
+                if let Err(mv_telegram::TelegramError::BackgroundYielded) = res {
+                    return Err(EngineError::Telegram(
+                        mv_telegram::TelegramError::BackgroundYielded,
+                    ));
+                }
                 match res {
                     Ok(raw) => {
                         if (raw.len() as u64) < wire_len {
@@ -1028,13 +1082,40 @@ impl RangeSource {
             .map(|i| {
                 let cancel = cancel.clone();
                 async move {
-                    match self.download_record_raw(i, cancel).await {
-                        // fetch failure ≠ corruption (see struct docs)
-                        Err(_) => (None, None, Some(i)),
-                        Ok(wire) => {
-                            let digest = mv_protocol::sha256_bytes(&wire);
-                            let decrypts = mv_crypto::decrypt_record(&self.ctx, i, &wire).is_ok();
-                            (Some(digest), if decrypts { None } else { Some(i) }, None)
+                    // 3.9 (audit §4.4): integrity scans are BACKGROUND —
+                    // they never compete with active playback for the
+                    // account read budget. A background yield is retried a
+                    // few times (playback may finish any moment); a record
+                    // still unfetchable after that is reported as
+                    // unfetchable, never as corruption.
+                    let mut yields = 0u32;
+                    loop {
+                        match self
+                            .download_record_raw_with_deadline(
+                                i,
+                                cancel.clone(),
+                                None,
+                                mv_telegram::governor::ReadPriority::Background,
+                            )
+                            .await
+                        {
+                            Ok(wire) => {
+                                let digest = mv_protocol::sha256_bytes(&wire);
+                                let decrypts =
+                                    mv_crypto::decrypt_record(&self.ctx, i, &wire).is_ok();
+                                break (Some(digest), if decrypts { None } else { Some(i) }, None);
+                            }
+                            Err(EngineError::Telegram(
+                                mv_telegram::TelegramError::BackgroundYielded,
+                            )) => {
+                                yields += 1;
+                                if yields >= 3 || cancel.is_cancelled() {
+                                    break (None, None, Some(i));
+                                }
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            }
+                            // fetch failure ≠ corruption (see struct docs)
+                            Err(_) => break (None, None, Some(i)),
                         }
                     }
                 }
@@ -1095,7 +1176,17 @@ impl RangeSource {
                 let stats = std::sync::Arc::clone(&stats);
                 async move {
                     if !cancel.is_cancelled() {
-                        let _ = self.fetch_record(i, cancel).await;
+                        // 3.9 (audit §4.4): prefetch is BACKGROUND — during
+                        // a cooldown or while any foreground acquire is
+                        // blocked it yields instantly instead of queueing
+                        // ahead of the player.
+                        let _ = self
+                            .fetch_record_with_priority(
+                                i,
+                                cancel,
+                                mv_telegram::governor::ReadPriority::Background,
+                            )
+                            .await;
                     } else {
                         stats.prefetch_records_aborted.fetch_add(1, Relaxed);
                     }
@@ -2286,6 +2377,93 @@ mod tests {
             1,
             "both parallel chunk workers must share ONE refresh call"
         );
+    }
+
+
+    /// 3.9 (audit §4.4 / patch 2.5): PREFETCH (background) must yield
+    /// instantly while a FOREGROUND playback fetch is blocked/holding the
+    /// account read budget — and the yield must NOT trip the replica
+    /// circuit breaker. This is exactly the "play right after sync" scenario:
+    /// cooldown/saturation from discovery traffic + prefetch competing with
+    /// the player's first records.
+    #[tokio::test]
+    async fn background_prefetch_yields_to_foreground_and_trips_no_breaker() {
+        let rs = 1_048_576u64;
+        let (wire, dek) = e2e_bytes(2 * rs, rs);
+        let manifest = test_manifest(2 * rs, rs);
+        let starts = object_starts(&manifest);
+        let mock = std::sync::Arc::new(MockT::new(wire.clone(), starts));
+        // slow the mock so the foreground chunk visibly holds the only
+        // read permit for a while
+        mock.delay_ms.store(400, std::sync::atomic::Ordering::SeqCst);
+        let gov = std::sync::Arc::new(mv_telegram::TelegramGovernor::with_read_admission(16, 8, 1));
+        let mut src = RangeSource::new(
+            manifest,
+            dek,
+            mock.clone(),
+            EngineConfig {
+                record_cache_mib: 1,
+                download: mv_telegram::engine::DownloadEngineConfig {
+                    part_bytes: 524288,
+                    workers: 1,
+                    chunk_workers: 1,
+                    timeout_seconds: 10,
+                    max_retries: 0,
+                    record_deadline_seconds: Some(30),
+                },
+                disk_cache: None,
+                governor: Some(gov),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        // RangeSource methods take &self — share one engine via Arc
+        let src = std::sync::Arc::new(src);
+        let src_fg = std::sync::Arc::clone(&src);
+        let c1 = cancel.clone();
+        let fg_task = tokio::spawn(async move {
+            src_fg
+                .read_plaintext_range(0, rs, c1)
+                .await
+                .expect("foreground fetch must complete")
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        // BACKGROUND fetch of record 1 while the foreground holds the permit
+        let src_bg = std::sync::Arc::clone(&src);
+        let t0 = std::time::Instant::now();
+        let bg_res = src_bg
+            .fetch_record_with_priority(1, cancel.clone(), mv_telegram::governor::ReadPriority::Background)
+            .await;
+        let bg_elapsed = t0.elapsed();
+        assert!(
+            matches!(
+                &bg_res,
+                Err(EngineError::Telegram(mv_telegram::TelegramError::BackgroundYielded))
+            ),
+            "background must yield while foreground holds the read budget (got {bg_res:?})"
+        );
+        assert!(
+            bg_elapsed < std::time::Duration::from_millis(300),
+            "background yield must be immediate, not queued ({bg_elapsed:?})"
+        );
+        // the yield must NOT trip any replica circuit breaker
+        assert!(
+            src.health().snapshot().is_empty(),
+            "a background yield is not a replica fault"
+        );
+        // foreground completes normally
+        let out = tokio::time::timeout(std::time::Duration::from_secs(20), fg_task)
+            .await
+            .expect("foreground task must finish")
+            .expect("join");
+        assert_eq!(out.len(), rs as usize);
+        // once idle, the SAME background fetch succeeds (permit now free)
+        let src_bg2 = std::sync::Arc::clone(&src);
+        let bg2 = src_bg2
+            .fetch_record_with_priority(1, cancel, mv_telegram::governor::ReadPriority::Background)
+            .await;
+        assert!(bg2.is_ok(), "background must be admitted when idle (got {bg2:?})");
     }
 
 }

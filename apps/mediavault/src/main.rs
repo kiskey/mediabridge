@@ -661,6 +661,8 @@ async fn live_transport(cfg: &Config, data_dir: &Path) -> Result<mv_telegram::Li
         ));
     }
     let lc = LiveConfig {
+        // 3.9 (audit §4.1 completed): account governor owned by the transport.
+        governor: Some(std::sync::Arc::new(mv_telegram::TelegramGovernor::default())),
         api_id: cfg.telegram.api_id as i32,
         api_hash: cfg.telegram.api_hash.clone(),
         session_path: data_dir.join(&cfg.telegram.session_file),

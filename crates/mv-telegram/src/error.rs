@@ -40,6 +40,8 @@ pub enum TelegramError {
     Cancelled,
     #[error("deadline exceeded")]
     DeadlineExceeded,
+    #[error("background work yielded to foreground playback (retry later)")]
+    BackgroundYielded,
     #[error("other: {0}")]
     Other(String),
 }

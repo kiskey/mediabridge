@@ -592,6 +592,23 @@ async fn read_part(
     Ok(buf)
 }
 
+// 3.9 §4.4: per-TASK read priority, read by self-governing transports
+// (LiveTransport) at the RPC site. The engine's chunk workers scope their
+// transport calls with the caller's priority so a BACKGROUND prefetch
+// through the live transport also takes BACKGROUND admission inside it —
+// the trait signature stays unchanged. Default outside a scope: Foreground.
+tokio::task_local! {
+    static TASK_READ_PRIORITY: crate::governor::ReadPriority;
+}
+
+/// The effective read priority of the current task (Foreground when no
+/// engine scope is active — e.g. metadata sync document downloads).
+pub fn current_read_priority() -> crate::governor::ReadPriority {
+    TASK_READ_PRIORITY
+        .try_with(|p| *p)
+        .unwrap_or(crate::governor::ReadPriority::Foreground)
+}
+
 /// Default in-flight GetFile READ budget shared by every engine using the
 /// same Telegram account (30.8 audit §4.2: without an account-wide read
 /// semaphore, nested record×chunk worker pools can fan out to 16–64
@@ -819,7 +836,42 @@ pub async fn download_range_with_retry_deadline(
     cancel: CancellationToken,
     deadline: Option<std::time::Instant>,
 ) -> Result<bytes::Bytes, TelegramError> {
+    download_range_with_priority(
+        transport, governor, refresh_gate, doc, start, length, cfg, cancel,
+        deadline, crate::governor::ReadPriority::Foreground,
+    )
+    .await
+}
+
+/// 3.9 (audit §4.4 / patch 2.5): priority-aware variant. `Background`
+/// callers (prefetch, integrity scans) never wait for admission — they
+/// yield immediately (`TelegramError::BackgroundYielded`) when a cooldown
+/// is active or a foreground acquire is blocked, so active playback/seek
+/// always wins the account read budget.
+///
+/// 3.9 (audit §4.1 completed): when the transport SELF-GOVERNS
+/// (`account_governor() = Some`, i.e. LiveTransport), all external gating
+/// and cooldown recording here is SKIPPED — the transport's own governor
+/// (which callers share via `account_governor()`) enforces admission and
+/// records cooldowns at the RPC site, covering discovery/sync traffic too.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_range_with_priority(
+    transport: &dyn TelegramTransport,
+    governor: &TelegramGovernor,
+    refresh_gate: Option<&RefreshGate>,
+    doc: &DocumentRef,
+    start: u64,
+    length: u64,
+    cfg: &DownloadEngineConfig,
+    cancel: CancellationToken,
+    deadline: Option<std::time::Instant>,
+    priority: crate::governor::ReadPriority,
+) -> Result<bytes::Bytes, TelegramError> {
     let key = GovernorKey { dc: 0, class: MethodClass::GetFileRead };
+    // Self-governing transport (LiveTransport): it enforces admission AND
+    // records cooldowns internally — external gating here would double-acquire
+    // the shared read budget.
+    let self_governing = transport.account_governor().is_some();
     let end = start + length;
     // Precompute each chunk's CONTRIBUTING interval once (the sequential
     // delivered_end cursor was only guarding double-copy of overlapping
@@ -861,7 +913,12 @@ pub async fn download_range_with_retry_deadline(
                         return Err(TelegramError::DeadlineExceeded);
                     }
                 }
-                governor.acquire_cancellable(key, &cancel, deadline).await?;
+                // Cooldown wait — FOREGROUND ONLY. Background callers never
+                // wait: the fast-fail read admission below checks the same
+                // cooldown state and yields immediately instead.
+                if priority.is_foreground() {
+                    governor.acquire_cancellable(key, &cancel, deadline).await?;
+                }
                 let per_req = Duration::from_secs(cfg.timeout_seconds);
                 let wait_dur = match deadline {
                     Some(dl) => {
@@ -873,16 +930,22 @@ pub async fn download_range_with_retry_deadline(
                     }
                     None => per_req,
                 };
-                // 30.8 audit §4.2: account-wide GetFile READ admission —
-                // every engine sharing this governor shares one in-flight
-                // budget, so aggregate Telegram read traffic stays bounded
-                // across releases, prefetch and integrity scans.
-                let read_permit = governor
-                    .acquire_read_cancellable(key.dc, &cancel, deadline)
-                    .await?;
+                // 30.8 audit §4.2 / 3.9 §4.4: account-wide GetFile READ
+                // admission. Foreground waits (cancellable/deadline-aware);
+                // BACKGROUND never waits — it yields immediately when a
+                // cooldown is active, a foreground acquire is blocked, or
+                // no permit is free. A self-governing transport skips this
+                // entirely (it admits at the RPC site).
+                let read_permit = if self_governing {
+                    None
+                } else if priority.is_foreground() {
+                    Some(governor.acquire_read_cancellable(key.dc, &cancel, deadline).await?)
+                } else {
+                    Some(governor.try_acquire_read_background(key.dc)?)
+                };
                 let res = tokio::time::timeout(
                     wait_dur,
-                    transport.download_range(&current, off, limit, cancel.clone()),
+                    TASK_READ_PRIORITY.scope(priority, transport.download_range(&current, off, limit, cancel.clone())),
                 )
                 .await;
                 drop(read_permit);
@@ -904,8 +967,16 @@ pub async fn download_range_with_retry_deadline(
                         }
                         break b;
                     }
-                    Ok(Err(TelegramError::FloodWait { wait_s })) => governor.on_flood_wait(key, wait_s),
-                    Ok(Err(TelegramError::SpeedCapped { wait_s })) => governor.on_speed_capped(key, wait_s),
+                    Ok(Err(TelegramError::FloodWait { wait_s })) => {
+                        if !self_governing {
+                            governor.on_flood_wait(key, wait_s);
+                        }
+                    }
+                    Ok(Err(TelegramError::SpeedCapped { wait_s })) => {
+                        if !self_governing {
+                            governor.on_speed_capped(key, wait_s);
+                        }
+                    }
                     Ok(Err(TelegramError::CdnRedirect)) => {
                         // CDN redirect handling (SRD §9.5): redirects are
                         // connection-dependent — retry on a fresh connection; if
@@ -914,6 +985,13 @@ pub async fn download_range_with_retry_deadline(
                     }
                     Ok(Err(TelegramError::FileReferenceExpired)) => {
                         if ref_attempts >= 2 {
+                            return Err(TelegramError::FileReferenceExpired);
+                        }
+                        // 3.9 §4.4: a BACKGROUND caller (prefetch/integrity)
+                        // must not spend refresh quota or wait through admin
+                        // pacing/cooldowns — yield; the foreground fetch of
+                        // this record will perform the refresh.
+                        if !priority.is_foreground() {
                             return Err(TelegramError::FileReferenceExpired);
                         }
                         if cancel.is_cancelled() {

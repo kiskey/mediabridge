@@ -35,6 +35,17 @@ pub trait UploadJournalSink: Send + Sync {
 
 #[async_trait]
 pub trait TelegramTransport: Send + Sync {
+    /// 3.9 (audit §4.1 completed): the ACCOUNT-WIDE governor this transport
+    /// enforces internally on every Telegram RPC it issues. `None` (the
+    /// default) = the transport is ungoverned (mocks; callers gate
+    /// externally). A `Some(_)` transport self-governs: callers MUST skip
+    /// their own external gating to avoid double admission, and cooldowns
+    /// learned by any traffic through this transport (discovery, sync,
+    /// playback, refresh) apply to every other caller sharing it.
+    fn account_governor(&self) -> Option<std::sync::Arc<crate::governor::TelegramGovernor>> {
+        None
+    }
+
     /// Interactive login (phone → code → optional 2FA). Implemented only by
     /// the live transport; the mock reports NotLoggedIn.
     async fn login(&mut self, phone: &str, code: &str, password: &str) -> Result<(), TelegramError>;
