@@ -95,14 +95,18 @@ internal class CooldownAwareLoadErrorPolicy :
     androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy() {
 
     override fun getRetryDelayMsFor(
-        dataType: Int,
-        loadDurationMs: Long,
-        exception: IOException,
-        errorCount: Int,
-    ): Long? {
-        if (errorCount > MAX_LOAD_RETRIES) return null
-        // Honor the local server's Retry-After (seconds) when present.
-        (exception as? HttpDataSource.InvalidResponseCodeException)?.let { e ->
+        loadErrorInfo: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo,
+    ): Long {
+        if (loadErrorInfo.errorCount > MAX_LOAD_RETRIES) {
+            return androidx.media3.common.C.TIME_UNSET
+        }
+        // Honor the local server's Retry-After (seconds) when present;
+        // surface deterministic 404/410/416 immediately to onPlayerError so
+        // token remint or error UI runs without burning load retries.
+        (loadErrorInfo.exception as? HttpDataSource.InvalidResponseCodeException)?.let { e ->
+            if (e.responseCode == 404 || e.responseCode == 410 || e.responseCode == 416) {
+                return androidx.media3.common.C.TIME_UNSET
+            }
             val retryAfter = e.headerFields?.entries
                 ?.firstOrNull { it.key?.equals("Retry-After", ignoreCase = true) == true }
                 ?.value?.firstOrNull()
@@ -111,7 +115,7 @@ internal class CooldownAwareLoadErrorPolicy :
                 return retryAfter * 1_000L
             }
         }
-        return super.getRetryDelayMsFor(dataType, loadDurationMs, exception, errorCount)
+        return super.getRetryDelayMsFor(loadErrorInfo)
     }
 
     override fun getMinimumLoadableRetryCount(dataType: Int): Int = MAX_LOAD_RETRIES
@@ -417,7 +421,7 @@ fun PlayerScreen(
                     addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
                         override fun onLoadError(
                             eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
-                            loadEventInfo: androidx.media3.exoplayer.upstream.LoadEventInfo,
+                            loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo,
                             mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData,
                             error: IOException,
                             wasCanceled: Boolean,
@@ -433,7 +437,7 @@ fun PlayerScreen(
                         override fun onVideoInputFormatChanged(
                             eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
                             format: androidx.media3.common.Format,
-                            decoderReuseCount: Int,
+                            decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
                         ) {
                             android.util.Log.i("MVPlayer", "video input format: ${format.sampleMimeType} ${format.width}x${format.height}")
                         }
