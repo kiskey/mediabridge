@@ -60,6 +60,28 @@ pub struct BridgeCore {
     /// bodies, milliseconds) — elapsed from request to the FIRST record yield.
     /// Arc-shared so the STREAMED body path can record from inside the stream.
     pub ttfb_samples: std::sync::Arc<Mutex<std::collections::VecDeque<u128>>>,
+    /// 30.8 audit §8.1: FULL-RANGE completion samples (last 1024, ms) — a
+    /// SEPARATE distribution from TTFB/seek samples; mixing the two in one
+    /// percentile series made the seek p50/p95/p99 meaningless.
+    pub range_complete_samples: std::sync::Arc<Mutex<std::collections::VecDeque<u128>>>,
+    /// 30.8 audit §5: engine-initialization samples (last 1024, ms) —
+    /// request-to-engine-ready, measured separately so a slow DB/DEK-unwrap
+    /// cold start is visible instead of hidden inside first-byte latency.
+    pub engine_init_samples: std::sync::Arc<Mutex<std::collections::VecDeque<u128>>>,
+    /// 30.8 audit §4.1: ONE Telegram governor shared by EVERY playback
+    /// engine (flood-wait cooldowns + the account-wide GetFile read budget).
+    /// A cooldown observed while playing release A now also gates release B
+    /// on the same Telegram account.
+    pub read_governor: Arc<mv_telegram::TelegramGovernor>,
+    /// 30.8 audit §8.3: process-level playback counters. Engines record into
+    /// their own Arc<RangeStats>; this registry keeps a reference to EVERY
+    /// engine ever built, so LRU eviction no longer erases historical
+    /// counters from the doctor/diagnostics snapshot.
+    pub stats_registry: Mutex<Vec<Arc<mv_engine::RangeStats>>>,
+    /// 30.8 audit §5 (patch 3): per-release engine-creation singleflight —
+    /// concurrent first requests for the same release wait for the first
+    /// builder instead of each rebuilding the engine (DB read + DEK unwrap).
+    engine_build_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// v3.6 SB-103: the per-release playback/prefetch cursor.
@@ -101,6 +123,13 @@ impl BridgeCore {
         let disk_cache = disk_cache_for(&cfg, &db_path, &conn);
         // v3.8 §R: LRU-bounded engine registry
         let engine_cap = std::num::NonZeroUsize::new(cfg.playback.max_active_engines.max(1)).unwrap();
+        // 30.8 audit §4.1/§4.2: the shared account-wide governor, with the
+        // configured account GetFile read budget.
+        let read_governor = Arc::new(mv_telegram::TelegramGovernor::with_read_admission(
+            mv_telegram::governor::DEFAULT_GLOBAL_UPLOAD_INFLIGHT,
+            mv_telegram::governor::DEFAULT_CHANNEL_UPLOAD_INFLIGHT,
+            cfg.download.read_inflight.max(1),
+        ));
         Ok(Self {
             cfg,
             conn: std::sync::Mutex::new(conn),
@@ -113,6 +142,11 @@ impl BridgeCore {
             disk_cache,
             seek_samples: std::sync::Arc::new(Mutex::new(std::collections::VecDeque::new())),
             ttfb_samples: std::sync::Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            range_complete_samples: std::sync::Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            engine_init_samples: std::sync::Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            read_governor,
+            stats_registry: Mutex::new(Vec::new()),
+            engine_build_locks: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -317,10 +351,20 @@ impl ServerCore for BridgeCore {
     }
 
     async fn read_range(&self, release_id: &str, start: u64, length: u64, cancel: CancellationToken) -> Result<bytes::Bytes, String> {
+        // 30.8 audit §8.1: the timer starts at REQUEST entry (before the
+        // engine lookup/build) so engine initialization is no longer an
+        // unmeasured interval hidden from seek latency.
+        let t0 = std::time::Instant::now();
         let arc = self.engine_for(release_id).await?;
+        {
+            let mut s = self.engine_init_samples.lock().unwrap();
+            if s.len() >= 1024 {
+                s.pop_front();
+            }
+            s.push_back(t0.elapsed().as_millis());
+        }
         // v3.6 SB-102: no outer lock — RangeSource is internally synchronized;
         // concurrent viewers of one release fetch in parallel with singleflight.
-        let t0 = std::time::Instant::now();
         let res = arc.read_plaintext_range(start, length, cancel).await;
         // v3.8 §T: record the seek latency sample (bounded ring)
         {
@@ -348,7 +392,24 @@ impl ServerCore for BridgeCore {
         // bounded by the download pipeline's in-flight records, not the
         // whole range. No outer lock (SB-102) — concurrent viewers of one
         // release stream in parallel with singleflight coalescing.
+        //
+        // 30.8 audit §7 (patch 2.6): a NEW seek cancels any obsolete
+        // prefetch for this release IMMEDIATELY at request admission — not
+        // after the new range completes. Foreground seeks must never wait
+        // behind their own superseded background prefetch.
+        cancel_obsolete_prefetch(&self.prefetch, release_id, start);
+        // 30.8 audit §5/§8.1: the timer starts at REQUEST entry, BEFORE the
+        // engine lookup/build, so cold-start setup is included in TTFB and
+        // measured separately in engine_init_samples.
+        let t0 = std::time::Instant::now();
         let engine = self.engine_for(release_id).await?;
+        {
+            let mut s = self.engine_init_samples.lock().unwrap();
+            if s.len() >= 1024 {
+                s.pop_front();
+            }
+            s.push_back(t0.elapsed().as_millis());
+        }
         // v3.6 SB-103: fire the adaptive prefetch when the LAST record is
         // yielded — a client that disconnects mid-body cancels instead, so an
         // abandoned request never warms the cache.
@@ -366,15 +427,14 @@ impl ServerCore for BridgeCore {
         let eng = engine.clone();
         // v3.8 (§T): time-to-first-playable-byte — from request start to the
         // FIRST record yield of the streamed body.
-        let t0 = std::time::Instant::now();
         let ttfb = self.ttfb_samples.clone();
-        // Playback-audit P1: the streamed route must record SEEK-LATENCY
-        // samples too (the buffered path already did). Samples: TTFB on the
-        // first yield; full-range latency when the body COMPLETES; failure
-        // and cancellation tracked separately via a Drop guard so an
-        // abandoned body (client disconnect) is visible as cancelled, not
-        // silently unmeasured.
+        // 30.8 audit §8.1: seek latency (time to first playable byte) and
+        // full-range completion are SEPARATE distributions — TTFB on the
+        // first yield feeds ttfb_samples + seek_samples; the completion
+        // sample feeds range_complete_samples only. Never mix the two in
+        // one percentile histogram.
         let seek_samples = self.seek_samples.clone();
+        let complete_samples = self.range_complete_samples.clone();
         let inner = engine
             .clone()
             .read_plaintext_range_stream(start, length, cancel);
@@ -396,8 +456,8 @@ impl ServerCore for BridgeCore {
             }
             if k + 1 == total {
                 trigger_adaptive_prefetch(&state, cap, &rid, &eng, start, e);
-                // range completed successfully
-                let mut sk = seek_samples.lock().unwrap();
+                // range completed successfully — its own distribution (§8.1)
+                let mut sk = complete_samples.lock().unwrap();
                 if sk.len() >= 1024 {
                     sk.pop_front();
                 }
@@ -411,6 +471,28 @@ impl ServerCore for BridgeCore {
     fn manifest_of(&self, release_id: &str) -> Option<Arc<Manifest>> {
         // manifests are cached in manifest_cache as signed envelope bytes
         self.manifest_row_of(release_id).map(|(_, m)| m)
+    }
+}
+
+/// 30.8 audit §7 (patch 2.6): cancel obsolete prefetch AT SEEK ADMISSION.
+/// A new request that does NOT continue the previous sequential cursor
+/// (i.e. it is a seek) immediately cancels this release's in-flight
+/// prefetch token — before the new range starts fetching — so background
+/// Telegram work stops competing with the foreground seek. Sequential
+/// continuations leave the running prefetch alone.
+fn cancel_obsolete_prefetch(
+    state: &Arc<Mutex<HashMap<String, PrefetchState>>>,
+    release_id: &str,
+    req_start: u64,
+) {
+    let m = state.lock().unwrap();
+    if let Some(st) = m.get(release_id) {
+        let is_continuation = st.last_end == Some(req_start);
+        if !is_continuation {
+            if let Some(t) = &st.token {
+                t.cancel();
+            }
+        }
     }
 }
 
@@ -480,6 +562,10 @@ impl BridgeCore {
 
     /// v3.6: lazy playback engine construction, shared by the serving path
     /// (read_range) and the `verify-release` diagnostic command (MV-110).
+    ///
+    /// 30.8 audit §5 (patch 3): per-release BUILD SINGLEFLIGHT — concurrent
+    /// first requests for the same release wait on the first builder instead
+    /// of each re-running the DB read + DEK unwrap.
     pub async fn engine_for(&self, release_id: &str) -> Result<Arc<RangeSource>, String> {
         // v3.8 §C (PERF-22): fetch the manifest row FIRST; an attached engine
         // is only reused while its envelope is still the current row.
@@ -495,6 +581,25 @@ impl BridgeCore {
                 }
                 // the manifest changed under a live engine (channel migration,
                 // re-publish): evict + rebuild — never serve stale metadata
+                engines.pop(release_id);
+            }
+        }
+        // 30.8 audit §5: engine-creation singleflight — grab the per-release
+        // build lock, then RE-CHECK the LRU (another waiter may have built it).
+        let build_lock = {
+            let mut locks = self.engine_build_locks.lock().await;
+            std::sync::Arc::clone(locks.entry(release_id.to_string()).or_insert_with(|| {
+                std::sync::Arc::new(tokio::sync::Mutex::new(()))
+            }))
+        };
+        let _guard = build_lock.lock().await;
+        {
+            let mut engines = self.engines.lock().unwrap();
+            if let Some((env, a)) = engines.get(release_id) {
+                let stale = matches!(&row, Some((renv, _)) if renv != env);
+                if !stale {
+                    return Ok(a.clone());
+                }
                 engines.pop(release_id);
             }
         }
@@ -536,6 +641,9 @@ impl BridgeCore {
                 download: mv_telegram::engine::DownloadEngineConfig {
                     part_bytes: self.cfg.download.part_bytes,
                     workers: self.cfg.download.workers.clamp(1, 8),
+                    // 30.8 audit §4.2: chunk-level parallelism is a separate
+                    // knob — never multiply `workers` at both levels.
+                    chunk_workers: self.cfg.download.chunk_workers.clamp(1, 4),
                     timeout_seconds: self.cfg.download.timeout_seconds,
                     // Playback-audit P2: explicit record deadline for the
                     // PRODUCTION engine (no longer inherits the derived
@@ -547,11 +655,26 @@ impl BridgeCore {
                     ..Default::default()
                 },
                 disk_cache: self.disk_cache.clone(),
+                // 30.8 audit §4.1: the SHARED account governor — flood-wait
+                // cooldowns and the account-wide GetFile read budget span
+                // every engine built by this BridgeCore.
+                governor: Some(std::sync::Arc::clone(&self.read_governor)),
             },
             self.replica_health.clone(),
         )
         .map_err(|e| format!("engine: {e}"))?;
         let a = std::sync::Arc::new(src);
+        // 30.8 audit §8.3: register the engine's counters in the
+        // process-level registry so LRU eviction can't erase history.
+        {
+            let mut reg = self.stats_registry.lock().unwrap();
+            if reg.len() >= 256 {
+                // bound the registry; the oldest entries' engines are long gone
+                let excess = reg.len() - 256;
+                reg.drain(..excess);
+            }
+            reg.push(std::sync::Arc::clone(&a.stats));
+        }
         self.engines
             .lock()
             .unwrap()
@@ -572,8 +695,14 @@ impl BridgeCore {
         {
             let engines = self.engines.lock().unwrap();
             engines_alive = engines.len();
-            for (_, (_, e)) in engines.iter() {
-                let s = e.stats_snapshot();
+        }
+        // 30.8 audit §8.3: sum the PROCESS-LEVEL registry (every engine ever
+        // built) instead of only live LRU entries — eviction/rebuild no
+        // longer resets the counters shown in diagnostics.
+        {
+            let reg = self.stats_registry.lock().unwrap();
+            for stats in reg.iter() {
+                let s = stats.snapshot();
                 agg.mem_hits += s.mem_hits;
                 agg.disk_hits += s.disk_hits;
                 agg.network_fetches += s.network_fetches;
@@ -606,6 +735,36 @@ impl BridgeCore {
     /// v3.8 (§T): p50 time-to-first-playable-byte (ms) over the sample ring.
     pub fn ttfb_p50(&self) -> Option<u128> {
         let s = self.ttfb_samples.lock().unwrap();
+        if s.is_empty() {
+            return None;
+        }
+        let mut v: Vec<u128> = s.iter().copied().collect();
+        v.sort_unstable();
+        Some(v[((v.len() as f64 * 0.50).ceil() as usize).saturating_sub(1).min(v.len() - 1)])
+    }
+
+    /// 30.8 audit §8.1: p50/p95/p99 of FULL-RANGE completion times — a
+    /// separate distribution from seek/TTFB latency.
+    pub fn range_complete_percentiles(&self) -> Option<(u128, u128, u128)> {
+        let s = self.range_complete_samples.lock().unwrap();
+        if s.is_empty() {
+            return None;
+        }
+        let mut v: Vec<u128> = s.iter().copied().collect();
+        v.sort_unstable();
+        let at = |q: f64| {
+            let idx = ((v.len() as f64 * q).ceil() as usize)
+                .saturating_sub(1)
+                .min(v.len() - 1);
+            v[idx]
+        };
+        Some((at(0.50), at(0.95), at(0.99)))
+    }
+
+    /// 30.8 audit §5: p50 engine-initialization time (request-to-engine-ready),
+    /// measured separately from first-byte latency.
+    pub fn engine_init_p50(&self) -> Option<u128> {
+        let s = self.engine_init_samples.lock().unwrap();
         if s.is_empty() {
             return None;
         }

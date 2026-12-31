@@ -56,6 +56,13 @@ pub struct GovernorKey {
     pub class: MethodClass,
 }
 
+/// RAII account-wide GetFile read admission (30.8 audit §4.2). Releases both
+/// the global and per-DC permits on drop.
+pub struct ReadPermit {
+    _global: OwnedSemaphorePermit,
+    _dc: OwnedSemaphorePermit,
+}
+
 #[derive(Clone, Default)]
 struct ClassState {
     cooldown_until: Option<Instant>,
@@ -73,6 +80,16 @@ pub struct TelegramGovernor {
     /// v3.6 §9.6.1: per-channel in-flight upload-part budgets.
     upload_per_channel: Mutex<HashMap<i64, std::sync::Arc<Semaphore>>>,
     upload_per_channel_limit: usize,
+    /// 30.8 audit §4.1/§4.2: account-wide in-flight GetFile READ budget.
+    /// Cooldown sleeps alone cannot bound concurrent read traffic; every
+    /// engine sharing this governor (all releases, prefetch, integrity
+    /// scans) shares this semaphore, so aggregate GetFile concurrency has a
+    /// hard ceiling.
+    read_global: std::sync::Arc<Semaphore>,
+    /// Optional per-DC read budgets (keyed by DC id; dc 0 = the
+    /// pre-response "unknown DC" class used before a redirect is seen).
+    read_per_dc: Mutex<HashMap<i32, std::sync::Arc<Semaphore>>>,
+    read_inflight_limit: usize,
 }
 
 impl Default for TelegramGovernor {
@@ -93,12 +110,77 @@ impl TelegramGovernor {
     /// `global_limit` in-flight parts across the whole account,
     /// `per_channel_limit` in-flight parts per channel.
     pub fn with_admission(global_limit: usize, per_channel_limit: usize) -> Self {
+        Self::with_read_admission(
+            global_limit,
+            per_channel_limit,
+            crate::engine::DEFAULT_GLOBAL_READ_INFLIGHT,
+        )
+    }
+
+    /// 30.8 audit §4.2: full constructor with an explicit account-wide
+    /// GetFile read in-flight budget on top of the upload budgets.
+    pub fn with_read_admission(
+        global_limit: usize,
+        per_channel_limit: usize,
+        read_inflight: usize,
+    ) -> Self {
         Self {
             states: Mutex::new(HashMap::new()),
             upload_global: std::sync::Arc::new(Semaphore::new(global_limit.max(1))),
             upload_per_channel: Mutex::new(HashMap::new()),
             upload_per_channel_limit: per_channel_limit.max(1),
+            read_global: std::sync::Arc::new(Semaphore::new(read_inflight.max(1))),
+            read_per_dc: Mutex::new(HashMap::new()),
+            read_inflight_limit: read_inflight.max(1),
         }
+    }
+
+    /// 30.8 audit §4.2: acquire an account-wide GetFile read permit for DC
+    /// `dc` (0 = unknown/pre-response class). Cancellable and
+    /// deadline-aware. Hold for exactly one in-flight `upload.GetFile`
+    /// request. The account-wide `read_global` semaphore dominates; the
+    /// per-DC semaphore subdivides it for DC fairness.
+    pub async fn acquire_read_cancellable(
+        &self,
+        dc: i32,
+        cancel: &CancellationToken,
+        deadline: Option<Instant>,
+    ) -> Result<ReadPermit, crate::error::TelegramError> {
+        let per_dc = {
+            let mut m = self.read_per_dc.lock().unwrap();
+            std::sync::Arc::clone(
+                m.entry(dc)
+                    .or_insert_with(|| std::sync::Arc::new(Semaphore::new(self.read_inflight_limit))),
+            )
+        };
+        let (g, c) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(crate::error::TelegramError::Cancelled);
+            }
+            r = async {
+                let g = self
+                    .read_global
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("governor read semaphore closed");
+                let c = per_dc
+                    .acquire_owned()
+                    .await
+                    .expect("governor per-dc read semaphore closed");
+                (g, c)
+            } => r,
+            _ = async {
+                match deadline {
+                    Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                return Err(crate::error::TelegramError::DeadlineExceeded);
+            }
+        };
+        Ok(ReadPermit { _global: g, _dc: c })
     }
 
     fn state(&self, key: GovernorKey) -> ClassState {

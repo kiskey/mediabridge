@@ -833,6 +833,15 @@ pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeConfigGet<'l
     sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.config_get())
 }
 
+/// 30.8 audit §10.2 (patch 5.5): effective playback config for Media3 wiring.
+#[no_mangle]
+pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativePlaybackConfig<'local>(
+    mut env: JNIEnv<'local>,
+    cls: JObject<'local>,
+) -> jstring {
+    sb_call!(&mut env, cls, |core: &StreamBridgeCore| core.playback_config())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_mediavault_core_SbAndroidCore_nativeConfigValidate<'local>(
     mut env: JNIEnv<'local>,

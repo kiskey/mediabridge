@@ -623,6 +623,7 @@ class SbAndroidCore(dataDir: String) {
     external fun nativeCacheReindex(): String?
     external fun nativeTelemetry(): String?
     external fun nativeDoctor(): String?
+    external fun nativePlaybackConfig(): String?
     external fun nativeNostrStatusDetail(): String?
     external fun nativeLanSetToken(token: String): String?
     external fun nativeSettingsSnapshot(): String?
@@ -835,6 +836,7 @@ class SbAndroidCore(dataDir: String) {
     fun cacheReindex(): Boolean = reqStr("nativeCacheReindex", nativeCacheReindex()).trim() == "true"
     fun telemetry(): String = reqStr("nativeTelemetry", nativeTelemetry())
     fun doctor(): String = reqStr("nativeDoctor", nativeDoctor())
+    fun playbackConfig(): String = reqStr("nativePlaybackConfig", nativePlaybackConfig())
 
     companion object {
         init {

@@ -31,7 +31,18 @@ pub struct DiskCache {
     dir: std::path::PathBuf,
     limit_bytes: u64,
     key: Zeroizing<[u8; 32]>,
+    /// 30.8 audit §6 (patch 4.3): INCREMENTAL total-size accounting. The old
+    /// code walked and sorted the ENTIRE cache directory on EVERY put —
+    /// O(N log N) per record, ~O(N² log N) cumulative as the cache fills, all
+    /// on a blocking thread. This counter is maintained by put/remove/clear
+    /// (initialized once at open via a single scan) so eviction only runs at
+    /// a coarse threshold, not per write.
+    bytes_cached: std::sync::atomic::AtomicU64,
 }
+
+/// Eviction runs only when the cache exceeds its limit by this fraction —
+/// batching deletion work instead of scanning per record write (§6 fix 4).
+const EVICT_HYSTERESIS: f64 = 1.10;
 
 impl DiskCache {
     /// Open (or create) the cache. `key_b64` is the persisted local cache key
@@ -45,7 +56,16 @@ impl DiskCache {
         let key: [u8; 32] = raw
             .try_into()
             .map_err(|_| DiskCacheError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache key len")))?;
-        Ok(Self { dir: dir.to_path_buf(), limit_bytes, key: Zeroizing::new(key) })
+        let c = Self {
+            dir: dir.to_path_buf(),
+            limit_bytes,
+            key: Zeroizing::new(key),
+            bytes_cached: std::sync::atomic::AtomicU64::new(0),
+        };
+        // one initial scan to seed the incremental counter
+        let (_, bytes) = c.status();
+        c.bytes_cached.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        Ok(c)
     }
 
     /// Generate a fresh local cache key (one-time, at first init).
@@ -97,18 +117,38 @@ impl DiskCache {
         // atomic-ish write: temp + rename
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, &blob)?;
+        // 30.8 audit §6: incremental accounting — subtract any overwritten
+        // entry's size, add the new one; NO directory walk.
+        if let Ok(old_md) = std::fs::metadata(&path) {
+            self.bytes_cached
+                .fetch_sub(old_md.len(), std::sync::atomic::Ordering::Relaxed);
+        }
         std::fs::rename(&tmp, &path)?;
-        self.evict(release_id)?;
+        self.bytes_cached
+            .fetch_add(blob.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        // 30.8 audit §6 (patch 4.4): evict only at a coarse threshold, not
+        // on every record write.
+        if self.bytes_cached.load(std::sync::atomic::Ordering::Relaxed)
+            > (self.limit_bytes as f64 * EVICT_HYSTERESIS) as u64
+        {
+            self.evict()?;
+        }
         Ok(())
     }
 
     /// Fetch a decrypted record. Returns None on miss OR authentication
     /// failure (corrupt entry is deleted and reported as a miss — §14.7).
+    ///
+    /// 30.8 audit §6 (patch 4.5): a successful read TOUCHES the file's mtime,
+    /// so mtime-based eviction approximates true LRU (recently-read records
+    /// survive; the old eviction was effectively FIFO-by-write).
     pub fn get(&self, release_id: &str, index: u64) -> Option<Vec<u8>> {
         let path = self.path(release_id, index);
         let blob = std::fs::read(&path).ok()?;
         if blob.len() < NONCE_LEN + 16 {
             let _ = std::fs::remove_file(&path);
+            self.bytes_cached
+                .fetch_sub(blob.len() as u64, std::sync::atomic::Ordering::Relaxed);
             return None;
         }
         let (nonce, seal) = blob.split_at(NONCE_LEN);
@@ -123,11 +163,18 @@ impl DiskCache {
             Err(_) => return None,
         };
         match cipher.decrypt(XNonce::from_slice(nonce), Payload { msg: seal, aad: &aad }) {
-            Ok(pt) => Some(pt),
+            Ok(pt) => {
+                // touch for LRU-by-mtime (§6 patch 4.5); best-effort
+                let _ = set_mtime_now(&path);
+                Some(pt)
+            }
             Err(_) => {
                 // authentication failure: treat as a miss and delete the corrupt
                 // entry — never surface bad bytes (§14.7)
-                let _ = std::fs::remove_file(&path);
+                if std::fs::remove_file(&path).is_ok() {
+                    self.bytes_cached
+                        .fetch_sub(blob.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 None
             }
         }
@@ -135,7 +182,13 @@ impl DiskCache {
 
     /// Invalidate one record.
     pub fn invalidate(&self, release_id: &str, index: u64) {
-        let _ = std::fs::remove_file(self.path(release_id, index));
+        let path = self.path(release_id, index);
+        if let Ok(md) = std::fs::metadata(&path) {
+            if std::fs::remove_file(&path).is_ok() {
+                self.bytes_cached
+                    .fetch_sub(md.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn clear(&self) -> Result<(), DiskCacheError> {
@@ -147,6 +200,7 @@ impl DiskCache {
                 }
             }
         }
+        self.bytes_cached.store(0, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -172,7 +226,10 @@ impl DiskCache {
     }
 
     /// LRU-by-mtime eviction: oldest modified first until under the limit.
-    fn evict(&self, release_id: &str) -> Result<(), DiskCacheError> {
+    /// 30.8 audit §6: called only when the incremental byte counter crosses
+    /// the hysteresis threshold (NOT on every put), so the full-directory
+    /// walk is rare background-ish work instead of per-record hot-path cost.
+    fn evict(&self) -> Result<(), DiskCacheError> {
         let mut entries: Vec<(std::path::PathBuf, std::time::SystemTime, u64)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.filter_map(|e| e.ok()) {
@@ -189,6 +246,7 @@ impl DiskCache {
         }
         let total: u64 = entries.iter().map(|(_, _, s)| *s).sum();
         if total <= self.limit_bytes || entries.is_empty() {
+            self.bytes_cached.store(total, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
         entries.sort_by_key(|(_, m, _)| *m);
@@ -207,8 +265,17 @@ impl DiskCache {
                 total = total.saturating_sub(size);
             }
         }
+        self.bytes_cached.store(total, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// Best-effort mtime refresh for LRU-by-mtime semantics on cache reads.
+fn set_mtime_now(path: &std::path::Path) -> std::io::Result<()> {
+    let now = std::time::SystemTime::now();
+    // utime via file handle set_times — avoids a second open for write
+    let f = std::fs::OpenOptions::new().append(true).open(path)?;
+    f.set_modified(now)
 }
 
 fn aad_for(release_id: &str, index: u64, _plain_len: usize) -> Vec<u8> {

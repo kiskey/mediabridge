@@ -592,13 +592,170 @@ async fn read_part(
     Ok(buf)
 }
 
+/// Default in-flight GetFile READ budget shared by every engine using the
+/// same Telegram account (30.8 audit §4.2: without an account-wide read
+/// semaphore, nested record×chunk worker pools can fan out to 16–64
+/// concurrent GetFile calls and trigger the very flood-wait they cause).
+pub const DEFAULT_GLOBAL_READ_INFLIGHT: usize = 12;
+
+/// Singleflight coordinator for `refresh_file_reference`, keyed by EXACT
+/// document identity `(channel_id, message_id, document_id)` (30.8 audit
+/// §3.4). When N parallel GetFile chunk workers observe
+/// FILE_REFERENCE_EXPIRED for the same document at once, exactly ONE
+/// `channels.GetMessages` refresh is issued; the others await and reuse the
+/// leader's result.
+///
+/// Generation semantics: a successful refresh is cached only while it is
+/// strictly newer than what a caller already holds. A caller that observed
+/// expiry while ALREADY using the cached reference invalidates it and starts
+/// a fresh refresh generation — so a second expiry never reuses a stale
+/// answer, and references are never shared across distinct messages.
+pub struct RefreshGate {
+    entries: Mutex<std::collections::HashMap<(i64, i64, String), Arc<RefreshEntry>>>,
+}
+
+struct RefreshEntry {
+    state: tokio::sync::Mutex<RefreshState>,
+    notify: tokio::sync::Notify,
+}
+
+enum RefreshState {
+    Idle,
+    InFlight,
+    Ready(DocumentRef),
+}
+
+impl Default for RefreshGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RefreshGate {
+    pub fn new() -> Self {
+        Self { entries: Mutex::new(std::collections::HashMap::new()) }
+    }
+
+    fn entry(&self, key: (i64, i64, String)) -> Arc<RefreshEntry> {
+        let mut m = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        std::sync::Arc::clone(m.entry(key).or_insert_with(|| {
+            Arc::new(RefreshEntry {
+                state: tokio::sync::Mutex::new(RefreshState::Idle),
+                notify: tokio::sync::Notify::new(),
+            })
+        }))
+    }
+
+    /// Refresh `doc`'s file reference, coalescing concurrent refreshes for
+    /// the same document identity into one transport call. Cancel/deadline
+    /// aware: a waiting follower aborts promptly; the leader's refresh runs
+    /// under the caller's deadline.
+    pub async fn refresh(
+        &self,
+        transport: &dyn TelegramTransport,
+        doc: &DocumentRef,
+        cancel: &CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<DocumentRef, TelegramError> {
+        let key = (doc.channel_id, doc.message_id, doc.document_id.clone());
+        let entry = self.entry(key);
+        loop {
+            let mut st = entry.state.lock().await;
+            // Decide under the lock without consuming the cached result —
+            // EVERY waiter for this generation reuses the same Ready value.
+            enum Action {
+                Fresh(DocumentRef),
+                Invalidate,
+                Wait,
+                Lead,
+            }
+            let action = match &*st {
+                // Generation invalidation: the cached result is exactly what
+                // this caller already holds (and it STILL expired) — the
+                // cache is stale; clear it so a NEW generation refreshes.
+                RefreshState::Ready(prev)
+                    if prev.file_reference == doc.file_reference
+                        && prev.access_hash == doc.access_hash =>
+                {
+                    Action::Invalidate
+                }
+                RefreshState::Ready(fresh) => Action::Fresh(fresh.clone()),
+                RefreshState::InFlight => Action::Wait,
+                RefreshState::Idle => Action::Lead,
+            };
+            match action {
+                Action::Fresh(fresh) => return Ok(fresh),
+                Action::Invalidate => {
+                    *st = RefreshState::Idle;
+                    // fall through: re-evaluate as leader
+                    continue;
+                }
+                Action::Wait => {
+                    // Register the notified future BEFORE dropping the state
+                    // lock so the leader cannot complete between our check
+                    // and our registration (no lost wakeup).
+                    let mut notified = std::pin::pin!(entry.notify.notified());
+                    drop(st);
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(TelegramError::Cancelled);
+                        }
+                        _ = &mut notified => {
+                            continue;
+                        }
+                        _ = wait_for(deadline) => {
+                            return Err(TelegramError::DeadlineExceeded);
+                        }
+                    }
+                }
+                Action::Lead => {
+                    *st = RefreshState::InFlight;
+                    drop(st);
+                    let res = transport.refresh_file_reference(doc).await;
+                    let mut st = entry.state.lock().await;
+                    match res {
+                        Ok(fresh) => {
+                            *st = RefreshState::Ready(fresh.clone());
+                            entry.notify.notify_waiters();
+                            return Ok(fresh);
+                        }
+                        Err(e) => {
+                            // Failed refresh is never cached: the next
+                            // caller starts a clean attempt.
+                            *st = RefreshState::Idle;
+                            entry.notify.notify_waiters();
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sleep until `deadline` (or forever if None). Used inside `select!` arms.
+async fn wait_for(deadline: Option<std::time::Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadEngineConfig {
     // NOTE: 1048576 is NOT usable — a GetFile reply with a 1 MB blob overflows
     // the MTProto Message::MAX_BODY_SIZE frame limit and panics the
     // deserializer. Keep {262144, 524288}.
     pub part_bytes: u32,       // one of {262144, 524288}
-    pub workers: usize,        // 1..=8
+    pub workers: usize,        // 1..=8 — record-level parallelism
+    /// 30.8 audit §4.2: chunk-level GetFile parallelism PER RECORD is a
+    /// SEPARATE knob from record-level `workers`. The previous code reused
+    /// `workers` at both levels, multiplying concurrency (workers², up to
+    /// 64 concurrent GetFile calls per HTTP range). Default 2 keeps a single
+    /// record's 512 KiB chunks modest while record-level parallelism provides
+    /// the aggregate speedup.
+    pub chunk_workers: usize,  // 1..=4
     pub timeout_seconds: u64,  // 120
     pub max_retries: u32,
     /// Optional absolute deadline (seconds) covering governor waits and all
@@ -612,6 +769,7 @@ impl Default for DownloadEngineConfig {
         Self {
             part_bytes: 524288,
             workers: 4,
+            chunk_workers: 2,
             timeout_seconds: 120,
             max_retries: 4,
             record_deadline_seconds: None,
@@ -639,16 +797,21 @@ pub async fn download_range_with_retry(
     let deadline = cfg
         .record_deadline_seconds
         .map(|s| std::time::Instant::now() + Duration::from_secs(s.max(1)));
-    download_range_with_retry_deadline(transport, governor, doc, start, length, cfg, cancel, deadline)
-        .await
+    download_range_with_retry_deadline(
+        transport, governor, None, doc, start, length, cfg, cancel, deadline,
+    )
+    .await
 }
 
 /// Same as [`download_range_with_retry`], enforcing an explicit absolute
 /// `deadline` across both governor cooldown waits and per-request retry loops.
+/// `refresh_gate` (when supplied) coalesces concurrent file-reference
+/// refreshes for the same document across all parallel chunk workers.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_range_with_retry_deadline(
     transport: &dyn TelegramTransport,
     governor: &TelegramGovernor,
+    refresh_gate: Option<&RefreshGate>,
     doc: &DocumentRef,
     start: u64,
     length: u64,
@@ -675,11 +838,15 @@ pub async fn download_range_with_retry_deadline(
         return Ok(bytes::Bytes::new());
     }
     // Fetch with bounded parallelism, yield IN OFFSET ORDER.
+    // 30.8 audit §4.2: chunk-level parallelism is SEPARATE from the
+    // record-level `workers` knob — the old code reused it, multiplying
+    // concurrency to workers² per HTTP range.
     use futures::StreamExt;
-    let workers = cfg.workers.clamp(1, 8);
+    let chunk_workers = cfg.chunk_workers.clamp(1, 4);
     let mut stream = futures::stream::iter(plans.into_iter().map(|(off, limit, lo, want)| {
         let governor = governor;
         let transport = transport;
+        let refresh_gate = refresh_gate;
         let mut current = doc.clone();
         let cancel = cancel.clone();
         async move {
@@ -706,11 +873,19 @@ pub async fn download_range_with_retry_deadline(
                     }
                     None => per_req,
                 };
+                // 30.8 audit §4.2: account-wide GetFile READ admission —
+                // every engine sharing this governor shares one in-flight
+                // budget, so aggregate Telegram read traffic stays bounded
+                // across releases, prefetch and integrity scans.
+                let read_permit = governor
+                    .acquire_read_cancellable(key.dc, &cancel, deadline)
+                    .await?;
                 let res = tokio::time::timeout(
                     wait_dur,
                     transport.download_range(&current, off, limit, cancel.clone()),
                 )
                 .await;
+                drop(read_permit);
                 match res {
                     Ok(Ok(b)) => {
                         // Follow-up2 analysis: upload.GetFile is issued with
@@ -750,7 +925,14 @@ pub async fn download_range_with_retry_deadline(
                             }
                         }
                         ref_attempts += 1;
-                        current = transport.refresh_file_reference(&current).await?;
+                        // 30.8 audit §3.4: coalesce the refresh across ALL
+                        // parallel chunk workers of this document — one
+                        // getMessages call per document per expiry
+                        // generation, never one per chunk.
+                        current = match refresh_gate {
+                            Some(gate) => gate.refresh(transport, &current, &cancel, deadline).await?,
+                            None => transport.refresh_file_reference(&current).await?,
+                        };
                         continue;
                     }
                     Ok(Err(e)) if e.is_retriable() && attempt < cfg.max_retries => {
@@ -788,7 +970,7 @@ pub async fn download_range_with_retry_deadline(
             }
         }
     }))
-    .buffered(workers);
+    .buffered(chunk_workers);
     let mut out = bytes::BytesMut::with_capacity(length as usize);
     while let Some(res) = stream.next().await {
         out.extend_from_slice(&res?);

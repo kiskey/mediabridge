@@ -38,7 +38,9 @@ advertise_host = "127.0.0.1"
 
 [download]
 part_bytes = 524288   # 262144 | 524288; 1 MiB forbidden (SRD v3.1: reply exceeds MTProto MAX_BODY_SIZE)
-workers = 4
+workers = 4           # record-level parallelism per range
+chunk_workers = 2     # GetFile chunk parallelism PER RECORD (separate knob; workers×chunks was unbounded fan-out)
+read_inflight = 12    # ACCOUNT-WIDE in-flight GetFile ceiling across all engines/prefetch
 timeout_seconds = 120
 
 [playback]
@@ -199,12 +201,28 @@ pub struct Download {
     pub part_bytes: u32, // 262144 | 524288 | 1048576
     #[serde(default = "d_workers")]
     pub workers: usize,
+    /// 30.8 audit §4.2: ACCOUNT-WIDE in-flight `upload.GetFile` budget —
+    /// a hard ceiling on aggregate Telegram read concurrency across every
+    /// release engine, prefetch and integrity scan sharing the account.
+    #[serde(default = "d_read_inflight")]
+    pub read_inflight: usize,
+    /// 30.8 audit §4.2: chunk-level GetFile parallelism per record
+    /// (separate from `workers`, which is record-level parallelism — the
+    /// old code reused it at both levels and multiplied concurrency).
+    #[serde(default = "d_chunk_workers")]
+    pub chunk_workers: usize,
     #[serde(default = "d_timeout")]
     pub timeout_seconds: u64,
 }
 impl Default for Download {
     fn default() -> Self {
-        Self { part_bytes: d_part_bytes(), workers: d_workers(), timeout_seconds: d_timeout() }
+        Self {
+            part_bytes: d_part_bytes(),
+            workers: d_workers(),
+            read_inflight: d_read_inflight(),
+            chunk_workers: d_chunk_workers(),
+            timeout_seconds: d_timeout(),
+        }
     }
 }
 
@@ -360,6 +378,10 @@ fn d_port() -> u16 { 9750 }
 fn d_advertise() -> String { "127.0.0.1".into() }
 fn d_part_bytes() -> u32 { 524288 }
 fn d_workers() -> usize { 4 }
+/// 30.8 audit §4.2: account-wide in-flight GetFile budget (see `Download`).
+fn d_read_inflight() -> usize { 12 }
+/// 30.8 audit §4.2: chunk-level parallelism per record.
+fn d_chunk_workers() -> usize { 2 }
 fn d_timeout() -> u64 { 120 }
 fn d_head() -> u64 { 2 }
 fn d_tail() -> u64 { 2 }

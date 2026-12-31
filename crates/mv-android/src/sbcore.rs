@@ -531,6 +531,20 @@ impl StreamBridgeCore {
         Ok(std::fs::read_to_string(self.data_dir.join("config.toml"))?)
     }
 
+    /// 30.8 audit §10.2/§12.4 (patch 5.5): the EFFECTIVE playback
+    /// configuration, so Android can wire Media3 buffering to real settings
+    /// (`target_buffer_bytes` was previously a dead knob on the client side).
+    pub fn playback_config(&self) -> FfiResult<String> {
+        let cfg = self.cfg()?;
+        Ok(serde_json::json!({
+            "target_buffer_bytes": cfg.playback.target_buffer_bytes,
+            "max_concurrent_range_requests": cfg.playback.max_concurrent_range_requests,
+            "head_prefetch_records": cfg.playback.head_prefetch_records,
+            "session_ttl_hours": cfg.playback.session_ttl_hours,
+        })
+        .to_string())
+    }
+
     pub fn config_validate(&self, toml_str: &str) -> FfiResult<()> {
         let cfg: Config =
             toml::from_str(toml_str).map_err(|e| FfiError::config("E_PARSE", format!("{e}")))?;
@@ -1379,7 +1393,24 @@ impl StreamBridgeCore {
 
     /// serve_start — acquires BridgeCore BEFORE locking `self.serve` so
     /// `serve_status()` never blocks during transport init (B-6).
+    ///
+    /// 30.8 audit §9 (patch 3.4/3.5): a stored handle whose task is DEAD is
+    /// removed and a fresh listener is bound — the old code returned the
+    /// stale `running=false` status forever, so an unexpected Axum task exit
+    /// permanently bricked auto-restart. The Axum exit reason is captured
+    /// (not discarded) and surfaced through diagnostics.
     pub fn serve_start(&self, port_override: Option<u16>) -> FfiResult<ServeStatus> {
+        // 30.8 audit §9: drop any STALE handle (task exited) instead of
+        // returning its dead status — restart must rebind a live listener.
+        {
+            let mut guard = self.serve.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = guard.as_ref() {
+                if !h.task_alive.load(std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!("serve_start: dropping dead serve handle (port {})", h.port);
+                    *guard = None;
+                }
+            }
+        }
         if let Some(h) = self.serve.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(self.serve_status_inner(h));
         }
@@ -1404,10 +1435,24 @@ impl StreamBridgeCore {
             return Ok(self.serve_status_inner(h));
         }
         let shutdown = CancellationToken::new();
-        let router = mv_http::router(core, addon_id, advertise, port);
+        // 30.8 audit §4.3: admission-gated router — enforces
+        // playback.max_concurrent_range_requests (previously a dead setting).
+        let router = mv_http::router_with_limits(
+            core,
+            addon_id,
+            advertise,
+            port,
+            mv_http::StreamingDeadlines::default(),
+            cfg.playback.max_concurrent_range_requests.max(1),
+        );
         let tok = shutdown.clone();
         let task_alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let alive_for_task = task_alive.clone();
+        // 30.8 audit §9 (patch 3.5): capture the axum::serve exit reason for
+        // diagnostics instead of discarding it.
+        let last_error: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let err_slot = last_error.clone();
         self.rt.spawn(async move {
             let res = axum::serve(listener, router)
                 .with_graceful_shutdown(async move { tok.cancelled().await })
@@ -1415,7 +1460,11 @@ impl StreamBridgeCore {
             // any exit — error, panic-adjacent return or graceful shutdown —
             // must flip liveness so status stops reporting running=true
             alive_for_task.store(false, std::sync::atomic::Ordering::Relaxed);
-            let _ = res;
+            if let Err(e) = &res {
+                if let Ok(mut slot) = err_slot.lock() {
+                    *slot = Some(format!("{e}"));
+                }
+            }
         });
         let h = ServeHandle { shutdown, bind, port, task_alive };
         let st = self.serve_status_inner(&h);
@@ -1424,9 +1473,15 @@ impl StreamBridgeCore {
     }
 
     pub fn serve_stop(&self) -> FfiResult<()> {
+        // 30.8 audit (playback-failure RCA §3): stop the LISTENER but keep
+        // the BridgeCore. The old code dropped the entire core here (FGS
+        // `onTimeout` calls serve_stop), destroying every live session token
+        // and playback engine — in-flight players then got 404s and entered
+        // remint/restart-from-zero cycles. Sessions/engines survive a
+        // listener stop; a fresh serve_start rebinds and the same tokens
+        // keep working.
         if let Some(h) = self.serve.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.shutdown.cancel();
-            *self.bridge.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         Ok(())
     }

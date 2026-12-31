@@ -2,6 +2,7 @@ package org.mediavault.consumer.screens
 
 import android.app.Activity
 import android.view.WindowManager
+import java.io.IOException
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
@@ -48,6 +49,21 @@ private const val MAX_REMINT_ATTEMPTS = 3
 private const val MAX_RECONNECT_ATTEMPTS = 3
 private const val DEFAULT_RETRY_AFTER_SECS = 2L
 private const val STABLE_READY_RESET_MS = 3_000L
+
+// 30.8 audit §10.1 (playback-failure RCA): Media3's DEFAULT 8 s HTTP timeouts
+// are SHORTER than the local server's legitimate cold-start (15 s) and
+// mid-stream idle (20 s) windows — Media3 aborted healthy connections and
+// the retry loop restarted from byte 0 every time. These sit above both.
+private const val HTTP_CONNECT_TIMEOUT_MS = 30_000
+private const val HTTP_READ_TIMEOUT_MS = 30_000
+
+// Media3 load-control durations (patch 5.5: a byte budget alone does not map
+// 1:1 to player behavior; durations + targetBufferBytes together do).
+private const val MIN_BUFFER_MS = 15_000
+private const val MAX_BUFFER_MS = 50_000
+private const val BUFFER_FOR_PLAYBACK_MS = 1_500
+private const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 3_000
+private const val DEFAULT_TARGET_BUFFER_BYTES = 33_554_432L // 32 MiB (config default)
 
 /**
  * Computes the retry delay honoring the server's minimum `Retry-After` floor
@@ -266,8 +282,74 @@ fun PlayerScreen(
 
         url?.let { u ->
             val player = remember(u) {
-                ExoPlayer.Builder(context).build().apply {
+                // 30.8 audit §10.1/§10.2 + playback-failure RCA: the stock
+                // ExoPlayer uses Media3's DEFAULT 8-second connect/read
+                // timeouts, but the local StreamBridge server legitimately
+                // withholds response headers for up to 15 s (cold start:
+                // engine build + first Telegram record) and tolerates 20 s
+                // gaps between records (mid-stream idle). Media3 aborted
+                // connections the server considered healthy, and every retry
+                // restarted from byte 0 — producing the reported "bytes
+                // downloaded 7 MB / served 34 MB / no playback" signature.
+                // Fix: explicit HTTP timeouts ABOVE the server's deadlines.
+                val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                    .setConnectTimeoutMs(HTTP_CONNECT_TIMEOUT_MS)
+                    .setReadTimeoutMs(HTTP_READ_TIMEOUT_MS)
+                    .setAllowCrossProtocolRedirects(true)
+                // 30.8 audit §10.2 (patch 5.5): wire `playback.target_buffer_bytes`
+                // (previously a dead setting) into Media3's load control.
+                val targetBufferBytes = runCatching {
+                    JSONObject(ffi { core.playbackConfig() })
+                        .optLong("target_buffer_bytes", DEFAULT_TARGET_BUFFER_BYTES)
+                }.getOrDefault(DEFAULT_TARGET_BUFFER_BYTES)
+                val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(
+                        MIN_BUFFER_MS,
+                        MAX_BUFFER_MS,
+                        BUFFER_FOR_PLAYBACK_MS,
+                        BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+                    )
+                    .setTargetBufferBytes(targetBufferBytes.coerceAtLeast(1))
+                    .build()
+                ExoPlayer.Builder(context)
+                    .setMediaSourceFactory(
+                        androidx.media3.exoplayer.source.DefaultMediaSourceFactory(httpFactory)
+                            .setLoadErrorHandlingPolicy(
+                                androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy()
+                            )
+                    )
+                    .setLoadControl(loadControl)
+                    .build()
+                    .apply {
                     val activePlayer = this
+                    // 30.8 audit §10.4: player-side networking telemetry —
+                    // the Rust server cannot know whether Media3 decoded the
+                    // bytes; log load errors/buffering so client-side causes
+                    // are distinguishable from server-side ones in bug reports.
+                    addAnalyticsListener(object : androidx.media3.common.AnalyticsListener {
+                        override fun onLoadError(
+                            eventTime: androidx.media3.common.AnalyticsListener.EventTime,
+                            loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo,
+                            mediaLoadData: androidx.media3.common.MediaLoadData,
+                            error: IOException,
+                            wasCanceled: Boolean,
+                        ) {
+                            android.util.Log.w(
+                                "MVPlayer",
+                                "load error uri=${loadEventInfo.uri} bytes=${mediaLoadData.bytesLoaded} " +
+                                    "canceled=$wasCanceled: ${error.message}",
+                                error,
+                            )
+                        }
+
+                        override fun onVideoInputFormatChanged(
+                            eventTime: androidx.media3.common.AnalyticsListener.EventTime,
+                            format: androidx.media3.common.Format,
+                            decoderReuseCount: Int,
+                        ) {
+                            android.util.Log.i("MVPlayer", "video input format: ${format.sampleMimeType} ${format.width}x${format.height}")
+                        }
+                    })
                     addListener(object : Player.Listener {
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             if (playbackState == Player.STATE_READY && resumePositionMs > 0L) {
@@ -330,7 +412,16 @@ fun PlayerScreen(
                                     resumePositionMs = currentPos
                                     remintAttempts += 1
                                     reconnecting = true
-                                    attempt += 1
+                                    // 30.8 audit (playback-failure RCA §2): the remint
+                                    // branch previously retried with NO delay at all
+                                    // (retryAfterSecs was computed but unused here) —
+                                    // an immediate tight loop against the server. Honor
+                                    // the same jittered backoff as the reconnect branch.
+                                    val waitMs = computeRetryDelayMs(retryAfterSecs)
+                                    retryJob = scope.launch {
+                                        delay(waitMs)
+                                        attempt += 1
+                                    }
                                 }
                                 classified == PlayerRecoveryAction.RECONNECTING_RETRY &&
                                     reconnectAttempts < MAX_RECONNECT_ATTEMPTS -> {
@@ -393,7 +484,12 @@ fun PlayerScreen(
                     factory = { ctx ->
                         PlayerView(ctx).apply {
                             this.player = player
-                            setShowSubtitleButton(false) // unsupported in engine
+                            // 30.8 audit §10.3: the local server streams the ORIGINAL
+                            // container bytes — embedded audio/subtitle tracks are NOT
+                            // removed. Media3 exposes them for supported containers,
+                            // so the track selector stays available instead of being
+                            // hidden globally on an unverified assumption.
+                            setShowSubtitleButton(true)
                         }
                     },
                     update = { viewRef ->

@@ -39,6 +39,13 @@ pub struct EngineConfig {
     pub download: DownloadEngineConfig,
     /// Optional encrypted-at-rest record cache (SRD §14.7). None = disabled.
     pub disk_cache: Option<std::sync::Arc<crate::disk_cache::DiskCache>>,
+    /// 30.8 audit §4.1: SHARED account-wide Telegram governor. When set,
+    /// every engine constructed with this config shares one set of
+    /// flood-wait cooldowns and one account-wide GetFile read-admission
+    /// budget — a FLOOD_WAIT observed by one release cools down every other
+    /// release using the same Telegram account. None = private governor
+    /// (tests / single-engine use).
+    pub governor: Option<std::sync::Arc<mv_telegram::TelegramGovernor>>,
 }
 
 impl Default for EngineConfig {
@@ -47,6 +54,7 @@ impl Default for EngineConfig {
             record_cache_mib: DEFAULT_RECORD_CACHE_MIB,
             download: DownloadEngineConfig::default(),
             disk_cache: None,
+            governor: None,
         }
     }
 }
@@ -274,7 +282,7 @@ pub struct RangeSource {
     dek: Zeroizing<[u8; 32]>,
     ctx: mv_crypto::ReleaseCtx,
     transport: std::sync::Arc<dyn TelegramTransport>,
-    governor: mv_telegram::TelegramGovernor,
+    governor: std::sync::Arc<mv_telegram::TelegramGovernor>,
     cfg: EngineConfig,
     health: std::sync::Arc<ReplicaHealth>,
     record_cache: tokio::sync::Mutex<lru::LruCache<String, bytes::Bytes>>,
@@ -289,7 +297,26 @@ pub struct RangeSource {
     pub throughput_ewma: std::sync::Mutex<f64>,
     /// v3.8 (SRD §T): playback counters.
     pub stats: std::sync::Arc<RangeStats>,
+    /// 30.8 audit §3.1: learned FRESH document references keyed by exact
+    /// `(channel_id, message_id, document_id)` identity. A reference is
+    /// ONLY ever reused for the exact message/document it was refreshed
+    /// for — NEVER copied across messages in the same channel.
+    doc_refs: std::sync::Mutex<
+        std::collections::HashMap<(i64, i64, String), mv_telegram::DocumentRef>,
+    >,
+    /// 30.8 audit §3.5: per-channel re-resolution bookkeeping — last time a
+    /// dialog scan successfully re-learned this channel's peer hash. Within
+    /// the TTL, a stale-context failure does NOT trigger another expensive
+    /// full dialog rescan.
+    channel_resolved_at: std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+    /// 30.8 audit §3.4: singleflight for `refresh_file_reference` shared by
+    /// all parallel chunk workers of this engine's record fetches.
+    refresh_gate: std::sync::Arc<mv_telegram::engine::RefreshGate>,
 }
+
+/// How long a successful channel re-resolution is trusted before another
+/// dialog rescan may be attempted for the same channel (30.8 audit §3.5).
+const CHANNEL_RESOLVE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl RangeSource {
     pub fn new(
@@ -304,12 +331,16 @@ impl RangeSource {
         let np = nonce_prefix_bytes(&manifest)?;
         let ctx = mv_crypto::ReleaseCtx::from_dek(&dek, rid, np);
         let cap = cfg.record_cache_mib * 1024 * 1024 / MAX_RECORD_WIRE;
+        let governor = cfg
+            .governor
+            .clone()
+            .unwrap_or_else(|| std::sync::Arc::new(mv_telegram::TelegramGovernor::default()));
         Ok(Self {
             manifest,
             dek,
             ctx,
             transport,
-            governor: mv_telegram::TelegramGovernor::default(),
+            governor,
             disk_cache: cfg.disk_cache.clone(),
             cfg,
             health,
@@ -320,6 +351,9 @@ impl RangeSource {
             next_generation: std::sync::atomic::AtomicU64::new(1),
             throughput_ewma: std::sync::Mutex::new(0.0),
             stats: std::sync::Arc::new(RangeStats::default()),
+            doc_refs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            channel_resolved_at: std::sync::Mutex::new(std::collections::HashMap::new()),
+            refresh_gate: std::sync::Arc::new(mv_telegram::engine::RefreshGate::new()),
         })
     }
 
@@ -398,30 +432,51 @@ impl RangeSource {
 
     /// Cache-first lookup (memory LRU, then authenticated disk layer).
     /// Returns Some(plaintext) on a hit.
+    ///
+    /// 30.8 audit §6: the memory-LRU mutex is NEVER held across disk I/O —
+    /// the lock is checked and released, the (synchronous, AEAD-decrypting)
+    /// disk read runs on `spawn_blocking`, and only the promote-back into
+    /// the memory LRU re-takes the lock. A disk-cache hit can no longer
+    /// serialize every other fetch of this release.
     async fn cache_lookup(&self, cache_key: &str, index: u64) -> Option<bytes::Bytes> {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut cache = self.record_cache.lock().await;
-        if let Some(b) = cache.get(cache_key) {
-            self.stats.mem_hits.fetch_add(1, Relaxed);
-            return Some(b.clone());
+        {
+            let mut cache = self.record_cache.lock().await;
+            if let Some(b) = cache.get(cache_key) {
+                self.stats.mem_hits.fetch_add(1, Relaxed);
+                return Some(b.clone());
+            }
         }
         // disk layer: authenticated per-release key; corrupt entry = miss
         if let Some(dc) = &self.disk_cache {
-            if let Some(pt) = dc.get(&self.manifest.release_id, index) {
-                self.stats.disk_hits.fetch_add(1, Relaxed);
-                let b = bytes::Bytes::from(pt);
-                cache.put(cache_key.to_string(), b.clone());
-                return Some(b);
-            }
+            let rid = self.manifest.release_id.clone();
+            let dc = std::sync::Arc::clone(dc);
+            let pt = tokio::task::spawn_blocking(move || dc.get(&rid, index))
+                .await
+                .ok()
+                .flatten()?;
+            self.stats.disk_hits.fetch_add(1, Relaxed);
+            let b = bytes::Bytes::from(pt);
+            let mut cache = self.record_cache.lock().await;
+            cache.put(cache_key.to_string(), b.clone());
+            return Some(b);
         }
         None
     }
 
+    /// 30.8 audit §6: same lock discipline on the store path — the memory
+    /// LRU is updated under its lock, then RELEASED before the synchronous
+    /// encrypt/write/rename runs on `spawn_blocking`.
     async fn cache_store(&self, cache_key: &str, index: u64, b: &bytes::Bytes) {
-        let mut cache = self.record_cache.lock().await;
-        cache.put(cache_key.to_string(), b.clone());
+        {
+            let mut cache = self.record_cache.lock().await;
+            cache.put(cache_key.to_string(), b.clone());
+        }
         if let Some(dc) = &self.disk_cache {
-            let _ = dc.put(&self.manifest.release_id, index, b);
+            let rid = self.manifest.release_id.clone();
+            let dc = std::sync::Arc::clone(dc);
+            let bb = b.clone();
+            let _ = tokio::task::spawn_blocking(move || dc.put(&rid, index, &bb)).await;
         }
     }
 
@@ -608,26 +663,24 @@ impl RangeSource {
             .filter_map(|i| obj.locations.get(i).cloned())
             .collect();
         let mut last_err: Option<EngineError> = None;
-        // Playback-audit G-1: the manifest embeds the PUBLISHING session's
-        // channel access_hash. A fresh consumer session can receive
-        // CHANNEL_PRIVATE with that stale hash even for a channel the account
-        // is a member of. On ChannelAccessDenied we re-resolve the channel
-        // (dialog scan → fresh access hash), rebuild the DocumentRef and retry
-        // the SAME location exactly once.
-        let mut locs = locs;
-        let mut re_resolved = false;
-        for attempt_i in 0..(locs.len() * 2) {
-            let loc_idx = attempt_i % locs.len().max(1);
-            if loc_idx == 0 && attempt_i >= locs.len() {
-                // second pass begins: one re-resolve opportunity
-                if re_resolved {
-                    break;
-                }
-            }
-            let loc = match locs.get(loc_idx) {
-                Some(l) => l.clone(),
-                None => break,
-            };
+        // 30.8 audit §3.1–§3.5 (rewritten G-1 recovery):
+        //  - ONE pass over replica locations. The old `0..(locs.len()*2)`
+        //    loop repeated every location after ordinary failures without
+        //    new information; a re-resolved retry is now a structured retry
+        //    of the EXACT failed location only (§3.2).
+        //  - A refreshed document reference (access_hash + file_reference)
+        //    belongs to ONE message/document. It is NEVER copied to other
+        //    locations in the same channel (§3.1) — that poisoned healthy
+        //    replicas with the wrong document's reference.
+        //  - After a failed refreshed attempt, the loop CONTINUES to the
+        //    next independent replica (§3.3) instead of abandoning it.
+        //  - Channel re-resolution is coalesced per channel and cached for
+        //    CHANNEL_RESOLVE_TTL (§3.5); a zero peer hash is a failure, not
+        //    a successful refresh.
+        //  - Document-reference refresh goes through the shared RefreshGate
+        //    so parallel chunk workers issue at most ONE getMessages per
+        //    document per expiry generation (§3.4).
+        for loc in &locs {
             if cancel.is_cancelled() {
                 return Err(EngineError::Telegram(mv_telegram::TelegramError::Cancelled));
             }
@@ -636,185 +689,186 @@ impl RangeSource {
                     return Err(EngineError::Telegram(mv_telegram::TelegramError::DeadlineExceeded));
                 }
             }
-            let t0 = std::time::Instant::now();
-            let res = mv_telegram::engine::download_range_with_retry_deadline(
-                self.transport.as_ref(),
-                &self.governor,
-                &mv_telegram::DocumentRef {
-                    channel_id: loc.channel_id,
-                    message_id: loc.message_id,
-                    document_id: loc.document_id.clone(),
-                    access_hash: loc.access_hash.clone(),
-                    file_reference: loc.file_reference.clone(),
-                },
-                within,
-                wire_len,
-                &self.cfg.download,
-                cancel.clone(),
-                deadline,
-            )
-            .await;
-            match res {
-                Ok(raw) => {
-                    if (raw.len() as u64) < wire_len {
-                        self.health.record_failure(&obj.object_id, &loc, false);
-                        last_err = Some(EngineError::Manifest(ProtocolError::Validation(
-                            "truncated object read".into(),
-                        )));
-                        continue;
-                    }
-                    // index comes from the manifest mapping — NEVER from response bytes
-                    let wire = raw.slice(..wire_len as usize);
-                    // v3.8 §T: one network record fetch (leader; followers
-                    // were coalesced, not fetched)
-                    use std::sync::atomic::Ordering::Relaxed;
-                    self.stats.network_fetches.fetch_add(1, Relaxed);
-                    self.stats.bytes_downloaded.fetch_add(wire_len, Relaxed);
-                    self.health.record_success(&obj.object_id, &loc, t0.elapsed().as_millis() as f64);
-                    return Ok(wire);
-                }
-                Err(e @ mv_telegram::TelegramError::Cancelled)
-                | Err(e @ mv_telegram::TelegramError::DeadlineExceeded) => {
-                    // Caller-initiated cancellation or operation deadline expiry
-                    // is NOT a replica fault — do not trip the circuit breaker.
-                    return Err(e.into());
-                }
-                Err(e)
-                    if matches!(
-                        e,
-                        mv_telegram::TelegramError::ChannelAccessDenied
-                            | mv_telegram::TelegramError::FileReferenceExpired
-                    ) =>
-                {
-                    // G-1: BOTH are stale-channel-context failures:
-                    //  - CHANNEL_PRIVATE = manifest's channel access_hash was
-                    //    learned by the publishing session and is stale here;
-                    //  - FILE_REFERENCE_EXPIRED that survives in-request
-                    //    refresh = the refresh's getMessages call itself used
-                    //    the stale channel hash and failed.
-                    // One re-resolve attempt per record fetch patches every
-                    // location pointing at the same channel, then retries.
-                    self.health.record_failure(&obj.object_id, &loc, false);
-                    last_err = Some(e.into());
-                    if !re_resolved {
-                        re_resolved = true;
-                        tracing::warn!(
-                            "G-1: CHANNEL_PRIVATE/FILE_REFERENCE_EXPIRED on record {index} channel {} — re-resolving channel access",
-                            loc.channel_id
+            // Start from the freshest reference we know for THIS exact
+            // message/document (a previous record's recovery may have
+            // refreshed it); fall back to the manifest's embedded values.
+            let mut doc = self.document_ref_for(loc);
+            // One stale-context recovery retry per location.
+            let mut fresh_retried = false;
+            loop {
+                let t0 = std::time::Instant::now();
+                let res = mv_telegram::engine::download_range_with_retry_deadline(
+                    self.transport.as_ref(),
+                    &self.governor,
+                    Some(&self.refresh_gate),
+                    &doc,
+                    within,
+                    wire_len,
+                    &self.cfg.download,
+                    cancel.clone(),
+                    deadline,
+                )
+                .await;
+                match res {
+                    Ok(raw) => {
+                        if (raw.len() as u64) < wire_len {
+                            self.health.record_failure(&obj.object_id, loc, false);
+                            last_err = Some(EngineError::Manifest(ProtocolError::Validation(
+                                "truncated object read".into(),
+                            )));
+                            break; // next replica
+                        }
+                        // index comes from the manifest mapping — NEVER from response bytes
+                        let wire = raw.slice(..wire_len as usize);
+                        // v3.8 §T: one network record fetch (leader; followers
+                        // were coalesced, not fetched)
+                        use std::sync::atomic::Ordering::Relaxed;
+                        self.stats.network_fetches.fetch_add(1, Relaxed);
+                        self.stats.bytes_downloaded.fetch_add(wire_len, Relaxed);
+                        self.health.record_success(
+                            &obj.object_id,
+                            loc,
+                            t0.elapsed().as_millis() as f64,
                         );
-                        match self.transport.re_resolve_channel(loc.channel_id).await {
-                            Ok(_) => {
-                                tracing::warn!("G-1: channel hash re-learned; refreshing document reference for record {index}");
-                                // Now that the fresh CHANNEL hash is in the
-                                // transport's cache, refresh the full document
-                                // reference (current access_hash + current
-                                // file_reference straight from getMessages).
-                                match self
-                                    .transport
-                                    .refresh_file_reference(&mv_telegram::DocumentRef {
-                                        channel_id: loc.channel_id,
-                                        message_id: loc.message_id,
-                                        document_id: loc.document_id.clone(),
-                                        access_hash: loc.access_hash.clone(),
-                                        file_reference: loc.file_reference.clone(),
-                                    })
-                                    .await
-                                {
-                                    Ok(fresh_doc) => {
-                                        tracing::warn!(
-                                            "G-1: document reference rebuilt; retrying record {index}"
-                                        );
-                                        for l in locs.iter_mut() {
-                                            if l.channel_id == loc.channel_id {
-                                                l.access_hash = fresh_doc.access_hash.clone();
-                                                l.file_reference = fresh_doc.file_reference.clone();
-                                            }
-                                        }
-                                        return self
-                                            .retry_record_with_fresh_hash(
-                                                index, cancel, deadline, &locs, within, wire_len,
-                                                &obj.object_id,
-                                            )
-                                            .await;
-                                    }
-                                    Err(fre) => {
-                                        last_err = Some(mv_telegram::TelegramError::Other(format!(
-                                            "file-reference rebuild failed: {fre}"
-                                        )).into());
-                                    }
-                                }
-                            }
+                        return Ok(wire);
+                    }
+                    Err(e @ mv_telegram::TelegramError::Cancelled)
+                    | Err(e @ mv_telegram::TelegramError::DeadlineExceeded) => {
+                        // Caller-initiated cancellation or operation deadline
+                        // expiry is NOT a replica fault — do not trip the
+                        // circuit breaker.
+                        return Err(e.into());
+                    }
+                    Err(e)
+                        if matches!(
+                            e,
+                            mv_telegram::TelegramError::ChannelAccessDenied
+                                | mv_telegram::TelegramError::FileReferenceExpired
+                        ) =>
+                    {
+                        // Stale channel/document context. Retry THIS location
+                        // once after a coalesced channel re-resolve + a
+                        // message-specific document refresh; then fall
+                        // through to the next replica whatever happens.
+                        self.health.record_failure(&obj.object_id, loc, false);
+                        last_err = Some(e.into());
+                        if fresh_retried {
+                            break; // next replica (§3.3)
+                        }
+                        fresh_retried = true;
+                        tracing::warn!(
+                            "G-1: CHANNEL_PRIVATE/FILE_REFERENCE_EXPIRED on record {index} channel {} msg {} — recovering (coalesced channel re-resolve + message-specific doc refresh)",
+                            loc.channel_id,
+                            loc.message_id
+                        );
+                        match self.ensure_channel_resolved(loc.channel_id).await {
+                            Ok(()) => {}
                             Err(re_err) => {
+                                tracing::warn!("G-1: channel re-resolve failed: {re_err}");
                                 last_err = Some(mv_telegram::TelegramError::Other(format!(
                                     "channel re-resolve failed: {re_err}"
-                                )).into());
+                                ))
+                                .into());
+                                break; // next replica
+                            }
+                        }
+                        match self
+                            .refresh_gate
+                            .refresh(self.transport.as_ref(), &doc, &cancel, deadline)
+                            .await
+                        {
+                            Ok(fresh_doc) => {
+                                tracing::warn!(
+                                    "G-1: document reference refreshed for msg {} — retrying record {index} at the same location",
+                                    loc.message_id
+                                );
+                                self.learn_doc_ref(&fresh_doc);
+                                doc = fresh_doc;
+                                continue; // retry THIS location with the fresh ref
+                            }
+                            Err(fre) => {
+                                tracing::warn!("G-1: file-reference rebuild failed: {fre}");
+                                last_err = Some(mv_telegram::TelegramError::Other(format!(
+                                    "file-reference rebuild failed: {fre}"
+                                ))
+                                .into());
+                                break; // next replica
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    self.health.record_failure(&obj.object_id, &loc, false);
-                    last_err = Some(e.into());
+                    Err(e) => {
+                        self.health.record_failure(&obj.object_id, loc, false);
+                        last_err = Some(e.into());
+                        break; // next replica
+                    }
                 }
             }
         }
         Err(last_err.unwrap_or(EngineError::NoHealthyReplica(obj.object_id.clone())))
     }
 
-    /// G-1 companion: retry the record after a successful channel re-resolve.
-    /// The locations were patched with fresh access hashes in place.
-    async fn retry_record_with_fresh_hash(
-        &self,
-        index: u64,
-        cancel: CancellationToken,
-        deadline: Option<std::time::Instant>,
-        locs: &[mv_protocol::ObjectLocation],
-        within: u64,
-        wire_len: u64,
-        object_id: &str,
-    ) -> Result<bytes::Bytes, EngineError> {
-        for loc in locs {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Telegram(mv_telegram::TelegramError::Cancelled));
-            }
-            let t0 = std::time::Instant::now();
-            let res = mv_telegram::engine::download_range_with_retry_deadline(
-                self.transport.as_ref(),
-                &self.governor,
-                &mv_telegram::DocumentRef {
-                    channel_id: loc.channel_id,
-                    message_id: loc.message_id,
-                    document_id: loc.document_id.clone(),
-                    access_hash: loc.access_hash.clone(),
-                    file_reference: loc.file_reference.clone(),
-                },
-                within,
-                wire_len,
-                &self.cfg.download,
-                cancel.clone(),
-                deadline,
-            )
-            .await;
-            match res {
-                Ok(raw) => {
-                    if (raw.len() as u64) < wire_len {
-                        self.health.record_failure(object_id, loc, false);
-                        continue;
-                    }
-                    let wire = raw.slice(..wire_len as usize);
-                    use std::sync::atomic::Ordering::Relaxed;
-                    self.stats.network_fetches.fetch_add(1, Relaxed);
-                    self.stats.bytes_downloaded.fetch_add(wire_len, Relaxed);
-                    self.health.record_success(object_id, loc, t0.elapsed().as_millis() as f64);
-                    return Ok(wire);
-                }
-                Err(e) => {
-                    self.health.record_failure(object_id, loc, false);
-                    return Err(e.into());
+    /// Freshest known `DocumentRef` for this exact location: a learned
+    /// refresh (from an earlier record's recovery, keyed by exact
+    /// message/document identity) overrides the manifest's embedded
+    /// reference. Never mixes references across messages (30.8 audit §3.1).
+    fn document_ref_for(&self, loc: &mv_protocol::ObjectLocation) -> mv_telegram::DocumentRef {
+        let key = (loc.channel_id, loc.message_id, loc.document_id.clone());
+        if let Some(fresh) = self
+            .doc_refs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return fresh.clone();
+        }
+        mv_telegram::DocumentRef {
+            channel_id: loc.channel_id,
+            message_id: loc.message_id,
+            document_id: loc.document_id.clone(),
+            access_hash: loc.access_hash.clone(),
+            file_reference: loc.file_reference.clone(),
+        }
+    }
+
+    /// Remember a refreshed document reference for its EXACT message/document
+    /// identity so later records on the same object skip re-refreshing.
+    fn learn_doc_ref(&self, doc: &mv_telegram::DocumentRef) {
+        self.doc_refs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (doc.channel_id, doc.message_id, doc.document_id.clone()),
+                doc.clone(),
+            );
+    }
+
+    /// Coalesced, TTL-cached channel re-resolution (30.8 audit §3.5). Within
+    /// CHANNEL_RESOLVE_TTL of a previous successful re-resolve for the same
+    /// channel, this is a no-op success (the transport already holds the
+    /// fresh peer hash). Otherwise it asks the transport to re-learn the
+    /// channel's peer hash via a dialog scan. A zero/absent hash is treated
+    /// as a FAILURE — never as a successful refresh.
+    async fn ensure_channel_resolved(&self, channel_id: i64) -> Result<(), mv_telegram::TelegramError> {
+        {
+            let m = self.channel_resolved_at.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = m.get(&channel_id) {
+                if at.elapsed() < CHANNEL_RESOLVE_TTL {
+                    return Ok(());
                 }
             }
         }
-        Err(EngineError::NoHealthyReplica(object_id.to_string()))
+        let hash = self.transport.re_resolve_channel(channel_id).await?;
+        if hash == 0 {
+            tracing::warn!("G-1: channel {channel_id} re-resolution returned no valid peer hash");
+            return Err(mv_telegram::TelegramError::Other(format!(
+                "channel {channel_id} re-resolution produced no valid peer hash"
+            )));
+        }
+        self.channel_resolved_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(channel_id, std::time::Instant::now());
+        Ok(())
     }
 
     /// Read plaintext range [start, start+length). v3.6 (SB-101): the covering
@@ -1222,7 +1276,7 @@ mod tests {
             &self,
             _channel_id: i64,
         ) -> Result<i64, mv_telegram::TelegramError> {
-            Ok(0) // hash not validated in range tests
+            Ok(1) // nonzero = a valid learned peer hash
         }
         async fn begin_upload(
             &self,
@@ -1915,4 +1969,323 @@ mod tests {
         assert_eq!(res_b.len() as u64, rs);
         assert_eq!(src.inflight_len(), 0);
     }
+
+    // ====================================================================
+    // 30.8 audit §3.6 regression tests: stale-reference recovery must be
+    // MESSAGE-SPECIFIC, singleflighted, single-pass, and must not abandon
+    // healthy fallback replicas.
+    // ====================================================================
+
+    /// Reference-aware mock: enforces that each message's DocumentRef carries
+    /// exactly the file_reference the "server" currently considers valid for
+    /// THAT message. A reference copied across messages (the old poisoning
+    /// bug) fails immediately.
+    struct RefMock {
+        data: Vec<u8>,
+        valid_refs: std::sync::Mutex<std::collections::HashMap<i64, String>>,
+        /// messages whose downloads always fail (even with a valid ref)
+        fail_always: std::sync::Mutex<std::collections::HashSet<i64>>,
+        /// messages whose refresh_file_reference fails
+        refresh_fail_for: std::sync::Mutex<std::collections::HashSet<i64>>,
+        refresh_calls: std::sync::atomic::AtomicUsize,
+        refresh_delay_ms: std::sync::atomic::AtomicU64,
+        download_calls: std::sync::atomic::AtomicUsize,
+        last_success: std::sync::Mutex<Option<(i64, String)>>,
+    }
+
+    impl RefMock {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                valid_refs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                fail_always: std::sync::Mutex::new(std::collections::HashSet::new()),
+                refresh_fail_for: std::sync::Mutex::new(std::collections::HashSet::new()),
+                refresh_calls: std::sync::atomic::AtomicUsize::new(0),
+                refresh_delay_ms: std::sync::atomic::AtomicU64::new(0),
+                download_calls: std::sync::atomic::AtomicUsize::new(0),
+                last_success: std::sync::Mutex::new(None),
+            }
+        }
+        fn set_valid_ref(&self, msg: i64, r: &str) {
+            self.valid_refs.lock().unwrap().insert(msg, r.to_string());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TelegramTransport for RefMock {
+        async fn send_document_named(
+            &self,
+            _channel: &mv_telegram::ChannelRef,
+            _name: &str,
+            _bytes: Vec<u8>,
+            _cancel: CancellationToken,
+        ) -> Result<mv_telegram::UploadedDocument, mv_telegram::TelegramError> {
+            Err(mv_telegram::TelegramError::Other("upload not used".into()))
+        }
+        async fn login(&mut self, _: &str, _: &str, _: &str) -> Result<(), mv_telegram::TelegramError> {
+            Ok(())
+        }
+        async fn resolve_or_join_channel(&self, invite: &str) -> Result<mv_telegram::ChannelRef, mv_telegram::TelegramError> {
+            Ok(mv_telegram::ChannelRef { channel_id: -1, invite_hash: invite.to_string(), label: None })
+        }
+        async fn list_dialog_channels(&self) -> Result<Vec<mv_telegram::DialogChannel>, mv_telegram::TelegramError> {
+            Ok(Vec::new())
+        }
+        async fn re_resolve_channel(&self, _channel_id: i64) -> Result<i64, mv_telegram::TelegramError> {
+            Ok(1) // nonzero peer hash = successful re-resolution
+        }
+        async fn begin_upload(&self, _: i64, _: bool, _: u64, _: u32) -> Result<i64, mv_telegram::TelegramError> {
+            Err(mv_telegram::TelegramError::Other("upload not used".into()))
+        }
+        async fn send_upload_part(&self, _: i64, _: i32, _: i32, _: Vec<u8>, _: bool, _: CancellationToken) -> Result<(), mv_telegram::TelegramError> {
+            Err(mv_telegram::TelegramError::Other("upload not used".into()))
+        }
+        async fn finalize_upload(&self, _: &mv_telegram::ChannelRef, _: i64, _: i32, _: bool, _: &str, _: CancellationToken) -> Result<mv_telegram::UploadedDocument, mv_telegram::TelegramError> {
+            Err(mv_telegram::TelegramError::Other("upload not used".into()))
+        }
+        async fn download_range(
+            &self,
+            doc: &mv_telegram::DocumentRef,
+            offset: u64,
+            length: u32,
+            _cancel: CancellationToken,
+        ) -> Result<bytes::Bytes, mv_telegram::TelegramError> {
+            self.download_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let valid = self.valid_refs.lock().unwrap().get(&doc.message_id).cloned();
+            match valid {
+                Some(v) if v == doc.file_reference => {}
+                _ => {
+                    return Err(mv_telegram::TelegramError::FileReferenceExpired);
+                }
+            }
+            if self.fail_always.lock().unwrap().contains(&doc.message_id) {
+                return Err(mv_telegram::TelegramError::MissingMessage { message_id: doc.message_id });
+            }
+            *self.last_success.lock().unwrap() = Some((doc.message_id, doc.file_reference.clone()));
+            let gend = (offset + length as u64).min(self.data.len() as u64);
+            let mut v = vec![0u8; length as usize];
+            if gend > offset {
+                let n = (gend - offset) as usize;
+                v[..n].copy_from_slice(&self.data[offset as usize..gend as usize]);
+            }
+            Ok(bytes::Bytes::from(v))
+        }
+        async fn refresh_file_reference(&self, doc: &mv_telegram::DocumentRef) -> Result<mv_telegram::DocumentRef, mv_telegram::TelegramError> {
+            if self.refresh_fail_for.lock().unwrap().contains(&doc.message_id) {
+                return Err(mv_telegram::TelegramError::ChannelAccessDenied);
+            }
+            let d = self.refresh_delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+            if d > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(d)).await;
+            }
+            let n = self.refresh_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let fresh = format!("fresh-{}-{n}", doc.message_id);
+            self.valid_refs.lock().unwrap().insert(doc.message_id, fresh.clone());
+            let mut d = doc.clone();
+            d.file_reference = fresh;
+            Ok(d)
+        }
+        async fn list_metadata_messages(
+            &self,
+            _ch: &mv_telegram::ChannelRef,
+            _after: i64,
+            _limit: u32,
+            _cancel: CancellationToken,
+        ) -> Result<Vec<(i64, Vec<u8>)>, mv_telegram::TelegramError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// One record, one object, TWO replica messages in the SAME channel with
+    /// DIFFERENT document ids and file references.
+    fn same_channel_manifest(primary_ref: &str, secondary_ref: &str) -> Manifest {
+        let rs = 1_048_576u64;
+        let mut m = test_manifest(rs, rs);
+        m.objects[0].locations = vec![
+            ObjectLocation {
+                channel_id: -100,
+                invite_label: "a".into(),
+                message_id: 11,
+                document_id: "doc11".into(),
+                access_hash: "h1".into(),
+                file_reference: primary_ref.into(),
+                is_primary: true,
+            },
+            ObjectLocation {
+                channel_id: -100,
+                invite_label: "b".into(),
+                message_id: 22,
+                document_id: "doc22".into(),
+                access_hash: "h2".into(),
+                file_reference: secondary_ref.into(),
+                is_primary: false,
+            },
+        ];
+        m
+    }
+
+    /// 30.8 audit §3.1 + §3.4: an expired reference on message 11 must be
+    /// refreshed for message 11 ONLY — the fresh reference must NEVER be
+    /// copied to message 22 in the same channel (the old bug), and the
+    /// refresh must be singleflighted across the parallel chunk workers
+    /// (exactly ONE refresh call per document per expiry generation).
+    #[tokio::test]
+    async fn stale_ref_never_poisons_sibling_message_and_refreshes_once() {
+        let rs = 1_048_576u64;
+        let (wire, dek) = e2e_bytes(rs, rs);
+        let manifest = same_channel_manifest("stale", "valid-for-22");
+        let mock = std::sync::Arc::new(RefMock::new(wire.clone()));
+        // message 11's current server-side ref is different from the
+        // manifest's embedded "stale" → first download expires;
+        // message 22's manifest ref is CURRENT → healthy replica.
+        mock.set_valid_ref(11, "real-ref-11");
+        mock.set_valid_ref(22, "valid-for-22");
+        // after a successful refresh, message 11 still fails for another
+        // reason (e.g. the replica message was deleted) → the engine MUST
+        // fall through to the healthy secondary replica.
+        mock.fail_always.lock().unwrap().insert(11);
+        mock.refresh_delay_ms.store(40, std::sync::atomic::Ordering::SeqCst); // widen the singleflight race window
+        let mut src = RangeSource::new(
+            manifest,
+            dek,
+            mock.clone(),
+            EngineConfig::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let out = src.read_plaintext_range(0, rs, cancel).await.expect(
+            "healthy secondary replica (msg 22) must be served after the refreshed primary fails",
+        );
+        assert_eq!(out.len(), rs as usize);
+        // exactly ONE refresh for document 11 across BOTH parallel chunk
+        // workers (audit §3.4 singleflight)
+        assert_eq!(
+            mock.refresh_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "refresh must be singleflighted per document per expiry generation"
+        );
+        // the bytes came from message 22 with ITS OWN reference — proving no
+        // cross-message reference poisoning (audit §3.1)
+        assert_eq!(
+            *mock.last_success.lock().unwrap(),
+            Some((22, "valid-for-22".to_string()))
+        );
+    }
+
+    /// 30.8 audit §3.3 + §3.4: when the chunk-level refresh itself fails
+    /// (stale channel context), the record-level recovery runs once for the
+    /// exact failed location and then CONTINUES to the next independent
+    /// replica instead of abandoning the fetch.
+    #[tokio::test]
+    async fn failed_refresh_falls_through_to_healthy_replica() {
+        let rs = 1_048_576u64;
+        let (wire, dek) = e2e_bytes(rs, rs);
+        let manifest = same_channel_manifest("stale", "valid-for-22");
+        let mock = std::sync::Arc::new(RefMock::new(wire.clone()));
+        mock.set_valid_ref(11, "real-ref-11");
+        mock.set_valid_ref(22, "valid-for-22");
+        // message 11's refresh fails (CHANNEL_PRIVATE on getMessages)
+        mock.refresh_fail_for.lock().unwrap().insert(11);
+        let mut src = RangeSource::new(
+            manifest,
+            dek,
+            mock.clone(),
+            EngineConfig::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let out = src
+            .read_plaintext_range(0, rs, cancel)
+            .await
+            .expect("a failed refresh on the primary must not abandon the healthy secondary");
+        assert_eq!(out.len(), rs as usize);
+        assert_eq!(
+            *mock.last_success.lock().unwrap(),
+            Some((22, "valid-for-22".to_string()))
+        );
+    }
+
+    /// 30.8 audit §3.2: ordinary failures iterate replica locations exactly
+    /// ONCE — the old `0..(locs.len()*2)` loop did a full second pass over
+    /// every location, doubling work without new information.
+    #[tokio::test]
+    async fn ordinary_failures_do_one_pass_over_locations() {
+        let rs = 1_048_576u64;
+        let (wire, dek) = e2e_bytes(rs, rs);
+        let manifest = same_channel_manifest("r1", "r2");
+        let mock = std::sync::Arc::new(RefMock::new(wire.clone()));
+        // both messages have VALID refs but always fail (e.g. MissingMessage)
+        mock.set_valid_ref(11, "r1");
+        mock.set_valid_ref(22, "r2");
+        mock.fail_always.lock().unwrap().insert(11);
+        mock.fail_always.lock().unwrap().insert(22);
+        let mut src = RangeSource::new(
+            manifest,
+            dek,
+            mock.clone(),
+            EngineConfig {
+                download: mv_telegram::engine::DownloadEngineConfig {
+                    max_retries: 0, // deterministic: one chunk attempt each
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let res = src.read_plaintext_range(0, rs, cancel).await;
+        assert!(res.is_err(), "both replicas failing must surface an error");
+        // exactly ONE pass over the two locations: the first chunk of each
+        // location fails (MissingMessage, non-retriable) and aborts that
+        // location's fetch — never a second full pass over replicas.
+        let calls = mock.download_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            calls, 2,
+            "one attempt per location (old code did a second pass = 4+ calls)"
+        );
+    }
+
+    /// 30.8 audit §3.4 (chunk-worker view): both 512 KiB chunk workers of a
+    /// 1 MiB record observe FILE_REFERENCE_EXPIRED at once; the RefreshGate
+    /// must coalesce them into one transport refresh call and both must
+    /// succeed with the fresh reference.
+    #[tokio::test]
+    async fn concurrent_chunks_share_one_refresh() {
+        let rs = 1_048_576u64;
+        let (wire, dek) = e2e_bytes(rs, rs);
+        let mut manifest = test_manifest(rs, rs);
+        // single replica
+        manifest.objects[0].locations.truncate(1);
+        manifest.objects[0].locations[0].message_id = 77;
+        manifest.objects[0].locations[0].document_id = "doc77".into();
+        manifest.objects[0].locations[0].file_reference = "gen0".into();
+        let mock = std::sync::Arc::new(RefMock::new(wire.clone()));
+        // server expects gen1 while the manifest embeds gen0 → every chunk
+        // sees expiry until ONE refresh produces gen1
+        mock.set_valid_ref(77, "gen1");
+        mock.refresh_delay_ms.store(60, std::sync::atomic::Ordering::SeqCst);
+        let mut src = RangeSource::new(
+            manifest,
+            dek,
+            mock.clone(),
+            EngineConfig { download: mv_telegram::engine::DownloadEngineConfig { chunk_workers: 2, ..Default::default() }, ..Default::default() },
+            Default::default(),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let out = src
+            .read_plaintext_range(0, rs, cancel)
+            .await
+            .expect("both chunks must complete with the single refreshed reference");
+        assert_eq!(out.len(), rs as usize);
+        assert_eq!(
+            mock.refresh_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "both parallel chunk workers must share ONE refresh call"
+        );
+    }
+
 }

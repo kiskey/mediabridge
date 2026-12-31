@@ -395,11 +395,13 @@ async fn run(cli: Cli) -> Result<()> {
             let mut core = streambridge::serve::BridgeCore::new(cfg.clone(), db_path(&data_dir))?;
             core.transport = live_t.clone();
             let core = std::sync::Arc::new(core);
-            let router = mv_http::router(
+            let router = mv_http::router_with_limits(
                 core.clone(),
                 cfg.stremio.addon_id.clone(),
                 cfg.network.advertise_host.clone(),
                 cfg.network.port,
+                mv_http::StreamingDeadlines::default(),
+                cfg.playback.max_concurrent_range_requests.max(1),
             );
             let addr = format!("{}:{}", cfg.network.bind, cfg.network.port);
             let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -603,10 +605,21 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Discover => {
             // one merged discovery cycle on demand (§8.7.6/§14.9)
             let cfg = Config::load(&data_dir.join("config.toml")).map_err(|e| anyhow!("config: {e}"))?;
+            // libsql (grammers session) must initialize SQLite before rusqlite
+            // (bundled-symbol collision, same as the Sync/Serve commands) —
+            // build the live transport BEFORE the catalog DB connection.
+            let live_t = if cfg.discovery.order != "nostr-only"
+                && cfg.directory.enabled
+                && cfg.telegram.api_id != 0
+                && !cfg.telegram.api_hash.is_empty()
+            {
+                Some(live_transport(&cfg, &data_dir).await?)
+            } else {
+                None
+            };
             let c = conn()?;
             let mut found = 0usize;
-            if cfg.discovery.order != "nostr-only" && cfg.directory.enabled {
-                let t = live_transport(&cfg, &data_dir).await?;
+            if let Some(t) = live_t {
                 let rep = streambridge::directory::scan(&cfg, t, &c, CancellationToken::new()).await;
                 match rep.error {
                     Some(e) => println!("directory scan failed (retriable): {e}"),
@@ -744,6 +757,16 @@ async fn run(cli: Cli) -> Result<()> {
             match core.ttfb_p50() {
                 Some(t) => println!("    time to first playable byte (p50): {t} ms"),
                 None => println!("    time to first playable byte: no samples yet"),
+            }
+            match core.engine_init_p50() {
+                Some(t) => println!("    engine init, request-to-engine-ready (p50): {t} ms"),
+                None => println!("    engine init: no samples yet"),
+            }
+            match core.range_complete_percentiles() {
+                Some((p50, p95, p99)) => println!(
+                    "    full-range completion p50/p95/p99: {p50}/{p95}/{p99} ms (separate distribution from seek/TTFB)"
+                ),
+                None => println!("    full-range completion: no samples yet"),
             }
         }
     }

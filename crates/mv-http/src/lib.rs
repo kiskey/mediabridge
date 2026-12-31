@@ -69,8 +69,15 @@ pub trait ServerCore: Send + Sync {
 /// dropped. Hyper drops the body when the CLIENT DISCONNECTS mid-transfer, so
 /// the read token — wired into the engine's transport calls — fires and the
 /// in-flight downloads stop instead of feeding an abandoned request.
+///
+/// 30.8 audit §4.3: also carries the range-admission permit, so the
+/// `max_concurrent_range_requests` budget is held for the FULL streamed
+/// transfer and released exactly when the body ends (completion, error or
+/// client disconnect).
 struct CancelOnDrop<S> {
     token: CancellationToken,
+    #[allow(dead_code)]
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     inner: S,
 }
 
@@ -257,6 +264,11 @@ fn with_idle_deadline(
                 Ok(Some(Ok(chunk))) => Some((Ok(chunk), (stream, cancel, false))),
                 Ok(Some(Err(e))) => {
                     cancel.cancel();
+                    // 30.8 audit §8.4: a body that dies AFTER the 2xx headers
+                    // were committed is counted AND logged — a 206 status
+                    // alone is not proof the client received every byte.
+                    HTTP_STATS.body_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!("media body aborted mid-stream: {e}");
                     Some((Err(e), (stream, cancel, true)))
                 }
                 Ok(None) => None,
@@ -265,6 +277,7 @@ fn with_idle_deadline(
                     tracing::warn!(
                         "media mid-stream idle deadline exceeded ({idle:?}); aborting body"
                     );
+                    HTTP_STATS.body_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Some((
                         Err(format!("mid_stream_idle_timeout after {}s", idle.as_secs())),
                         (stream, cancel, true),
@@ -291,6 +304,10 @@ pub struct HttpStats {
     pub status_2xx: std::sync::atomic::AtomicU64,
     pub status_4xx: std::sync::atomic::AtomicU64,
     pub status_5xx: std::sync::atomic::AtomicU64,
+    /// 30.8 audit §8.4: bodies that failed or aborted AFTER the 200/206
+    /// headers were committed (mid-stream record errors, idle timeouts) —
+    /// a 2xx status alone is not proof the client received every byte.
+    pub body_errors: std::sync::atomic::AtomicU64,
 }
 
 static HTTP_STATS: HttpStats = HttpStats {
@@ -302,6 +319,7 @@ static HTTP_STATS: HttpStats = HttpStats {
     status_2xx: std::sync::atomic::AtomicU64::new(0),
     status_4xx: std::sync::atomic::AtomicU64::new(0),
     status_5xx: std::sync::atomic::AtomicU64::new(0),
+    body_errors: std::sync::atomic::AtomicU64::new(0),
 };
 
 /// Snapshot of the HTTP-layer counters (diagnostics surface).
@@ -316,6 +334,7 @@ pub fn http_stats_snapshot() -> serde_json::Value {
         "http_status_2xx": HTTP_STATS.status_2xx.load(Relaxed),
         "http_status_4xx": HTTP_STATS.status_4xx.load(Relaxed),
         "http_status_5xx": HTTP_STATS.status_5xx.load(Relaxed),
+        "http_body_errors": HTTP_STATS.body_errors.load(Relaxed),
     })
 }
 
@@ -336,13 +355,28 @@ pub async fn media_handler(core: Arc<dyn ServerCore>, method: Method, path_token
 }
 
 /// Media endpoint handler with explicit cold-start and mid-stream idle deadlines.
-#[allow(clippy::too_many_arguments)]
 pub async fn media_handler_with_deadlines(
     core: Arc<dyn ServerCore>,
     method: Method,
     path_token: String,
     headers: HeaderMap,
     deadlines: StreamingDeadlines,
+) -> Response {
+    media_handler_gated(core, method, path_token, headers, deadlines, None).await
+}
+
+/// 30.8 audit §4.3 (patch 2.4): media endpoint with RANGE-REQUEST ADMISSION.
+/// `admission` is the process-wide semaphore enforcing
+/// `playback.max_concurrent_range_requests` — previously a declared-but-dead
+/// setting. A request that cannot be admitted within the cold-start window
+/// receives a clean 503 instead of piling concurrent engine work.
+pub async fn media_handler_gated(
+    core: Arc<dyn ServerCore>,
+    method: Method,
+    path_token: String,
+    headers: HeaderMap,
+    deadlines: StreamingDeadlines,
+    admission: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Response {
     HTTP_STATS.requests_received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if method == Method::HEAD {
@@ -372,7 +406,9 @@ pub async fn media_handler_with_deadlines(
     if method == Method::HEAD {
         // NO media download triggered on HEAD (§16.1)
         let _ = hdrs.insert(header::CONTENT_LENGTH, HeaderValue::from(n));
-        return (StatusCode::OK, hdrs).into_response();
+        let resp = (StatusCode::OK, hdrs).into_response();
+        count_status(resp.status());
+        return resp;
     }
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     let (status, start, length) = match range {
@@ -386,7 +422,9 @@ pub async fn media_handler_with_deadlines(
                     HeaderValue::from_str(&format!("bytes */{n}")).unwrap(),
                 );
                 h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                return (StatusCode::RANGE_NOT_SATISFIABLE, h).into_response();
+                let resp = (StatusCode::RANGE_NOT_SATISFIABLE, h).into_response();
+                count_status(resp.status());
+                return resp;
             }
             Err(_) => {
                 let mut h = HeaderMap::new();
@@ -394,9 +432,37 @@ pub async fn media_handler_with_deadlines(
                     header::CONTENT_RANGE,
                     HeaderValue::from_str(&format!("bytes */{n}")).unwrap(),
                 );
-                return (StatusCode::RANGE_NOT_SATISFIABLE, h).into_response();
+                h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                let resp = (StatusCode::RANGE_NOT_SATISFIABLE, h).into_response();
+                count_status(resp.status());
+                return resp;
             }
         },
+    };
+    // 30.8 audit §4.3: admission gate — at most `max_concurrent_range_requests`
+    // media bodies may be in flight process-wide. The permit is held for the
+    // lifetime of the response body (moved into the body wrapper), so the cap
+    // covers the whole streamed transfer, not just the setup phase.
+    let permit = match admission {
+        Some(sem) => {
+            let acquired = tokio::time::timeout(deadlines.cold_start, sem.clone().acquire_owned()).await;
+            match acquired {
+                Ok(Ok(p)) => Some(p),
+                Ok(Err(_closed)) => None, // semaphore closed: serve ungated
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        "range admission queue exceeded cold-start window at {start}+{length}"
+                    );
+                    let mut h = HeaderMap::new();
+                    h.insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+                    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    let resp = (StatusCode::SERVICE_UNAVAILABLE, h).into_response();
+                    count_status(resp.status());
+                    return resp;
+                }
+            }
+        }
+        None => None,
     };
     // v3.6 §0.2 (SB-102/SB-110 remainders): TRUE STREAMED BODIES + client-
     // disconnect propagation. The records stream to the client as they
@@ -404,35 +470,50 @@ pub async fn media_handler_with_deadlines(
     // the whole range); the FIRST chunk is awaited before the response so
     // cold-start failures still return a clean 502 (§16.1: never send wrong
     // bytes — a mid-range failure aborts the body).
+    //
+    // 30.8 audit §5 (patch 3.1): the cold-start deadline now covers the
+    // WHOLE request startup — engine lookup/build + first record all run
+    // inside this timeout. Previously the timer started only AFTER
+    // `read_range_stream`'s setup await returned, leaving engine
+    // construction (DB read, DEK unwrap, key derivation) unbounded.
     let cancel = CancellationToken::new();
-    let record_stream = match core
-        .read_range_stream(&session.release_id, start, length, cancel.clone())
-        .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("media read failed at {start}+{length}: {e}");
-            return StatusCode::BAD_GATEWAY.into_response();
-        }
+    let first_and_rest = {
+        let core = core.clone();
+        let release_id = session.release_id.clone();
+        let cancel2 = cancel.clone();
+        let setup_and_first = async move {
+            let record_stream = core
+                .read_range_stream(&release_id, start, length, cancel2)
+                .await?;
+            use futures::StreamExt;
+            Ok::<_, String>(record_stream.into_future().await)
+        };
+        tokio::time::timeout(deadlines.cold_start, setup_and_first).await
     };
-    // 30.5 cold-start deadline: the FIRST record must arrive within this
-    // window or the client gets a clean, retriable 503.
-    let (first, rest) = match tokio::time::timeout(deadlines.cold_start, record_stream.into_future()).await
-    {
-        Ok(v) => v,
+    let (first, rest) = match first_and_rest {
         Err(_elapsed) => {
             // audit §5.4: cancelling here is REQUIRED — the dropped stream
             // alone does not reliably abort workers that are mid-await.
             cancel.cancel();
             tracing::warn!(
-                "media cold-start deadline exceeded ({:?}) at {start}+{length} (governor cooldown or slow first record)",
+                "media cold-start deadline exceeded ({:?}) at {start}+{length} (engine init, governor cooldown or slow first record)",
                 deadlines.cold_start
             );
             let mut h = HeaderMap::new();
             h.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            return (StatusCode::SERVICE_UNAVAILABLE, h).into_response();
+            let resp = (StatusCode::SERVICE_UNAVAILABLE, h).into_response();
+            count_status(resp.status());
+            return resp;
         }
+        Ok(Err(e)) => {
+            cancel.cancel();
+            tracing::warn!("media read failed at {start}+{length}: {e}");
+            let resp = StatusCode::BAD_GATEWAY.into_response();
+            count_status(resp.status());
+            return resp;
+        }
+        Ok(Ok(fr)) => fr,
     };
     let body = match first {
         // zero-length range (empty release): empty body, nothing to stream
@@ -442,13 +523,16 @@ pub async fn media_handler_with_deadlines(
         Some(Err(e)) => {
             cancel.cancel();
             tracing::warn!("media read failed at {start}+{length}: {e}");
-            return StatusCode::BAD_GATEWAY.into_response();
+            let resp = StatusCode::BAD_GATEWAY.into_response();
+            count_status(resp.status());
+            return resp;
         }
         Some(Ok(chunk)) => {
             let guarded_rest =
                 with_idle_deadline(rest, deadlines.mid_stream_idle, cancel.clone());
             let cancel_on_drop = CancelOnDrop {
                 token: cancel,
+                permit,
                 inner: stream::iter(vec![Ok::<Bytes, String>(chunk)]).chain(guarded_rest),
             };
             Body::from_stream(cancel_on_drop)
@@ -468,7 +552,10 @@ pub async fn media_handler_with_deadlines(
             .unwrap(),
         );
     }
-    (status, h, body).into_response()
+    let resp = (status, h, body).into_response();
+    // 30.8 audit §8.4: EVERY terminal response path counts exactly once.
+    count_status(resp.status());
+    resp
 }
 
 /// Add-on manifest (§15.2, exact shape).
@@ -498,6 +585,23 @@ pub fn router(core: Arc<dyn ServerCore>, addon_id: String, advertise: String, po
     router_with_deadlines(core, addon_id, advertise, port, StreamingDeadlines::default())
 }
 
+/// Build the full add-on router with explicit streaming deadlines AND the
+/// 30.8 audit §4.3 range-request admission gate
+/// (`playback.max_concurrent_range_requests` — previously a dead setting).
+pub fn router_with_limits(
+    core: Arc<dyn ServerCore>,
+    addon_id: String,
+    advertise: String,
+    port: u16,
+    deadlines: StreamingDeadlines,
+    max_concurrent_range_requests: usize,
+) -> Router {
+    let admission = Some(Arc::new(tokio::sync::Semaphore::new(
+        max_concurrent_range_requests.max(1),
+    )));
+    build_router(core, addon_id, advertise, port, deadlines, admission)
+}
+
 /// Build the full add-on router with explicit streaming deadlines.
 pub fn router_with_deadlines(
     core: Arc<dyn ServerCore>,
@@ -505,6 +609,17 @@ pub fn router_with_deadlines(
     advertise: String,
     port: u16,
     deadlines: StreamingDeadlines,
+) -> Router {
+    build_router(core, addon_id, advertise, port, deadlines, None)
+}
+
+fn build_router(
+    core: Arc<dyn ServerCore>,
+    addon_id: String,
+    advertise: String,
+    port: u16,
+    deadlines: StreamingDeadlines,
+    admission: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Router {
     Router::new()
         .route(
@@ -609,9 +724,11 @@ pub fn router_with_deadlines(
             "/m/{token}",
             {
                 let core = core.clone();
+                let admission = admission.clone();
                 get(move |Path(token): Path<String>, req: Request| {
                 let core = core.clone();
-                async move { media_handler_with_deadlines(core, req.method().clone(), token, req.headers().clone(), deadlines).await }
+                let admission = admission.clone();
+                async move { media_handler_gated(core, req.method().clone(), token, req.headers().clone(), deadlines, admission).await }
                 })
             },
         )
