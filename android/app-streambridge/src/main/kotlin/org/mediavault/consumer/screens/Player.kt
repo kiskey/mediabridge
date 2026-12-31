@@ -24,11 +24,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.annotation.OptIn
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -81,6 +88,7 @@ internal fun computeRetryDelayMs(
  * 416 (range diagnostic link), and copy-unavailable (explicit copy picker modal),
  * adds copy/quality switcher & fullscreen mode, and tucks transport internals under Advanced.
  */
+@OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(
     core: SbAndroidCore,
@@ -309,7 +317,7 @@ fun PlayerScreen(
                         BUFFER_FOR_PLAYBACK_MS,
                         BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
                     )
-                    .setTargetBufferBytes(targetBufferBytes.coerceAtLeast(1))
+                    .setTargetBufferBytes(targetBufferBytes.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())
                     .build()
                 ExoPlayer.Builder(context)
                     .setMediaSourceFactory(
@@ -326,26 +334,26 @@ fun PlayerScreen(
                     // the Rust server cannot know whether Media3 decoded the
                     // bytes; log load errors/buffering so client-side causes
                     // are distinguishable from server-side ones in bug reports.
-                    addAnalyticsListener(object : androidx.media3.common.AnalyticsListener {
+                    addAnalyticsListener(object : AnalyticsListener {
                         override fun onLoadError(
-                            eventTime: androidx.media3.common.AnalyticsListener.EventTime,
-                            loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo,
-                            mediaLoadData: androidx.media3.common.MediaLoadData,
+                            eventTime: AnalyticsListener.EventTime,
+                            loadEventInfo: LoadEventInfo,
+                            mediaLoadData: MediaLoadData,
                             error: IOException,
                             wasCanceled: Boolean,
                         ) {
                             android.util.Log.w(
                                 "MVPlayer",
-                                "load error uri=${loadEventInfo.uri} bytes=${mediaLoadData.bytesLoaded} " +
+                                "load error uri=${loadEventInfo.uri} bytes=${loadEventInfo.bytesLoaded} " +
                                     "canceled=$wasCanceled: ${error.message}",
                                 error,
                             )
                         }
 
                         override fun onVideoInputFormatChanged(
-                            eventTime: androidx.media3.common.AnalyticsListener.EventTime,
-                            format: androidx.media3.common.Format,
-                            decoderReuseCount: Int,
+                            eventTime: AnalyticsListener.EventTime,
+                            format: Format,
+                            decoderReuseEvaluation: DecoderReuseEvaluation?,
                         ) {
                             android.util.Log.i("MVPlayer", "video input format: ${format.sampleMimeType} ${format.width}x${format.height}")
                         }
