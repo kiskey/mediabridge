@@ -243,8 +243,15 @@ pub struct StreamingDeadlines {
 impl Default for StreamingDeadlines {
     fn default() -> Self {
         Self {
-            cold_start: std::time::Duration::from_secs(15),
-            mid_stream_idle: std::time::Duration::from_secs(20),
+            // 30.10: aligned with the engine's record_deadline_seconds = 60.
+            // The old 15 s/20 s values aborted VALID cold record fetches
+            // (engine build + GetFile under an active flood-wait cooldown)
+            // and returned 503s the player then retried from byte 0. A cold
+            // record can legitimately take up to the record deadline; the
+            // client's HTTP read timeout (90 s in Player.kt) sits above
+            // these with margin.
+            cold_start: std::time::Duration::from_secs(60),
+            mid_stream_idle: std::time::Duration::from_secs(60),
         }
     }
 }

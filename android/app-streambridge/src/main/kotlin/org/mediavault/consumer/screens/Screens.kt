@@ -363,7 +363,15 @@ fun DiagnosticsScreen(core: SbAndroidCore) {
                                 }
                                 telemetry?.let { t ->
                                     appendLine("Engines alive: ${t.optLong("engines_alive")}")
+                                    appendLine("Bytes: ${t.optLong("bytes_downloaded")} downloaded / ${t.optLong("bytes_served")} served")
+                                    appendLine("Network fetches: ${t.optLong("network_fetches")} (coalesced: ${t.optLong("coalesced_fetches")})")
+                                    appendLine("Cache hits: ${t.optLong("mem_hits")} mem / ${t.optLong("disk_hits")} disk")
+                                    appendLine("Prefetch: ${t.optLong("prefetch_started")} started / ${t.optLong("prefetch_aborted")} aborted")
                                     appendLine("Seek p50: ${t.optLong("seek_p50_ms", -1)} ms")
+                                    appendLine("TTFB p50: ${t.optLong("ttfb_p50_ms", -1)} ms")
+                                    // 30.10: HTTP + cooldown — the blind spots that hid the 30.9 stall
+                                    appendLine("HTTP: ${t.optLong("http_requests")} req, ${t.optLong("http_status_2xx")}x2xx, ${t.optLong("http_status_4xx")}x4xx, ${t.optLong("http_status_5xx")}x5xx, ${t.optLong("http_body_errors")} body errors, ${t.optLong("http_session_miss")} session miss")
+                                    appendLine("Telegram read cooldown remaining: ${t.optLong("telegram_cooldown_ms")} ms")
                                 }
                             }
                             copyToClipboard(context, "Diagnostics report", report, allowSensitive = false)

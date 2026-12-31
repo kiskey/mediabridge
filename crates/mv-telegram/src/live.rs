@@ -915,15 +915,29 @@ impl TelegramTransport for LiveTransport {
         let cancel = CancellationToken::new();
         self.admin_admission(&cancel).await?;
         let client = self.client()?;
-        let peer = self.input_peer(doc.channel_id)?;
+        // 30.10 fix: the old code called `self.input_peer(doc.channel_id)?`
+        // purely for an UNUSED binding — and input_peer FAILS with
+        // non-retriable ChannelAccessDenied whenever the channel hash is not
+        // in the in-memory cache (fresh app session, playback started before
+        // any discovery/sync). That aborted every reference refresh with a
+        // misleading CHANNEL_PRIVATE. Now: look the hash up directly; when
+        // missing (or zero), learn it ONCE via a dialog re-scan — the exact
+        // recovery the G-1 path intends — and proceed with the fresh hash.
+        let mut access_hash = {
+            let m = self.channel_hashes.lock().unwrap();
+            m.get(&doc.channel_id).copied().unwrap_or(0)
+        };
+        if access_hash == 0 {
+            access_hash = self.re_resolve_channel_fresh(doc.channel_id).await?;
+            if access_hash == 0 {
+                return Err(TelegramError::ChannelAccessDenied);
+            }
+        }
         let msgs = client
             .invoke(&tl::functions::channels::GetMessages {
                 channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
                     channel_id: doc.channel_id,
-                    access_hash: {
-                        let m = self.channel_hashes.lock().unwrap();
-                        *m.get(&doc.channel_id).unwrap_or(&0)
-                    },
+                    access_hash,
                 }),
                 id: vec![tl::enums::InputMessage::Id(tl::types::InputMessageId { id: doc.message_id as i32 })],
             })

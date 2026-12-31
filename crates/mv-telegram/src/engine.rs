@@ -983,6 +983,18 @@ pub async fn download_range_with_priority(
                         // it persists, surface the error (never wrong bytes).
                         tracing::warn!("cdn redirect at offset {off}, retrying fresh");
                     }
+                    // 30.10: FILE_MIGRATE_X / CDN redirect require a DC- or
+                    // CDN-specific transport handle that this engine does not
+                    // own. Retrying the IDENTICAL RPC on the same connection
+                    // is guaranteed to fail the same way — fail fast with a
+                    // precise diagnostic instead of burning the retry budget
+                    // (and the account rate limits) on doomed calls.
+                    Ok(Err(TelegramError::Migrate { dc })) => {
+                        tracing::error!(
+                            "document lives on DC {dc} (FILE_MIGRATE_X) — this build has no                              per-DC transport; failing fast instead of retrying the same DC"
+                        );
+                        return Err(TelegramError::Migrate { dc });
+                    }
                     Ok(Err(TelegramError::FileReferenceExpired)) => {
                         if ref_attempts >= 2 {
                             return Err(TelegramError::FileReferenceExpired);

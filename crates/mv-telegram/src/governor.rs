@@ -476,10 +476,16 @@ impl TelegramGovernor {
 
     pub fn diagnostics(&self, key: GovernorKey) -> GovernorDiagnostics {
         let st = self.state(key);
+        // 30.10: remaining cooldown (ms), clamped at 0
+        let cooldown_remaining_ms = st
+            .cooldown_until
+            .map(|u| u.saturating_duration_since(Instant::now()).as_millis() as u64)
+            .unwrap_or(0);
         GovernorDiagnostics {
             flood_wait_count: st.flood_wait_count,
             speed_capped_count: st.speed_capped_count,
             cooling_down: st.cooldown_until.map(|u| u > Instant::now()).unwrap_or(false),
+            cooldown_remaining_ms,
         }
     }
 }
@@ -489,6 +495,9 @@ pub struct GovernorDiagnostics {
     pub flood_wait_count: u64,
     pub speed_capped_count: u64,
     pub cooling_down: bool,
+    /// 30.10: milliseconds until the class's cooldown clears (0 = none) —
+    /// surfaces "why is playback waiting" in diagnostics.
+    pub cooldown_remaining_ms: u64,
 }
 
 #[cfg(test)]
@@ -668,6 +677,20 @@ mod tests_3_9 {
     async fn background_admits_when_idle() {
         let g = TelegramGovernor::with_read_admission(16, 8, 8);
         assert!(g.try_acquire_read_background(0).is_ok());
+    }
+
+    /// 30.10: diagnostics expose the REMAINING cooldown (ms) — the single
+    /// number that explains "engine healthy but playback waits" during a
+    /// post-discovery flood-wait.
+    #[tokio::test]
+    async fn diagnostics_report_cooldown_remaining() {
+        let g = TelegramGovernor::with_read_admission(16, 8, 8);
+        let key = GovernorKey { dc: 0, class: MethodClass::GetFileRead };
+        assert_eq!(g.diagnostics(key).cooldown_remaining_ms, 0, "no cooldown yet");
+        g.on_flood_wait(key, 30);
+        let rem = g.diagnostics(key).cooldown_remaining_ms;
+        assert!(rem > 25_000 && rem <= 35_000, "cooldown remaining in (25s, 35s]: {rem}");
+        assert!(g.diagnostics(key).cooling_down);
     }
 
     /// 3.9 §4.1: ChannelAdmin pacing — consecutive metadata-class admissions

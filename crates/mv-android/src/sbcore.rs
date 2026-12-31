@@ -2071,7 +2071,13 @@ impl StreamBridgeCore {
             )
             .map_err(|_| FfiError::usage("E_NO_STREAM", "release not in catalog"))?;
         let token = core.create_session(&publisher_id, &release_id);
-        Ok(format!("http://{}:{}/m/{}", cfg.network.advertise_host, active_port, token))
+        // 30.10: this mint serves the LOCAL player (Media3 → 127.0.0.1). The
+        // old code used `network.advertise_host`, which in LAN mode is a
+        // non-loopback IP — cleartext to it is blocked by the app's
+        // network_security_config, so the legacy fallback URL could never
+        // load. Stremio/LAN consumers get advertised URLs from the HTTP
+        // add-on layer (mv-http router), which has its own advertise logic.
+        Ok(format!("http://127.0.0.1:{}/m/{}", active_port, token))
     }
 
     /// Mint a playback URL for an exact active release_id (P1.1/P1.2), optionally
@@ -2184,6 +2190,31 @@ impl StreamBridgeCore {
             None => (None, None, None),
         };
         dto.ttfb_p50_ms = core.ttfb_p50();
+        // 30.10: HTTP-layer counters + remaining Telegram cooldown — the
+        // two blind spots that made the 30.9 stall undiagnosable.
+        if let Ok(h) = serde_json::from_str::<serde_json::Value>(&mv_http::http_stats_snapshot().to_string()) {
+            dto.http_requests = h.get("http_requests_received").and_then(|v| v.as_u64()).unwrap_or(0);
+            dto.http_status_2xx = h.get("http_status_2xx").and_then(|v| v.as_u64()).unwrap_or(0);
+            dto.http_status_4xx = h.get("http_status_4xx").and_then(|v| v.as_u64()).unwrap_or(0);
+            dto.http_status_5xx = h.get("http_status_5xx").and_then(|v| v.as_u64()).unwrap_or(0);
+            dto.http_body_errors = h.get("http_body_errors").and_then(|v| v.as_u64()).unwrap_or(0);
+            dto.http_session_miss = h.get("http_session_miss").and_then(|v| v.as_u64()).unwrap_or(0);
+        }
+        {
+            // cooldown of the shared account governor (transport-owned when
+            // live; fallback to the BridgeCore governor otherwise)
+            let g = core
+                .transport
+                .as_ref()
+                .and_then(|t| t.account_governor())
+                .unwrap_or_else(|| std::sync::Arc::clone(&core.read_governor));
+            dto.telegram_cooldown_ms = g
+                .diagnostics(mv_telegram::governor::GovernorKey {
+                    dc: 0,
+                    class: mv_telegram::governor::MethodClass::GetFileRead,
+                })
+                .cooldown_remaining_ms;
+        }
         Ok(dto)
     }
 

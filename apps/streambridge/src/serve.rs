@@ -453,6 +453,17 @@ impl ServerCore for BridgeCore {
                     sk.pop_front();
                 }
                 sk.push_back(t0.elapsed().as_millis());
+                // 30.10: ALSO fire adaptive prefetch at the FIRST record —
+                // open-ended `Range: bytes=0-` requests never reach
+                // `k + 1 == total` until EOF, so the old single trigger
+                // point meant sequential playback NEVER prefetched during
+                // the initial open-ended request (diagnostics showed
+                // prefetch started: 0 while 4 MB streamed). Prefetch is
+                // BACKGROUND priority (3.9): it yields instantly whenever
+                // the foreground read is blocked, so triggering earlier is
+                // safe. The k+1==total trigger below re-fires with the
+                // updated window on completion.
+                trigger_adaptive_prefetch(&state, cap, &rid, &eng, start, e);
             }
             if k + 1 == total {
                 trigger_adaptive_prefetch(&state, cap, &rid, &eng, start, e);

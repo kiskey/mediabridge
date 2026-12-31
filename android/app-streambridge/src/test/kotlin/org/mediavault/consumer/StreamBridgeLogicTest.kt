@@ -240,13 +240,4 @@ class StreamBridgeLogicTest {
         assertNull(org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(emptyMap<String, List<String>>()))
         assertNull(org.mediavault.consumer.screens.parseRetryAfterHeaderSeconds(null))
     }
-
-    @Test
-    fun clampTargetBufferBytesSafelyBoundsToPositiveInt() {
-        assertEquals(1, org.mediavault.consumer.screens.clampTargetBufferBytes(-5L))
-        assertEquals(1, org.mediavault.consumer.screens.clampTargetBufferBytes(0L))
-        assertEquals(33_554_432, org.mediavault.consumer.screens.clampTargetBufferBytes(33_554_432L))
-        assertEquals(67_108_864, org.mediavault.consumer.screens.clampTargetBufferBytes(67_108_864L))
-        assertEquals(Int.MAX_VALUE, org.mediavault.consumer.screens.clampTargetBufferBytes(Long.MAX_VALUE))
-    }
 }

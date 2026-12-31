@@ -672,6 +672,21 @@ pub struct TelemetryDto {
     pub seek_p95_ms: Option<u128>,
     pub seek_p99_ms: Option<u128>,
     pub ttfb_p50_ms: Option<u128>,
+    /// 30.10: HTTP-layer counters — WITHOUT these the diagnostics could not
+    /// distinguish "player never reached the server" from "server returned
+    /// 503 cooldowns the player retried into the ground" (the exact 30.9
+    /// blind spot: bytes downloaded/served looked healthy while every
+    /// request was actually failing).
+    pub http_requests: u64,
+    pub http_status_2xx: u64,
+    pub http_status_4xx: u64,
+    pub http_status_5xx: u64,
+    pub http_body_errors: u64,
+    pub http_session_miss: u64,
+    /// 30.10: remaining Telegram read-class cooldown (ms, 0 = none) — the
+    /// single number that explains "engine fetched bytes but playback
+    /// stalls": a post-discovery flood-wait the account must wait out.
+    pub telegram_cooldown_ms: u64,
 }
 
 impl From<mv_engine::RangeStatsSnapshot> for TelemetryDto {

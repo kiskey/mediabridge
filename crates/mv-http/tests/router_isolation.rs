@@ -158,7 +158,20 @@ impl ServerCore for StalledEngine {
 async fn stalled_first_record_returns_retriable_503_within_deadline() {
     let core: Arc<dyn ServerCore> =
         Arc::new(StalledEngine { manifest: Arc::new(test_manifest()) });
-    let router = mv_http::router(core, "org.test".into(), "127.0.0.1".into(), 9750);
+    // 30.10: use an EXPLICIT short deadline — the DEFAULT cold_start is now
+    // 60 s (aligned with record_deadline_seconds); this test verifies the
+    // deadline MECHANISM (stall → 503 + Retry-After within the window), not
+    // the default value.
+    let router = mv_http::router_with_deadlines(
+        core,
+        "org.test".into(),
+        "127.0.0.1".into(),
+        9750,
+        mv_http::StreamingDeadlines {
+            cold_start: std::time::Duration::from_secs(2),
+            mid_stream_idle: std::time::Duration::from_secs(2),
+        },
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -166,7 +179,7 @@ async fn stalled_first_record_returns_retriable_503_within_deadline() {
     let t0 = std::time::Instant::now();
     let r = client
         .get(format!("http://{addr}/m/tok"))
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
         .expect("server must ANSWER within the deadline");
@@ -174,7 +187,7 @@ async fn stalled_first_record_returns_retriable_503_within_deadline() {
     assert_eq!(r.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     assert!(r.headers().get("retry-after").is_some());
     assert!(
-        elapsed < std::time::Duration::from_secs(20),
-        "must answer within the cold-start deadline (took {elapsed:?})"
+        elapsed < std::time::Duration::from_secs(10),
+        "must answer within the (2 s) cold-start deadline (took {elapsed:?})"
     );
 }

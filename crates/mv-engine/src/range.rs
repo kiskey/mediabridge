@@ -1022,14 +1022,31 @@ impl RangeSource {
         let this = self;
         let this_ewma = std::sync::Arc::clone(&this);
         let this_stats = std::sync::Arc::clone(&this.stats);
+        // 30.10: FIRST-RECORD PRIORITY. The old flat `.buffered(workers)`
+        // immediately launched ALL `workers` covering records of the range
+        // (e.g. 4 × 1 MiB on an open-ended `bytes=0-`), so record 0 — the
+        // one the player is blocked on for its first frame — competed for
+        // the account read budget with the lookahead records 1..3. Under a
+        // post-sync cooldown this pushed time-to-first-record past the
+        // cold-start deadline and the request 503'd. Now record i0 is
+        // fetched ALONE first; records i0+1.. (buffered, `workers` parallel)
+        // only START once i0 has COMPLETED — TTFB is never delayed by
+        // lookahead traffic.
+        let first_fetch = {
+            let this = std::sync::Arc::clone(&this);
+            let cancel = cancel.clone();
+            async move { this.fetch_record(i0, cancel).await }
+        };
+        let rest = futures::stream::iter((i0 + 1)..=i1)
+            .map(move |i| {
+                let this = std::sync::Arc::clone(&this);
+                let cancel = cancel.clone();
+                async move { this.fetch_record(i, cancel).await }
+            })
+            .buffered(workers);
         Box::pin(
-            futures::stream::iter(i0..=i1)
-                .map(move |i| {
-                    let this = std::sync::Arc::clone(&this);
-                    let cancel = cancel.clone();
-                    async move { this.fetch_record(i, cancel).await }
-                })
-                .buffered(workers)
+            futures::stream::once(first_fetch)
+                .chain(rest)
                 .enumerate()
                 .map(move |(k, res)| {
                     let pt = res?;
@@ -1330,10 +1347,13 @@ mod tests {
         delay_ms: std::sync::atomic::AtomicU64,
         /// download_range call counter (singleflight test assertion)
         calls: std::sync::atomic::AtomicUsize,
+        /// 30.10: (document_id, offset, start-instant) of every
+        /// download_range call — used by the first-record-priority test.
+        call_starts: std::sync::Mutex<Vec<(String, u64, std::time::Instant)>>,
     }
     impl MockT {
         fn new(data: Vec<u8>, object_starts: std::collections::HashMap<String, u64>) -> Self {
-            Self { data, object_starts, fail_first: std::sync::atomic::AtomicBool::new(false), delay_ms: std::sync::atomic::AtomicU64::new(0), calls: std::sync::atomic::AtomicUsize::new(0) }
+            Self { data, object_starts, fail_first: std::sync::atomic::AtomicBool::new(false), delay_ms: std::sync::atomic::AtomicU64::new(0), calls: std::sync::atomic::AtomicUsize::new(0), call_starts: std::sync::Mutex::new(Vec::new()) }
         }
         fn download_calls(&self) -> usize {
             self.calls.load(std::sync::atomic::Ordering::SeqCst)
@@ -1408,6 +1428,10 @@ mod tests {
             _cancel: CancellationToken,
         ) -> Result<bytes::Bytes, mv_telegram::TelegramError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.call_starts
+                .lock()
+                .unwrap()
+                .push((doc.document_id.clone(), offset, std::time::Instant::now()));
             let d = self.delay_ms.load(std::sync::atomic::Ordering::SeqCst);
             if d > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(d)).await;
@@ -2466,4 +2490,73 @@ mod tests {
         assert!(bg2.is_ok(), "background must be admitted when idle (got {bg2:?})");
     }
 
+
+    /// 30.10: FIRST-RECORD PRIORITY — in a multi-record streamed range, the
+    /// lookahead records' GetFile chunks must not START until the FIRST
+    /// record's chunks have all completed. The old flat `.buffered(workers)`
+    /// launched every covering record at once, so record 0 (the one the
+    /// player's first frame depends on) competed for the account read
+    /// budget with records 1..N during the cold-start window.
+    #[tokio::test]
+    async fn first_record_priority_lookahead_waits() {
+        let rs = 1_048_576u64;
+        let wire = rs + 16; // per-record wire length
+        let file_size = 3 * rs + 700_000; // 4 records, 2 objects (2 records each)
+        let (data, dek) = e2e_bytes(file_size, rs);
+        let manifest = test_manifest(file_size, rs);
+        let starts = object_starts(&manifest);
+        let mock = std::sync::Arc::new(MockT::new(data.clone(), starts));
+        // widen the race window: every chunk takes 50 ms
+        mock.delay_ms.store(50, std::sync::atomic::Ordering::SeqCst);
+        let src = std::sync::Arc::new(
+            RangeSource::new(
+                manifest,
+                dek,
+                mock.clone(),
+                EngineConfig {
+                    download: mv_telegram::engine::DownloadEngineConfig {
+                        workers: 4,
+                        chunk_workers: 2,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        use futures::StreamExt;
+        let mut stream = src.clone().read_plaintext_range_stream(0, file_size, cancel);
+        let mut total = 0usize;
+        while let Some(item) = stream.next().await {
+            total += item.unwrap().len();
+        }
+        assert_eq!(total as u64, file_size);
+        // Object 0 (document "0") holds records 0..2: record 0's chunks
+        // live at object-relative offsets [0, wire), record 1's at
+        // [wire, 2*wire). Later objects repeat the same offsets on their own
+        // documents, so classification is per (document, offset).
+        let log = mock.call_starts.lock().unwrap().clone();
+        let rec0: Vec<std::time::Instant> = log
+            .iter()
+            .filter(|(doc, off, _)| doc == "0" && *off < wire)
+            .map(|(_, _, t)| *t)
+            .collect();
+        let rec1: Vec<std::time::Instant> = log
+            .iter()
+            .filter(|(doc, off, _)| doc == "0" && *off >= wire && *off < 2 * wire)
+            .map(|(_, _, t)| *t)
+            .collect();
+        assert!(!rec0.is_empty() && !rec1.is_empty(), "both records must have fetched");
+        let rec0_last = rec0.into_iter().max().unwrap();
+        let rec1_first = rec1.into_iter().min().unwrap();
+        assert!(
+            rec0_last < rec1_first,
+            "record 1's first GetFile must start AFTER record 0's last chunk completes \
+             (first-record priority); got rec0_last={rec0_last:?} rec1_first={rec1_first:?}"
+        );
+
+
+}
 }

@@ -24,27 +24,20 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.annotation.OptIn
-import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
-import androidx.media3.exoplayer.DecoderReuseEvaluation
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.source.LoadEventInfo
-import androidx.media3.exoplayer.source.MediaLoadData
-import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
 import kotlin.random.Random
 import org.json.JSONArray
 import org.json.JSONObject
@@ -60,12 +53,15 @@ private const val MAX_RECONNECT_ATTEMPTS = 3
 private const val DEFAULT_RETRY_AFTER_SECS = 2L
 private const val STABLE_READY_RESET_MS = 3_000L
 
-// 30.8 audit §10.1 (playback-failure RCA): Media3's DEFAULT 8 s HTTP timeouts
-// are SHORTER than the local server's legitimate cold-start (15 s) and
-// mid-stream idle (20 s) windows — Media3 aborted healthy connections and
-// the retry loop restarted from byte 0 every time. These sit above both.
-private const val HTTP_CONNECT_TIMEOUT_MS = 30_000
-private const val HTTP_READ_TIMEOUT_MS = 30_000
+// 30.8 audit §10.1 (playback-failure RCA) + 30.10: Media3's DEFAULT 8 s
+// HTTP timeouts are SHORTER than the local server's legitimate cold-start
+// and mid-stream idle windows — Media3 aborted healthy connections and the
+// retry loop restarted from byte 0 every time. 30.10 raises the SERVER
+// deadlines to 60 s (aligned with record_deadline_seconds = 60, so a cold
+// record under cooldown no longer 503s at 15 s); the client timeouts sit
+// above them with margin.
+private const val HTTP_CONNECT_TIMEOUT_MS = 90_000
+private const val HTTP_READ_TIMEOUT_MS = 90_000
 
 // Media3 load-control durations (patch 5.5: a byte budget alone does not map
 // 1:1 to player behavior; durations + targetBufferBytes together do).
@@ -76,6 +72,52 @@ private const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 3_000
 private const val DEFAULT_TARGET_BUFFER_BYTES = 33_554_432L // 32 MiB (config default)
 
 /**
+ * 30.10: Media3 load-error policy for the local StreamBridge endpoint.
+ *
+ * The stock `DefaultLoadErrorHandlingPolicy` ignores the server's
+ * `Retry-After` (5 s on cold-start timeout, 2 s on admission queue) and
+ * gives up after 3 tight attempts (0/1/3 s) — which both hammers the server
+ * during a Telegram flood-wait cooldown AND surfaces a PlaybackException
+ * that the old onPlayerError handler answered by tearing the whole player
+ * down and restarting from byte 0.
+ *
+ * This policy:
+ *  - honors `Retry-After` verbatim when the server sends it (503 responses
+ *    from the local server always do);
+ *  - otherwise uses the stock backoff schedule;
+ *  - allows up to MAX_LOAD_RETRIES in-place retries so multi-minute
+ *    Telegram cooldowns are waited out WITHOUT destroying the player or
+ *    its buffered container metadata.
+ */
+private const val MAX_LOAD_RETRIES = 12
+
+internal class CooldownAwareLoadErrorPolicy :
+    androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy() {
+
+    override fun getRetryDelayMsFor(
+        dataType: Int,
+        loadDurationMs: Long,
+        exception: IOException,
+        errorCount: Int,
+    ): Long? {
+        if (errorCount > MAX_LOAD_RETRIES) return null
+        // Honor the local server's Retry-After (seconds) when present.
+        (exception as? HttpDataSource.InvalidResponseCodeException)?.let { e ->
+            val retryAfter = e.headerFields?.entries
+                ?.firstOrNull { it.key?.equals("Retry-After", ignoreCase = true) == true }
+                ?.value?.firstOrNull()
+                ?.trim()?.toLongOrNull()
+            if (retryAfter != null && retryAfter in 1..600) {
+                return retryAfter * 1_000L
+            }
+        }
+        return super.getRetryDelayMsFor(dataType, loadDurationMs, exception, errorCount)
+    }
+
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = MAX_LOAD_RETRIES
+}
+
+/**
  * Computes the retry delay honoring the server's minimum `Retry-After` floor
  * plus randomized jitter so multiple clients do not retry in lockstep.
  */
@@ -84,9 +126,6 @@ internal fun computeRetryDelayMs(
     jitterMs: Long = Random.nextLong(250L, 1_250L),
 ): Long = retryAfterSecs.coerceAtLeast(1L) * 1_000L + jitterMs.coerceAtLeast(0L)
 
-internal fun clampTargetBufferBytes(targetBufferBytes: Long): Int =
-    targetBufferBytes.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
-
 /**
  * SB-S7 Player: Media3/ExoPlayer against the local loopback `/m/{token}` server (P1.1, P1.2, P1.11).
  * Mints by exact [releaseId] via [SbAndroidCore.streamUrlForRelease] when available,
@@ -94,7 +133,6 @@ internal fun clampTargetBufferBytes(targetBufferBytes: Long): Int =
  * 416 (range diagnostic link), and copy-unavailable (explicit copy picker modal),
  * adds copy/quality switcher & fullscreen mode, and tucks transport internals under Advanced.
  */
-@OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(
     core: SbAndroidCore,
@@ -175,8 +213,37 @@ fun PlayerScreen(
         }
     }
 
-    // Mint a fresh loopback URL for exact activeReleaseId (or legacy kind/id fallback)
+    // Mint a fresh loopback URL for the exact activeReleaseId.
+    // 30.10: when the screen was opened WITHOUT a preselected copy
+    // (activeReleaseId blank), WAIT for titleDetail to resolve the default
+    // copy before minting — the old code raced ahead into the legacy
+    // `streamUrl(kind, id)` fallback, which mints against
+    // `network.advertise_host` (non-loopback in LAN mode → cleartext
+    // blocked by the network security config) and then immediately reminted
+    // when activeReleaseId landed, discarding the first token.
     LaunchedEffect(kind, id, activeReleaseId, attempt) {
+        val haveRelease = activeReleaseId.isNotBlank()
+        if (!haveRelease) {
+            // give titleDetail a bounded window to pick the default copy
+            val picked = withTimeoutOrNull(10_000L) {
+                snapshotFlow { activeReleaseId }.first { it.isNotBlank() }
+            }
+            if (picked.isNullOrBlank() && availableStreams == null) {
+                // no copy info at all — fall back to the legacy mint below
+            } else if (picked.isNullOrBlank()) {
+                error = MvException(
+                    JSONObject()
+                        .put("domain", "playback")
+                        .put("code", "E_NO_COPY")
+                        .put("kind", "usage")
+                        .put("detail", "No playable copy for this title.")
+                        .put("retriable", false)
+                        .toString()
+                )
+                loading = false
+                return@LaunchedEffect
+            }
+        }
         loading = true
         error = null
         recoveryAction = null
@@ -228,6 +295,7 @@ fun PlayerScreen(
                     )
                 }
                 val freshUrl = if (activeReleaseId.isNotBlank()) {
+                    // loopback-only mint (127.0.0.1) — never advertise_host
                     ffi { core.streamUrlForRelease(activeReleaseId, true) }
                 } else {
                     ffi { core.streamUrl(kind, id) }
@@ -296,16 +364,15 @@ fun PlayerScreen(
 
         url?.let { u ->
             val player = remember(u) {
-                // 30.8 audit §10.1/§10.2 + playback-failure RCA: the stock
-                // ExoPlayer uses Media3's DEFAULT 8-second connect/read
-                // timeouts, but the local StreamBridge server legitimately
-                // withholds response headers for up to 15 s (cold start:
-                // engine build + first Telegram record) and tolerates 20 s
-                // gaps between records (mid-stream idle). Media3 aborted
-                // connections the server considered healthy, and every retry
-                // restarted from byte 0 — producing the reported "bytes
-                // downloaded 7 MB / served 34 MB / no playback" signature.
-                // Fix: explicit HTTP timeouts ABOVE the server's deadlines.
+                // 30.8 audit §10.1/§10.2 + 30.10 RCA: the stock ExoPlayer
+                // uses Media3's DEFAULT 8-second connect/read timeouts, but
+                // the local StreamBridge server legitimately withholds
+                // response headers for up to the cold-start deadline (engine
+                // build + first Telegram record + flood-wait cooldown) and
+                // tolerates long gaps between records mid-stream. Media3
+                // aborted healthy connections, and every retry restarted
+                // from byte 0. Fix: HTTP timeouts ABOVE the server's
+                // deadlines (60 s each) — 90 s here.
                 val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
                     .setConnectTimeoutMs(HTTP_CONNECT_TIMEOUT_MS)
                     .setReadTimeoutMs(HTTP_READ_TIMEOUT_MS)
@@ -316,50 +383,57 @@ fun PlayerScreen(
                     JSONObject(ffi { core.playbackConfig() })
                         .optLong("target_buffer_bytes", DEFAULT_TARGET_BUFFER_BYTES)
                 }.getOrDefault(DEFAULT_TARGET_BUFFER_BYTES)
-                val loadControl = DefaultLoadControl.Builder()
+                val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
                     .setBufferDurationsMs(
                         MIN_BUFFER_MS,
                         MAX_BUFFER_MS,
                         BUFFER_FOR_PLAYBACK_MS,
                         BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
                     )
-                    .setTargetBufferBytes(clampTargetBufferBytes(targetBufferBytes))
+                    .setTargetBufferBytes(targetBufferBytes.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())
                     .build()
                 ExoPlayer.Builder(context)
                     .setMediaSourceFactory(
-                        DefaultMediaSourceFactory(httpFactory)
-                            .setLoadErrorHandlingPolicy(
-                                DefaultLoadErrorHandlingPolicy()
-                            )
+                        androidx.media3.exoplayer.source.DefaultMediaSourceFactory(httpFactory)
+                            // 30.10: Retry-After-aware load-error policy. The
+                            // stock policy retries 503/IOException with tight
+                            // 0/1/3 s delays and only 3 attempts, exhausting
+                            // the server's Telegram cooldown window and then
+                            // tearing the player down via onPlayerError. This
+                            // policy honors the server's Retry-After header
+                            // (5 s cold-start, 2 s admission) and carries a
+                            // larger budget so cooldown waits are retried
+                            // IN PLACE — no teardown, no byte-0 restart.
+                            .setLoadErrorHandlingPolicy(CooldownAwareLoadErrorPolicy())
                     )
                     .setLoadControl(loadControl)
                     .build()
                     .apply {
                     val activePlayer = this
-                    // 30.8 audit §10.4: player-side networking telemetry —
-                    // the Rust server cannot know whether Media3 decoded the
-                    // bytes; log load errors/buffering so client-side causes
-                    // are distinguishable from server-side ones in bug reports.
-                    addAnalyticsListener(object : AnalyticsListener {
+                    // 30.8 audit §10.4 / 30.10: player-side networking
+                    // telemetry — log load errors with the URI and loaded
+                    // byte count so client-side causes are distinguishable
+                    // from server-side ones in bug reports (logcat: MVPlayer).
+                    addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
                         override fun onLoadError(
-                            eventTime: AnalyticsListener.EventTime,
-                            loadEventInfo: LoadEventInfo,
-                            mediaLoadData: MediaLoadData,
+                            eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                            loadEventInfo: androidx.media3.exoplayer.upstream.LoadEventInfo,
+                            mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData,
                             error: IOException,
                             wasCanceled: Boolean,
                         ) {
                             android.util.Log.w(
                                 "MVPlayer",
-                                "load error uri=${loadEventInfo.uri} bytes=${loadEventInfo.bytesLoaded} " +
+                                "load error uri=${loadEventInfo.uri} loaded=${loadEventInfo.bytesLoaded}B " +
                                     "canceled=$wasCanceled: ${error.message}",
                                 error,
                             )
                         }
 
                         override fun onVideoInputFormatChanged(
-                            eventTime: AnalyticsListener.EventTime,
-                            format: Format,
-                            decoderReuseEvaluation: DecoderReuseEvaluation?,
+                            eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                            format: androidx.media3.common.Format,
+                            decoderReuseCount: Int,
                         ) {
                             android.util.Log.i("MVPlayer", "video input format: ${format.sampleMimeType} ${format.width}x${format.height}")
                         }
@@ -421,16 +495,21 @@ fun PlayerScreen(
                                             .toString()
                                     )
                                 }
+                                // 30.10: REMINT (token re-issue) is ONLY correct for
+                                // a dead session token (404/410). For 502/503/transient
+                                // transport failures the CooldownAwareLoadErrorPolicy
+                                // has already retried IN PLACE 12 times; tearing the
+                                // player down here destroys buffered container
+                                // metadata and restarts from byte 0 — the exact
+                                // loop that made playback never start. Final
+                                // fallback: keep the SAME player and re-prepare
+                                // after the server's Retry-After window.
                                 classified == PlayerRecoveryAction.REMINT_SAME_RELEASE &&
+                                    httpCause == 404 &&
                                     remintAttempts < MAX_REMINT_ATTEMPTS -> {
                                     resumePositionMs = currentPos
                                     remintAttempts += 1
                                     reconnecting = true
-                                    // 30.8 audit (playback-failure RCA §2): the remint
-                                    // branch previously retried with NO delay at all
-                                    // (retryAfterSecs was computed but unused here) —
-                                    // an immediate tight loop against the server. Honor
-                                    // the same jittered backoff as the reconnect branch.
                                     val waitMs = computeRetryDelayMs(retryAfterSecs)
                                     retryJob = scope.launch {
                                         delay(waitMs)
@@ -445,7 +524,10 @@ fun PlayerScreen(
                                     val waitMs = computeRetryDelayMs(retryAfterSecs)
                                     retryJob = scope.launch {
                                         delay(waitMs)
-                                        attempt += 1
+                                        // 30.10: re-prepare the SAME player instance
+                                        // (keeps buffered metadata + position) instead
+                                        // of reminting a token and rebuilding from 0.
+                                        activePlayer.prepare()
                                     }
                                 }
                                 else -> {
