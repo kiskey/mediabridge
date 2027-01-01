@@ -915,6 +915,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.sqlite");
         let c = open(&path).unwrap();
+        migrate(&c, "mediavault").unwrap();
         c.execute(
             "INSERT INTO upload_job(release_id, object_id, replica_index, channel_label, state)
              VALUES ('rel1', 'rel1_ob_0', 0, 'ch', 'pending')",
@@ -939,6 +940,7 @@ mod tests {
     fn x1_resolve_streams_handles_quotes_safely() {
         let dir = tempfile::tempdir().unwrap();
         let c = open(&dir.path().join("db.sqlite")).unwrap();
+        migrate(&c, "streambridge").unwrap();
         let rows = resolve_streams(&c, "movie", "tt' OR '1'='1").unwrap();
         assert!(rows.is_empty());
     }

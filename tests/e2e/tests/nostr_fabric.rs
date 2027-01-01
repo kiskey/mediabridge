@@ -91,7 +91,7 @@ async fn publish_release(dir: &tempfile::TempDir, pool: &[&str], shard_count: u3
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
         [],
     )
     .unwrap();

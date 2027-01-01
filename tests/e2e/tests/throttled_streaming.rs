@@ -168,7 +168,7 @@ async fn publish_and_sync_fixture() -> (
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
         [],
     )
     .unwrap();
@@ -178,7 +178,7 @@ async fn publish_and_sync_fixture() -> (
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
         [],
     )
     .unwrap();

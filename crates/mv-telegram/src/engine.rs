@@ -549,7 +549,7 @@ async fn upload_worker(
                 biased;
                 _ = shared.child.cancelled() => break Err(TelegramError::Cancelled),
                 res = governor.acquire_cancellable(key, &cancel, None) => {
-                    if let Err(e) = res { break Err(e); }
+                    if let Err(e) = res { break Err(e.into()); }
                 }
             }
             let _permits = governor.acquire_upload(channel_id).await;
@@ -1327,8 +1327,10 @@ mod tests {
         let t1 = t.clone();
         let g1 = gate.clone();
         let d1 = doc.clone();
-        let fut = g1.refresh(t1.as_ref(), &d1, &CancellationToken::new(), None);
-        tokio::pin!(fut);
+        let ct = CancellationToken::new();
+        // Box::pin (not tokio::pin!): `drop(fut)` must actually DROP the
+        // leader future so the S2 ResetOnDrop guard releases the gate.
+        let mut fut = Box::pin(g1.refresh(t1.as_ref(), &d1, &ct, None));
         tokio::select! {
             _ = &mut fut => panic!("first leader should hang"),
             _ = t.started.notified() => {}

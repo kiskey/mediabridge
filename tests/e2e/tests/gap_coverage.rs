@@ -308,7 +308,7 @@ fn fixture(tag: &str) -> PublisherFixture {
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
         [],
     )
     .unwrap();
@@ -324,7 +324,7 @@ fn fixture(tag: &str) -> PublisherFixture {
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
         [],
     )
     .unwrap();
@@ -1094,23 +1094,28 @@ async fn g8_per_seek_rpc_count_oracle() {
         .await
         .unwrap();
     let boundary = counters.downloads() - d2;
+    // P1-2 block-cache oracle: records are assembled from aligned 512 KiB
+    // blocks, and ADJACENT RECORDS SHARE ONE BLOCK (record i's 16-byte wire
+    // tail lives inside record i+1's first block). Record 1 (fetched above)
+    // already cached block [2M, 2.5M) — record 2's head — so the boundary
+    // read adds exactly 4 new blocks: [2.5M,3M),[3M,3.5M) for record 2 and
+    // [3.5M,4M),[4M,4.5M) for record 3.
     assert_eq!(
-        boundary,
-        2 * per_record,
-        "boundary-crossing read = 2 covering records × per_record ({boundary} vs {per_record})"
+        boundary, 4,
+        "boundary-crossing read = 2 covering records × 2 new blocks (shared head block cached) ({boundary})"
     );
 
-    // explicit 2-record prefetch of COLD records 4+5 → exactly 2 × per_record
+    // explicit 2-record prefetch of COLD records 4+5: record 3's tail block
+    // [4M, 4.5M) is record 4's head and is already cached, so the prefetch
+    // adds exactly 4 new blocks ([4.5M,5M),[5M,5.5M),[5.5M,6M),[6M,6.5M)).
     let d3 = counters.downloads();
     engine
         .prefetch_records(4, 2, CancellationToken::new())
         .await;
     assert_eq!(
-        counters.downloads() - d3,
-        2 * per_record,
-        "2-record prefetch = 2 × per_record aligned RPCs (got {} vs {})",
-        counters.downloads() - d3,
-        2 * per_record
+        counters.downloads() - d3, 4,
+        "2-record prefetch = 4 new 512 KiB blocks (shared head block cached) (got {})",
+        counters.downloads() - d3
     );
     // and a read of a prefetched record is now warm → 0
     let d4 = counters.downloads();
@@ -1661,7 +1666,7 @@ async fn p05_replica_uploads_identical_ciphertext() {
         )
         .unwrap();
         fx.conn.execute(
-            "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-b', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+            "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-b', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
             [],
         )
         .unwrap();
@@ -2177,9 +2182,10 @@ async fn p16_fifty_viewers_bounded_memory() {
 }
 
 /// PERF-17 (§T / SB-102): 100 overlapping seeks — singleflight coalescing
-/// means each DISTINCT record is downloaded exactly once (6 records × 3
-/// aligned RPCs), followers are served by sharing (coalesced_followers > 0),
-/// and every response is byte-exact.
+/// means each DISTINCT 512 KiB ciphertext block is downloaded exactly once
+/// (P1-2 block cache: 6 one-MiB records span 2×6+1 = 13 aligned 512 KiB
+/// blocks, since adjacent records share one block), followers are served by
+/// sharing (coalesced_followers > 0), and every response is byte-exact.
 #[tokio::test]
 async fn p17_hundred_seeks_coalesced() {
     let fx = fixture("p17");
@@ -2206,11 +2212,11 @@ async fn p17_hundred_seeks_coalesced() {
     }
     futures_util::future::join_all(futures).await;
 
-    let per_record = mv_telegram::download_aligned_ranges(0, rs + 16).len() as u64;
+    // P1-2 block-cache oracle: 6 one-MiB records cover exactly 2×6+1 = 13
+    // distinct aligned 512 KiB blocks (adjacent records share one block).
     assert_eq!(
-        counters.downloads(),
-        6 * per_record,
-        "100 overlapping seeks must download each of the 6 distinct records EXACTLY once (got {})",
+        counters.downloads(), 13,
+        "100 overlapping seeks must download each of the 13 distinct 512 KiB blocks EXACTLY once (got {})",
         counters.downloads()
     );
     let stats = engine.stats_snapshot();

@@ -11,8 +11,8 @@ android {
         applicationId = "org.mediavault.publisher"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "30.11"
+        versionCode = 3
+        versionName = "30.12"
     }
     buildTypes {
         release {

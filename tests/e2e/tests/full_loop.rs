@@ -39,7 +39,7 @@ async fn full_publish_sync_serve_loop() {
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
         [],
     )
     .unwrap();
@@ -55,7 +55,7 @@ async fn full_publish_sync_serve_loop() {
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
         [],
     )
     .unwrap();
@@ -310,7 +310,7 @@ async fn parallel_sync_two_publishers_matches_sequential() {
         )
         .unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+            "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
             [],
         )
         .unwrap();
@@ -328,7 +328,7 @@ async fn parallel_sync_two_publishers_matches_sequential() {
         )
         .unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+            "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
             [],
         )
         .unwrap();
@@ -448,7 +448,7 @@ async fn metadata_channel_migration_rewinds_cursor() {
     )
     .unwrap();
     pconn.execute(
-        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
         [],
     )
     .unwrap();
@@ -539,7 +539,7 @@ async fn staged_publish_cli_path() {
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:store-a', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
         [],
     )
     .unwrap();
@@ -555,7 +555,7 @@ async fn staged_publish_cli_path() {
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', '2026-01-01T00:00:00Z', 'test-seeded')",
+        "INSERT OR REPLACE INTO channel_access(ch_key, state, checked_at, detail) VALUES ('L:meta', 'can_post', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test-seeded')",
         [],
     )
     .unwrap();

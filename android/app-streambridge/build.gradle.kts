@@ -11,8 +11,8 @@ android {
         applicationId = "org.mediavault.streambridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "30.11"
+        versionCode = 3
+        versionName = "30.12"
         // add-on id reuse (Appendix 7 Q2, recommended: yes)
         manifestPlaceholders["addonId"] = "org.mediavault.streambridge"
     }

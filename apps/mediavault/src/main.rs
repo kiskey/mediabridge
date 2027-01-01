@@ -834,7 +834,7 @@ async fn channel_cmd(cmd: ChannelCmd, _cfg: &Config, data_dir: &PathBuf) -> Resu
                             .resolve_public_channel(username)
                             .await
                             .map_err(|e| anyhow!("resolve @{username}: {e}"))?;
-                        t.cache_channel_hash(id, hash).await;
+                        t.cache_channel_hash(id, hash);
                         conn.execute(
                             "UPDATE channel SET tg_channel_id=?1 WHERE label=?2",
                             rusqlite::params![id, channel],

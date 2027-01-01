@@ -231,7 +231,7 @@ async fn s4_typed_engine_error_status_mapping() {
             let err = if self.transient {
                 mv_engine::EngineError::Telegram(mv_telegram::TelegramError::DeadlineExceeded)
             } else {
-                mv_engine::EngineError::Integrity("aead tag mismatch".into())
+                mv_engine::EngineError::Crypto(mv_crypto::CryptoError::AuthFailed)
             };
             Err(err)
         }

@@ -916,8 +916,6 @@ async fn upload_objects(
             "no verified storage channels configured (mediavault channel add)"
         ));
     }
-    // U11: resolve each configured storage channel ONCE per release.
-    let resolved_channels = resolve_channels_once(&channels, &*transport).await?;
     // v3.7 (BUG-2 fix, SRD §13.1 fail-closed): verify EVERY staged artifact's
     // size and SHA-256 against the staged_object rows BEFORE any transport
     // call. v3.8 §13.1.3: verification happens through the handle the upload
@@ -928,6 +926,26 @@ async fn upload_objects(
     for obj in &p.objects {
         handles.push(open_verified_artifact(conn, &p.job.release_id, obj).await?);
     }
+    // v3.7 (BUG-1 fail-closed check, §9.4.1a rule 3): hoisted here so an
+    // over-limit staged object aborts with ZERO transport calls (same
+    // fail-closed ordering as the integrity gate above).
+    for obj in &p.objects {
+        let parts = obj.encrypted_size.div_ceil(cfg.publish.upload_part_bytes as u64);
+        if parts > mv_protocol::TELEGRAM_UPLOAD_MAX_FILEPARTS {
+            return Err(anyhow!(
+                "object {} would need {} upload parts, exceeding Telegram's hard limit \
+                 (upload_max_fileparts = {}); lower publish.object_target_bytes / raise \
+                 publish.upload_part_bytes and re-run `mediavault add`",
+                obj.staging_path.display(),
+                parts,
+                mv_protocol::TELEGRAM_UPLOAD_MAX_FILEPARTS
+            ));
+        }
+    }
+    // U11: resolve each configured storage channel ONCE per release.
+    // (AFTER the integrity gate above: a fail-closed publish must make ZERO
+    // transport calls for a truncated/tampered staged artifact.)
+    let resolved_channels = resolve_channels_once(&channels, &*transport).await?;
     // v3.6 §9.6.1: ONE central governor for the whole publish run — admission
     // budgets (global + per-channel) apply across every object and replica.
     let governor = std::sync::Arc::new(mv_telegram::TelegramGovernor::with_admission(
@@ -1276,6 +1294,7 @@ async fn finish_publish(
     let src = std::io::Cursor::new(envelope_bytes);
     let env_len = src.get_ref().len() as u64;
     journal.reset_for_fresh_publish("manifest", 0);
+    let manifest_journal = std::sync::Arc::new(journal.for_object(&p.job.release_id, "manifest", 0));
     mv_telegram::engine::upload_engine(
         std::sync::Arc::clone(&transport),
         governor,
@@ -1283,10 +1302,15 @@ async fn finish_publish(
         Box::new(src),
         env_len,
         &eng_cfg,
-        std::sync::Arc::new(journal.for_object(&p.job.release_id, "manifest", 0)),
+        manifest_journal.clone(),
         cancel.clone(),
     )
     .await?;
+    // U17 two-phase state machine: catalog envelopes have no separate
+    // verify_replica read-back (their bytes are AEAD-sealed by construction),
+    // so promote the journal row on successful finalize — matching the
+    // pre-30.11 single-phase behaviour for this path.
+    manifest_journal.note_state("verified");
 
     // 9. persist the release locally
     insert_release(conn, &manifest)?;
@@ -2013,6 +2037,7 @@ pub async fn publish_snapshot(
     journal.reset_for_fresh_publish("snapshot", 0);
     let src = std::io::Cursor::new(env);
     let env_len = src.get_ref().len() as u64;
+    let snapshot_journal = std::sync::Arc::new(journal.for_object("", "snapshot", 0));
     mv_telegram::engine::upload_engine(
         std::sync::Arc::clone(&transport),
         governor,
@@ -2020,10 +2045,14 @@ pub async fn publish_snapshot(
         Box::new(src),
         env_len,
         &eng_cfg,
-        std::sync::Arc::new(journal.for_object("", "snapshot", 0)),
+        snapshot_journal.clone(),
         cancel,
     )
     .await?;
+    // U17 two-phase state machine: promote the snapshot journal row on
+    // successful finalize (no separate verify_replica read-back for the
+    // AEAD-sealed catalog envelope — pre-30.11 behaviour).
+    snapshot_journal.note_state("verified");
     // v3.7 (BUG-3 fix): remember the fingerprint ONLY after a successful
     // upload — a failed publish stays a retriable §18.2 state.
     mv_store::set_setting(conn, "snapshot_state_hash", &fingerprint)?;

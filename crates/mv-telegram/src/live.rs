@@ -477,7 +477,7 @@ impl LiveTransport {
             other => {
                 let s = other.to_string();
                 match other {
-                    gc::InvocationError::Io(_) | gc::InvocationError::Dropped => {
+                    gc::InvocationError::Io(_) | gc::InvocationError::Dropped(_) => {
                         TelegramError::Network(s)
                     }
                     _ if s.to_ascii_lowercase().contains("timeout")
@@ -843,25 +843,27 @@ impl TelegramTransport for LiveTransport {
     ) -> Result<(), TelegramError> {
         let client = self.client()?;
         let ok = if big {
+            let req = tl::functions::upload::SaveBigFilePart {
+                file_id,
+                file_part: part,
+                file_total_parts: total_parts,
+                bytes,
+            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
-                r = client.invoke(&tl::functions::upload::SaveBigFilePart {
-                    file_id,
-                    file_part: part,
-                    file_total_parts: total_parts,
-                    bytes,
-                }) => r.map_err(|e| Self::map_err(&e))?,
+                r = client.invoke(&req) => r.map_err(|e| Self::map_err(&e))?,
             }
         } else {
+            let req = tl::functions::upload::SaveFilePart {
+                file_id,
+                file_part: part,
+                bytes,
+            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
-                r = client.invoke(&tl::functions::upload::SaveFilePart {
-                    file_id,
-                    file_part: part,
-                    bytes,
-                }) => r.map_err(|e| Self::map_err(&e))?,
+                r = client.invoke(&req) => r.map_err(|e| Self::map_err(&e))?,
             }
         };
         if !ok {
@@ -912,10 +914,7 @@ impl TelegramTransport for LiveTransport {
             video_timestamp: None,
             ttl_seconds: None,
         });
-        let mut updates = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
-            r = client.invoke(&tl::functions::messages::SendMedia {
+        let req_send = tl::functions::messages::SendMedia {
                 silent: false,
                 background: false,
                 clear_draft: false,
@@ -937,7 +936,11 @@ impl TelegramTransport for LiveTransport {
                 effect: None,
                 allow_paid_stars: None,
                 suggested_post: None,
-            }) => r.map_err(|e| Self::map_err(&e))?,
+        };
+        let mut updates = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
+            r = client.invoke(&req_send) => r.map_err(|e| Self::map_err(&e))?,
         };
         // P1-4: take the document directly from SendMedia updates to avoid an
         // unnecessary GetMessages RPC whose failure would orphan the post.
@@ -1077,17 +1080,18 @@ impl TelegramTransport for LiveTransport {
                 return Err(TelegramError::ChannelAccessDenied);
             }
         }
+        let req_get = tl::functions::channels::GetMessages {
+            channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                channel_id: doc.channel_id,
+                access_hash,
+            }),
+            id: vec![tl::enums::InputMessage::Id(tl::types::InputMessageId { id: doc.message_id as i32 })],
+        };
         let msgs = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(TelegramError::Cancelled),
             _ = &mut dl_fut => return Err(TelegramError::DeadlineExceeded),
-            r = client.invoke(&tl::functions::channels::GetMessages {
-                channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
-                    channel_id: doc.channel_id,
-                    access_hash,
-                }),
-                id: vec![tl::enums::InputMessage::Id(tl::types::InputMessageId { id: doc.message_id as i32 })],
-            }) => r.map_err(|e| Self::map_err(&e))?,
+            r = client.invoke(&req_get) => r.map_err(|e| Self::map_err(&e))?,
         };
         // channels.GetMessages on a CHANNEL usually replies
         // messages.channelMessages (sometimes messagesSlice); unwrap every
